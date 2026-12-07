@@ -368,6 +368,16 @@ fn restored_stamped_in(cache: &Path, path: &Path) -> Option<PathBuf> {
 /// already exists, else the question, and on a yes the restore to run ([`Pending::run`]). Why it
 /// can't be played (none when the player said no).
 pub fn prepare(path: &Path, file: &str) -> Result<Option<Pending>, Option<String>> {
+    prepare_for(None, path, file)
+}
+
+/// Like [`prepare`], parenting any confirmation dialog to `parent` when an application window is
+/// open so fullscreen Windows launches do not lose it behind the window.
+pub fn prepare_for(
+    parent: Option<&winit::window::Window>,
+    path: &Path,
+    file: &str,
+) -> Result<Option<Pending>, Option<String>> {
     let header = match Header::of(path) {
         Ok(Some(h)) => h,
         Ok(None) => return Ok(None),
@@ -388,7 +398,11 @@ pub fn prepare(path: &Path, file: &str) -> Result<Option<Pending>, Option<String
             verify_existing: true,
         }));
     }
-    if !crate::dialogs::confirm(&question(file), crate::text::Text::NkitRestore.get()) {
+    if !crate::dialogs::confirm_for(
+        parent,
+        &question(file),
+        crate::text::Text::NkitRestore.get(),
+    ) {
         return Err(None);
     }
     Ok(Some(Pending {

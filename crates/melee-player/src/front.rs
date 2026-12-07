@@ -1377,6 +1377,24 @@ pub enum Action {
     ChoosePresetFolder,
     /// The replay viewer's controls under the replay playing ([`crate::viewer`]).
     Viewer(crate::viewer::Control),
+    /// The user confirmed the pending in-panel confirmation prompt ([`Panel::take_confirm`]).
+    ConfirmAccepted,
+}
+
+/// Which restart-triggering operation a pending in-panel confirmation will execute.
+pub enum ConfirmKind {
+    Restart,
+    UnlockAll,
+    Import(crate::saves::Import),
+    ChangeDisc(String),
+}
+
+/// An in-panel confirmation prompt rendered inside the settings UI so fullscreen windows never
+/// obscure a native OS modal dialog behind the swapchain.
+pub struct Confirm {
+    pub question: String,
+    pub yes: String,
+    pub kind: ConfirmKind,
 }
 
 /// What the Recordings tab shows of the replay viewer, while a replay plays.
@@ -1634,6 +1652,8 @@ pub struct Panel {
     pub latency_telemetry: crate::crt_feel::Telemetry,
     /// Active save folder (`--saves DIR` when supplied, otherwise [`crate::saves::dir`]).
     saves_dir: std::path::PathBuf,
+    /// Pending in-panel confirmation prompt (Restart, Unlock All, Import Save, Change Disc).
+    pub confirm: Option<Confirm>,
     /// Measured `(scroll_rect, footer_rect)` from the last [`Panel::show`] call, for layout tests.
     #[cfg(test)]
     last_layout: Option<(egui::Rect, egui::Rect)>,
@@ -1695,11 +1715,22 @@ impl Panel {
             scan_done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             latency_telemetry: crate::crt_feel::Telemetry::default(),
             saves_dir,
+            confirm: None,
             #[cfg(test)]
             last_layout: None,
         };
         p.look_at_save();
         p
+    }
+
+    /// Cancels any open in-panel confirmation prompt, returning whether one was dismissed.
+    pub fn dismiss_confirm(&mut self) -> bool {
+        self.confirm.take().is_some()
+    }
+
+    /// Takes the pending in-panel confirmation after [`Action::ConfirmAccepted`].
+    pub fn take_confirm(&mut self) -> Option<Confirm> {
+        self.confirm.take()
     }
 
     /// Whether any console-boot Game setting (Ruleset, Memory card, or Disc speed) differs from
@@ -1962,11 +1993,15 @@ impl Panel {
             egui::pos2(avail_rect.center().x - width * 0.5, avail_rect.min.y),
             egui::vec2(width, avail_rect.height()),
         );
+        let has_confirm = self.confirm.is_some();
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(col_rect)
                 .layout(egui::Layout::top_down(egui::Align::LEFT)),
             |ui| {
+                if has_confirm {
+                    ui.disable();
+                }
                 ui.set_width(width);
                 ui.set_max_width(width);
                 ui.add_space(12.0);
@@ -2113,6 +2148,65 @@ impl Panel {
                 ui.add_space(8.0);
             },
         );
+        if let Some((question, yes)) = self
+            .confirm
+            .as_ref()
+            .map(|c| (c.question.clone(), c.yes.clone()))
+        {
+            // Dim the panel behind the confirmation and block pointer passthrough.
+            let screen = ui.ctx().content_rect();
+            egui::Area::new(egui::Id::new("confirm-backdrop"))
+                .order(egui::Order::Middle)
+                .fixed_pos(screen.min)
+                .interactable(true)
+                .show(ui.ctx(), |ui| {
+                    let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                    ui.painter()
+                        .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(140));
+                });
+            let mut cancel = false;
+            let mut accept = false;
+            egui::Window::new("melee-hd")
+                .id(egui::Id::new("confirm-modal"))
+                .order(egui::Order::Foreground)
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .max_width(420.0_f32.min((screen.width() - 32.0).max(240.0)))
+                .frame(
+                    egui::Frame::window(ui.style())
+                        .inner_margin(egui::Margin::same(18))
+                        .corner_radius(egui::CornerRadius::same(8)),
+                )
+                .show(ui.ctx(), |ui| {
+                    ui.add(egui::Label::new(question).wrap());
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        let btn_size = egui::vec2(120.0, 30.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let yes_btn = egui::Button::new(egui::RichText::new(yes).strong())
+                                .min_size(btn_size)
+                                .fill(ui.visuals().selection.bg_fill);
+                            if ui.add(yes_btn).clicked() {
+                                accept = true;
+                            }
+                            ui.add_space(8.0);
+                            if ui
+                                .add(egui::Button::new(Text::Cancel.get()).min_size(btn_size))
+                                .clicked()
+                            {
+                                cancel = true;
+                            }
+                        });
+                    });
+                });
+            if cancel {
+                self.confirm = None;
+            } else if accept {
+                action = Some(Action::ConfirmAccepted);
+            }
+        }
         action
     }
 
@@ -4455,5 +4549,49 @@ mod tests {
         };
         overridden.restore("reflex = off\n", &given);
         assert_eq!(overridden.reflex, ReflexMode::Boost);
+    }
+
+    #[test]
+    fn confirm_modal_dismiss_and_take_lifecycle() {
+        let mut panel = Panel::new(Settings::default(), String::new());
+        panel.open = true;
+        assert!(!panel.dismiss_confirm());
+        assert!(panel.take_confirm().is_none());
+
+        panel.confirm = Some(Confirm {
+            question: "Restart Melee?".to_owned(),
+            yes: "Restart".to_owned(),
+            kind: ConfirmKind::Restart,
+        });
+        // Render one frame with the modal open to verify the egui layout doesn't panic.
+        let ctx = crate::ui::context();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut action = None;
+        let _ = ctx.run_ui(raw, |ui| {
+            action = panel.show(ui);
+        });
+        assert!(action.is_none());
+        assert!(panel.confirm.is_some());
+
+        // Escape / Cancel dismisses the modal without closing the panel.
+        assert!(panel.dismiss_confirm());
+        assert!(panel.confirm.is_none());
+        assert!(panel.open);
+
+        // `take_confirm` extracts the pending confirmation once for execution.
+        panel.confirm = Some(Confirm {
+            question: "Change disc?".to_owned(),
+            yes: "Change and restart".to_owned(),
+            kind: ConfirmKind::ChangeDisc("melee.iso".to_owned()),
+        });
+        let taken = panel.take_confirm().expect("confirm payload");
+        assert!(matches!(taken.kind, ConfirmKind::ChangeDisc(ref p) if p == "melee.iso"));
+        assert!(panel.take_confirm().is_none());
     }
 }

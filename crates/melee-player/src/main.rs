@@ -3430,6 +3430,7 @@ impl App {
     fn close_panel(&mut self) {
         let Some(f) = &mut self.front else { return };
         f.panel.open = false;
+        f.panel.confirm = None;
         f.panel.message = None;
         f.panel.controllers.stop();
         if let Some(w) = &mut f.window {
@@ -4068,44 +4069,68 @@ impl App {
         if (self.booting.is_some() || self.pending_replay_boot.is_some())
             && matches!(
                 action,
-                Action::Restart | Action::ChangeDisc | Action::Import | Action::UnlockAll
+                Action::Restart
+                    | Action::ChangeDisc
+                    | Action::Import
+                    | Action::UnlockAll
+                    | Action::ConfirmAccepted
             )
         {
             return;
         }
+        let parent = self
+            .shown
+            .as_ref()
+            .map(|s| std::sync::Arc::clone(&s.window));
+        let parent = parent.as_deref();
         match action {
-            Action::Resume => self.close_panel(),
+            Action::Resume => {
+                if !self
+                    .front
+                    .as_mut()
+                    .is_some_and(|f| f.panel.dismiss_confirm())
+                {
+                    self.close_panel();
+                }
+            }
             Action::Quit => {
                 self.save_open_panel_settings();
                 self.quit = true;
                 event_loop.exit();
             }
             Action::Restart => {
-                if dialogs::confirm(text::Text::RestartQuestion.get(), text::Text::Restart.get()) {
-                    self.restart(None);
+                if let Some(f) = &mut self.front {
+                    f.panel.confirm = Some(front::Confirm {
+                        question: text::Text::RestartQuestion.get().to_owned(),
+                        yes: text::Text::Restart.get().to_owned(),
+                        kind: front::ConfirmKind::Restart,
+                    });
                 }
             }
-            Action::ChangeDisc => match dialogs::change_disc() {
-                Some(dialogs::Change::To(disc)) => self.change_disc(disc),
+            Action::ChangeDisc => match dialogs::pick_change_disc(parent) {
+                Some(dialogs::Change::To(disc)) => {
+                    if let Some(f) = &mut self.front {
+                        f.panel.confirm = Some(front::Confirm {
+                            question: dialogs::change_disc_question(&disc),
+                            yes: text::Text::ChangeAndRestart.get().to_owned(),
+                            kind: front::ConfirmKind::ChangeDisc(disc),
+                        });
+                    }
+                }
                 Some(dialogs::Change::Restore(disc, r)) => {
                     self.restore(r, Restored::ChangeDisc(disc));
                 }
                 None => {}
             },
             Action::Import => {
-                // Land any in-flight scene-exit load (which may still be flushing the old save
-                // card) before importing a replacement save onto disk, and discard any deferred
-                // pre-import save flushes on active/aside sessions before restarting.
-                self.finish_loading();
-                let save_dir = self.save_dir();
-                if dialogs::import(&save_dir) {
-                    if let Some(s) = &mut self.session {
-                        s.discard_pending_saves();
-                    }
-                    if let Some(a) = &mut self.aside {
-                        a.session.discard_pending_saves();
-                    }
-                    self.restart(None);
+                if let Some(pending) = dialogs::pick_import(parent)
+                    && let Some(f) = &mut self.front
+                {
+                    f.panel.confirm = Some(front::Confirm {
+                        question: pending.question,
+                        yes: text::Text::ImportAndRestart.get().to_owned(),
+                        kind: front::ConfirmKind::Import(pending.import),
+                    });
                 }
             }
             Action::Export => {
@@ -4132,45 +4157,83 @@ impl App {
                     } else {
                         "Couldn't flush unsaved in-session save changes to the save folder; Export was cancelled so it doesn't export stale data."
                     };
-                    settings::error_box(msg);
+                    settings::error_box_for(parent, msg);
                 } else {
                     let save_dir = self.save_dir();
                     if let Some(f) = &mut self.front {
                         // Only its success says anything here (a failure is a message box).
-                        f.panel.message = dialogs::export(&save_dir);
+                        f.panel.message = dialogs::export(parent, &save_dir);
                         f.panel.message_ok = true;
                     }
                 }
             }
             Action::UnlockAll => {
-                // Land any in-flight scene-exit load and flush pending in-session card changes
-                // (such as snapshots or other GCI files) before rewriting the save GCI on disk,
-                // refusing to proceed if unsaved in-session changes could not be persisted to the
-                // canonical save folder.
-                self.finish_loading();
-                let flushed_active = self
-                    .session
-                    .as_mut()
-                    .is_none_or(Session::flush_pending_saves);
-                let flushed_aside = self
-                    .aside
-                    .as_mut()
-                    .is_none_or(|a| a.session.flush_pending_saves());
-                if !flushed_active || !flushed_aside {
-                    settings::error_box(
-                        "Couldn't flush unsaved in-session save changes to the save folder; Unlock All was cancelled so those changes aren't lost.",
-                    );
-                } else {
-                    let save_dir = self.save_dir();
-                    if dialogs::unlock_all(&save_dir) {
-                        if let Some(s) = &mut self.session {
-                            s.discard_pending_saves();
-                        }
-                        if let Some(a) = &mut self.aside {
-                            a.session.discard_pending_saves();
-                        }
-                        self.restart(None);
+                if let Some(f) = &mut self.front {
+                    f.panel.confirm = Some(front::Confirm {
+                        question: text::Text::UnlockQuestion.get().to_owned(),
+                        yes: text::Text::UnlockAndRestart.get().to_owned(),
+                        kind: front::ConfirmKind::UnlockAll,
+                    });
+                }
+            }
+            Action::ConfirmAccepted => {
+                let confirm = self.front.as_mut().and_then(|f| f.panel.take_confirm());
+                match confirm.map(|c| c.kind) {
+                    Some(front::ConfirmKind::Restart) => self.restart(None),
+                    Some(front::ConfirmKind::ChangeDisc(disc)) => {
+                        settings::keep_disc(&disc);
+                        self.change_disc(disc);
                     }
+                    Some(front::ConfirmKind::Import(import)) => {
+                        // Land any in-flight scene-exit load (which may still be flushing the old
+                        // save card) before importing a replacement save onto disk, and discard
+                        // any deferred pre-import save flushes on active/aside sessions before
+                        // restarting.
+                        self.finish_loading();
+                        let save_dir = self.save_dir();
+                        if dialogs::finish_import(parent, &save_dir, &import) {
+                            if let Some(s) = &mut self.session {
+                                s.discard_pending_saves();
+                            }
+                            if let Some(a) = &mut self.aside {
+                                a.session.discard_pending_saves();
+                            }
+                            self.restart(None);
+                        }
+                    }
+                    Some(front::ConfirmKind::UnlockAll) => {
+                        // Land any in-flight scene-exit load and flush pending in-session card
+                        // changes (such as snapshots or other GCI files) before rewriting the save
+                        // GCI on disk, refusing to proceed if unsaved in-session changes could not
+                        // be persisted to the canonical save folder.
+                        self.finish_loading();
+                        let flushed_active = self
+                            .session
+                            .as_mut()
+                            .is_none_or(Session::flush_pending_saves);
+                        let flushed_aside = self
+                            .aside
+                            .as_mut()
+                            .is_none_or(|a| a.session.flush_pending_saves());
+                        if !flushed_active || !flushed_aside {
+                            settings::error_box_for(
+                                parent,
+                                "Couldn't flush unsaved in-session save changes to the save folder; Unlock All was cancelled so those changes aren't lost.",
+                            );
+                        } else {
+                            let save_dir = self.save_dir();
+                            if dialogs::finish_unlock_all(parent, &save_dir) {
+                                if let Some(s) = &mut self.session {
+                                    s.discard_pending_saves();
+                                }
+                                if let Some(a) = &mut self.aside {
+                                    a.session.discard_pending_saves();
+                                }
+                                self.restart(None);
+                            }
+                        }
+                    }
+                    None => {}
                 }
             }
             Action::ReportBug => {
@@ -4199,7 +4262,7 @@ impl App {
             Action::ChooseFolder => {
                 if let Some(f) = &mut self.front
                     && let Some(dir) =
-                        dialogs::recordings_folder(&f.panel.settings.recordings_folder())
+                        dialogs::recordings_folder(parent, &f.panel.settings.recordings_folder())
                 {
                     f.panel.settings.recordings = dir.display().to_string();
                     if let Some(warn) = f.panel.settings.keep() {
@@ -4219,7 +4282,7 @@ impl App {
             }
             Action::ChooseReplaysFolder => {
                 if let Some(f) = &mut self.front
-                    && let Some(dir) = dialogs::replays_folder(&f.panel.settings.replays)
+                    && let Some(dir) = dialogs::replays_folder(parent, &f.panel.settings.replays)
                 {
                     f.panel.settings.replays = dir.display().to_string();
                     if let Some(warn) = f.panel.settings.keep() {
@@ -4230,7 +4293,8 @@ impl App {
             }
             Action::ChoosePresetFolder => {
                 if let Some(f) = &mut self.front
-                    && let Some(dir) = dialogs::preset_folder(&f.panel.settings.preset_folder)
+                    && let Some(dir) =
+                        dialogs::preset_folder(parent, &f.panel.settings.preset_folder)
                 {
                     let s = &mut f.panel.settings;
                     let dir = dir.display().to_string();
@@ -4305,6 +4369,43 @@ impl App {
             return;
         }
         self.spawn_replay_boot(path);
+    }
+
+    /// Plays a `.slp` or `.slpz` file dropped onto the window: in front-end mode it follows
+    /// [`App::play_replay`] (parking Melee aside so Back to Melee returns to it); in a standalone
+    /// replay/match window it replaces the current session with the dropped replay directly.
+    fn open_dropped_replay(&mut self, path: std::path::PathBuf) {
+        if self.args.comm.is_some() || self.restoring.is_some() || self.booting.is_some() {
+            return;
+        }
+        if let Some(f) = &mut self.front {
+            f.panel.confirm = None;
+            self.play_replay(path);
+        } else {
+            self.first = None;
+            self.drain_loading();
+            self.drop_session();
+            self.stopped = None;
+            self.args.replay = Some(path.clone());
+            self.reap_retired_boots();
+            self.boot_started = Instant::now();
+            if self.meter.is_none()
+                && let Some(shown) = &self.shown
+            {
+                self.meter = Some(ui::Window::new(&self.gpu, shown));
+            }
+            if self.retired_boots.len() >= 2 {
+                for job in &self.retired_boots {
+                    job.cancel();
+                }
+                self.pending_replay_boot = Some(path);
+            } else {
+                self.spawn_replay_boot(path);
+            }
+        }
+        if let Some(s) = &self.shown {
+            s.window.request_redraw();
+        }
     }
 
     /// Spawns the background thread that loads `path` for the currently active `self.replay`.
@@ -5126,8 +5227,26 @@ impl App {
             // restored yet.
             (Restored::PowerOn, Some(why)) => self.halted(why, None),
             (Restored::ChangeDisc(disc), None) => {
-                if dialogs::confirm_change(&disc) {
-                    self.change_disc(disc);
+                if let Some(f) = &mut self.front {
+                    f.panel.open = true;
+                    f.panel.confirm = Some(front::Confirm {
+                        question: dialogs::change_disc_question(&disc),
+                        yes: text::Text::ChangeAndRestart.get().to_owned(),
+                        kind: front::ConfirmKind::ChangeDisc(disc),
+                    });
+                } else {
+                    let parent = self
+                        .shown
+                        .as_ref()
+                        .map(|s| std::sync::Arc::clone(&s.window));
+                    if dialogs::confirm_for(
+                        parent.as_deref(),
+                        &dialogs::change_disc_question(&disc),
+                        text::Text::ChangeAndRestart.get(),
+                    ) {
+                        settings::keep_disc(&disc);
+                        self.change_disc(disc);
+                    }
                 }
             }
             (Restored::ChangeDisc(_), Some(why)) => {
@@ -5460,6 +5579,11 @@ impl ApplicationHandler for App {
             {
                 self.show_again();
             }
+            WindowEvent::DroppedFile(path) => {
+                if cli::is_replay_path(&path) {
+                    self.open_dropped_replay(path);
+                }
+            }
             WindowEvent::KeyboardInput {
                 event:
                     KeyEvent {
@@ -5480,11 +5604,18 @@ impl ApplicationHandler for App {
                 }
                 if code == KeyCode::Escape && state == ElementState::Pressed {
                     // Escape opens the settings panel over the console, and closes it again (a
-                    // drop-down open in it closes first); without the panel, it quits.
+                    // drop-down or in-panel confirmation open in it closes first); without the
+                    // panel, it quits.
                     match &mut self.front {
                         // While Rebind… runs, it skips the input asked for.
                         Some(f) if f.panel.open && f.panel.controllers.capturing().is_some() => {
                             f.panel.controllers.skip();
+                        }
+                        Some(f) if f.panel.open && f.panel.confirm.is_some() => {
+                            f.panel.dismiss_confirm();
+                            if let Some(s) = &self.shown {
+                                s.window.request_redraw();
+                            }
                         }
                         Some(f) if f.panel.open => {
                             let popup = f.window.as_ref().is_some_and(ui::Window::popup_open);

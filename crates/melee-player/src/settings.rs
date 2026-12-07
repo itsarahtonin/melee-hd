@@ -156,21 +156,39 @@ pub fn why(e: &DiscError) -> String {
 /// been, asked first ([`crate::restore`]). Why not, in words for whoever picked it; none when the
 /// player said no to restoring it.
 pub fn playable(path: &Path, file: &str) -> Result<Option<Pending>, Option<String>> {
+    playable_for(None, path, file)
+}
+
+/// [`playable`], parenting any confirmation dialog to `parent` so fullscreen windows never hide it.
+pub fn playable_for(
+    parent: Option<&winit::window::Window>,
+    path: &Path,
+    file: &str,
+) -> Result<Option<Pending>, Option<String>> {
     match Disc::open(path) {
         Ok(_) => Ok(None),
-        Err(DiscError::NKit) => crate::restore::prepare(path, file),
+        Err(DiscError::NKit) => crate::restore::prepare_for(parent, path, file),
         Err(e) => Err(Some(why(&e))),
     }
 }
 
 /// Shows an error in a message box.
 pub fn error_box(text: &str) {
-    MessageDialog::new()
+    error_box_for(None, text);
+}
+
+/// Shows an error in a message box parented to `parent` when a window exists so fullscreen windows
+/// never obscure it.
+pub fn error_box_for(parent: Option<&winit::window::Window>, text: &str) {
+    let mut dialog = MessageDialog::new()
         .set_level(MessageLevel::Error)
         .set_title("melee-hd")
         .set_description(text)
-        .set_buttons(MessageButtons::Ok)
-        .show();
+        .set_buttons(MessageButtons::Ok);
+    if let Some(p) = parent {
+        dialog = dialog.set_parent(p);
+    }
+    dialog.show();
 }
 
 /// What the first launch's word came to.

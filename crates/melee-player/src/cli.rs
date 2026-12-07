@@ -182,11 +182,17 @@ pub(crate) struct Args {
     pub(crate) hidden: bool,
 }
 
+/// Whether `path` has a Slippi replay extension (`.slp` or `.slpz`, case-insensitive).
+pub(crate) fn is_replay_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("slp") || e.eq_ignore_ascii_case("slpz"))
+}
+
 /// The command line's usage, with the characters and stages melee-sim has ported.
 pub(crate) fn usage() -> String {
     let names = |keys: Vec<&str>| keys.join("|");
     format!(
-        "usage: melee-hd [--p1 NAME] [--p2 NAME] [--p3 NAME] [--p4 NAME] [--stage NAME] [--stocks N] [--minutes N] [--disc ISO] [--replay FILE] [--widescreen | --aspect W:H] [--no-screen-shake] [--pal-stock-icons] [--scale N] [--msaa 4] [--renderer fast|exact] [--one-thread] [--no-adapter] [--mute] [--size WxH] [--fullscreen] [--disc-speed fast|fast-flat|drive] [--bench TICKS [--resize-at TICK:WxH]] [--settings-shot FILE.png [--settings-tab settings|controllers|quick-match|recordings] [--shot-wait FRACTION]]\n\
+        "usage: melee-hd [REPLAY.slp|.slpz] [--p1 NAME] [--p2 NAME] [--p3 NAME] [--p4 NAME] [--stage NAME] [--stocks N] [--minutes N] [--disc ISO] [--replay FILE] [--widescreen | --aspect W:H] [--no-screen-shake] [--pal-stock-icons] [--scale N] [--msaa 4] [--renderer fast|exact] [--one-thread] [--no-adapter] [--mute] [--size WxH] [--fullscreen] [--disc-speed fast|fast-flat|drive] [--bench TICKS [--resize-at TICK:WxH]] [--settings-shot FILE.png [--settings-tab settings|controllers|quick-match|recordings] [--shot-wait FRACTION]]\n\
          characters: {}\n\
          stages: {}\n\
          latency: [--latency-log FILE.csv] [--latency-overlay] [--present mailbox|fifo|immediate] [--reflex off|on|boost] [--added-delay FRAMES] [--audio-exclusive | --audio-asio] [--tick-timing timer|auto|refresh|vrr] [--jit-margin MS] [--probe-flash] (tools/latency-probe's square, white while F9 is held)\n\
@@ -194,7 +200,7 @@ pub(crate) fn usage() -> String {
          filters: [--texture-filtering off|2|4|8|16] [--supersampling off|2|4] [--sharpening off|STRENGTH (0 to 100)] [--screen-filter none|crt|crt-royale|PRESET.slangp]\n\
          debug: [--flicker-scan] captures a presented frame that drops out for one frame\n\
          perf: [--perf-report FILE] [--refresh HZ] [--seed N]\n\
-         replays: [--no-record] [--replays DIR] [--compress-replays] each match under the Slippi ruleset is saved to DIR, else to replays in the settings folder, as .slp or compressed as .slpz; Vanilla saves none; --replay plays a .slp or a .slpz; [--viewer-script SCRIPT] the replay viewer's controls by the seconds from its start, for testing, as 2:pause,3:step,4:seek=900,6:fast,8:rewind,9:rewind-end\n\
+         replays: [--no-record] [--replays DIR] [--compress-replays] each match under the Slippi ruleset is saved to DIR, else to replays in the settings folder, as .slp or compressed as .slpz; Vanilla saves none; --replay FILE (or passing a .slp/.slpz file directly) plays a .slp or a .slpz; [--viewer-script SCRIPT] the replay viewer's controls by the seconds from its start, for testing, as 2:pause,3:step,4:seek=900,6:fast,8:rewind,9:rewind-end\n\
          special melee: [--special MODE] plays by a mode's rules: {}\n\
          developers: [--unfinished-stages] plays a stage or character not offered yet, which can stop mid-match; [--debug-level off|debug-rom|develop] the developer setting's debug level from power-on\n\
          console: [--power-on] boots Melee from power-on into its menus; [--ruleset vanilla|slippi] the ruleset it runs (Slippi's: no debug level; no memory card unless --slippi-save); [--slippi-save | --no-slippi-save] uses the saves folder's memory card under Slippi; [--inputs FILE.inputs] plays a recorded session from power-on (with --bench, headless); [--record-session FILE] [--no-session-record] [--saves DIR] [--holds SCRIPT] (scripted controllers by tick, MONKEY_HOLD's form) [--card-after FILE] (the card as the session leaves it)\n\
@@ -241,6 +247,18 @@ pub(crate) fn parse_args_os(args: Vec<std::ffi::OsString>) -> Result<Args, Strin
         match arg.into_string() {
             Ok(s) => utf8_args.push(s),
             Err(raw) => {
+                if !raw.to_string_lossy().starts_with('-')
+                    && is_replay_path(std::path::Path::new(&raw))
+                {
+                    if replay_override.is_some() {
+                        return Err(format!(
+                            "replay already given before {}",
+                            raw.to_string_lossy()
+                        ));
+                    }
+                    replay_override = Some(std::path::PathBuf::from(raw));
+                    continue;
+                }
                 return Err(format!(
                     "argument is not valid UTF-8: {}",
                     raw.to_string_lossy()
@@ -407,7 +425,11 @@ fn parse_args_from_inner(
                 a.minutes = value()?.parse().map_err(|_| "--minutes N")?;
             }
             "--replay" => {
-                a.replay = Some(std::path::PathBuf::from(value()?));
+                let path = value()?;
+                if a.replay.is_some() {
+                    return Err(format!("replay already given before {path}"));
+                }
+                a.replay = Some(std::path::PathBuf::from(path));
                 chosen = true;
             }
             "--no-adapter" => a.adapter = false,
@@ -661,6 +683,13 @@ fn parse_args_from_inner(
                 a.special = Some(Special::from_key(&v).ok_or("--special MODE")?);
             }
             "-h" | "--help" => return Err(String::new()),
+            other if !other.starts_with('-') && is_replay_path(std::path::Path::new(&other)) => {
+                if a.replay.is_some() {
+                    return Err(format!("replay already given before {other}"));
+                }
+                a.replay = Some(std::path::PathBuf::from(other));
+                chosen = true;
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -1647,5 +1676,33 @@ mod tests {
         }
 
         assert!(parse(&["--reflex", "turbo"]).is_err());
+    }
+
+    #[test]
+    fn positional_replay_file_parses_like_replay_flag() {
+        let slp = parse(&[r"C:\Replays\Game 2026.slp"]).expect("positional .slp");
+        assert_eq!(
+            slp.replay.as_deref(),
+            Some(std::path::Path::new(r"C:\Replays\Game 2026.slp"))
+        );
+        assert!(!slp.front);
+        assert!(!slp.power_on);
+
+        let slpz = parse(&["--fullscreen", "match.SLPZ", "--scale", "3"])
+            .expect("positional .SLPZ with flags");
+        assert_eq!(
+            slpz.replay.as_deref(),
+            Some(std::path::Path::new("match.SLPZ"))
+        );
+        assert!(slpz.fullscreen);
+        assert_eq!(slpz.scale, 3);
+        assert!(!slpz.front);
+
+        // Duplicate replays and non-replay positional arguments must still be rejected.
+        assert!(parse(&["a.slp", "b.slp"]).is_err());
+        assert!(parse(&["--replay", "a.slp", "b.slp"]).is_err());
+        assert!(parse(&["a.slp", "--replay", "b.slp"]).is_err());
+        assert!(parse(&["notes.txt"]).is_err());
+        assert!(parse(&["--bogus.slp"]).is_err());
     }
 }
