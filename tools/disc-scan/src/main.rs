@@ -123,11 +123,13 @@ fn walk(a: &Archive, start: u32, words: &dyn Fn(u32, u32) -> Option<u32>) -> Wal
 
 /// The offsets something in the archive points at or names: where its objects start.
 fn object_starts(a: &Archive) -> BTreeSet<u32> {
+    let data_len = a.data().len();
     let mut s: BTreeSet<u32> = a
         .relocs()
         .iter()
-        .filter(|&&r| r % 4 == 0)
-        .map(|&r| a.u32(r))
+        .copied()
+        .filter(|&r| r % 4 == 0 && (r as usize).checked_add(4).is_some_and(|e| e <= data_len))
+        .map(|r| a.u32(r))
         .collect();
     s.extend(a.publics().map(|(_, o)| o));
     s
@@ -367,12 +369,16 @@ fn colanims(disc: &Disc, files: &[String], file: &str, root: &str, field: Option
             continue;
         };
         let starts = object_starts(&a);
-        let end = starts
-            .range(t + 1..)
-            .next()
-            .copied()
-            .unwrap_or(a.data().len() as u32);
-        let n = (end - t) / 8;
+        let data_len = u32::try_from(a.data().len()).unwrap_or(u32::MAX);
+        if t >= data_len {
+            continue;
+        }
+        let end = t
+            .checked_add(1)
+            .and_then(|next| starts.range(next..).next().copied())
+            .unwrap_or(data_len)
+            .min(data_len);
+        let n = end.saturating_sub(t) / 8;
         println!("{name} {root} {field:?}: {n} color animations at {t:#x}");
         let mut owner_ops = BTreeSet::new();
         for i in 0..n {
@@ -1300,4 +1306,33 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_starts_ignores_out_of_bounds_relocations() {
+        // Minimal 32-byte DAT header + 8-byte data section + 2 relocations (one valid at 0x0,
+        // one out-of-bounds at 0x400) + 0 roots/externs.
+        let mut raw = Vec::new();
+        let file_size: u32 = 32 + 8 + 8;
+        let data_size: u32 = 8;
+        let reloc_count: u32 = 2;
+        for w in [file_size, data_size, reloc_count, 0, 0, 0, 0, 0] {
+            raw.extend_from_slice(&w.to_be_bytes());
+        }
+        // Data section: u32 at 0x0 = 0x4, u32 at 0x4 = 0.
+        raw.extend_from_slice(&4u32.to_be_bytes());
+        raw.extend_from_slice(&0u32.to_be_bytes());
+        // Relocations: 0x0 (valid) and 0x400 (out of bounds for 8-byte data section).
+        raw.extend_from_slice(&0u32.to_be_bytes());
+        raw.extend_from_slice(&0x400u32.to_be_bytes());
+
+        let archive = Archive::parse(&raw).expect("valid DAT with OOB relocation");
+        let starts = object_starts(&archive);
+        assert!(starts.contains(&4));
+        assert_eq!(starts.len(), 1);
+    }
 }

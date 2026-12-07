@@ -27,10 +27,14 @@ ticks=${TICKS:-30000}
 jobs=${JOBS:-1}
 case $jobs in
     ''|0*|*[!0-9]*)
-        echo "JOBS must be a positive decimal integer without leading zeros (got '$jobs')" >&2
+        echo "JOBS must be a positive decimal integer 1..1024 without leading zeros (got '$jobs')" >&2
         exit 2
         ;;
 esac
+if [ "${#jobs}" -gt 4 ] || [ "$jobs" -gt 1024 ]; then
+    echo "JOBS must be a positive decimal integer 1..1024 (got '$jobs')" >&2
+    exit 2
+fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 # The lists gather in cache folders of their own, without the shipped list's.

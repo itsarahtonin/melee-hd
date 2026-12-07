@@ -23,10 +23,15 @@ if not folders:
     sys.exit("merge-pipelines.py: at least one input cache folder is required")
 
 def read_entries(folder, name, head, size):
-    b = open(os.path.join(folder, name), 'rb').read()
+    path = os.path.join(folder, name)
+    with open(path, 'rb') as f:
+        b = f.read()
+    if len(b) < head:
+        sys.exit(f"merge-pipelines.py: {path} is shorter than its {head}-byte header ({len(b)} bytes)")
     mark = b[:head] if head else b''
     b = b[head:]
-    assert len(b) % size == 0, folder
+    if len(b) % size != 0:
+        sys.exit(f"merge-pipelines.py: {path} payload length {len(b)} is not a multiple of {size}")
     return mark, [b[j:j + size] for j in range(0, len(b), size)]
 
 def merge(name, head, size):
@@ -36,13 +41,14 @@ def merge(name, head, size):
         if head:
             if mark is None:
                 mark = m
-            assert m == mark, f
+            elif m != mark:
+                sys.exit(f"merge-pipelines.py: {os.path.join(f, name)} header {m!r} does not match {mark!r}")
         for e in items:
             if e not in seen:
                 seen.add(e)
                 entries.append(e)
     data = (mark or b'') + b''.join(entries)
-    return data, {e: idx for idx, e in enumerate(entries)}, len(entries)
+    return data, {e: idx for idx, e in enumerate(entries)}, len(entries), mark
 
 def write_atomic(path, data):
     tmp = f"{path}.{os.getpid()}.tmp"
@@ -59,19 +65,29 @@ def write_atomic(path, data):
             pass
         raise
 
-uber_bytes, uber_idx, uber_n = merge('pipelines.bin', 0, 32)
-spec_bytes, spec_idx, spec_n = merge('specialized-pipelines.bin', 4, 4 * (8 + 84))
+uber_bytes, uber_idx, uber_n, _ = merge('pipelines.bin', 0, 32)
+spec_bytes, spec_idx, spec_n, spec_mark = merge('specialized-pipelines.bin', 4, 4 * (8 + 84))
 
 first_run_bytes = None
 if first_runs:
     lines = ["# Shipped list indices for each ruleset's idle power-on (tools/bench/collect-pipelines.sh)."]
     for name, folder in first_runs:
-        _, items = read_entries(folder, 'specialized-pipelines.bin', 4, 4 * (8 + 84))
-        idxs = [str(spec_idx[e]) for e in items if e in spec_idx]
+        m, items = read_entries(folder, 'specialized-pipelines.bin', 4, 4 * (8 + 84))
+        if m != spec_mark:
+            sys.exit(f"merge-pipelines.py: --first-run {name} specialized header {m!r} does not match {spec_mark!r}")
+        idxs = []
+        for e in items:
+            if e not in spec_idx:
+                sys.exit(f"merge-pipelines.py: --first-run {name} specialized entry missing from merged list")
+            idxs.append(str(spec_idx[e]))
         lines.append(f"{name} {' '.join(idxs)}")
     for name, folder in first_runs:
         _, items = read_entries(folder, 'pipelines.bin', 0, 32)
-        idxs = [str(uber_idx[e]) for e in items if e in uber_idx]
+        idxs = []
+        for e in items:
+            if e not in uber_idx:
+                sys.exit(f"merge-pipelines.py: --first-run {name} uber entry missing from merged list")
+            idxs.append(str(uber_idx[e]))
         lines.append(f"{name}_uber {' '.join(idxs)}")
     first_run_bytes = ('\n'.join(lines) + '\n').encode('utf-8')
 
