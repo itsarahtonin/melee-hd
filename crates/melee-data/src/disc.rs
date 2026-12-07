@@ -16,6 +16,39 @@ use nod::read::{DiscOptions, DiscReader, PartitionMeta, PartitionOptions, Partit
 /// while blocking corrupt multi-GB FST lengths).
 const MAX_DISC_FILE_BYTES: u32 = 1536 * 1024 * 1024;
 
+/// Opens `path` nonblockingly on Unix and rejects non-regular files (directories, FIFOs,
+/// sockets) with [`std::io::ErrorKind::InvalidInput`] so disc and tool readers never hang on a
+/// Unix FIFO with no writer.
+fn open_regular_disc_file(path: &Path) -> Result<(std::fs::File, std::fs::Metadata), DiscError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(DiscError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "disc image path is not a regular file",
+        )));
+    }
+    Ok((file, meta))
+}
+
+/// Reads a regular file whole without blocking on a Unix FIFO.
+pub fn read_regular_file(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
+    let (mut file, meta) = open_regular_disc_file(path.as_ref()).map_err(|e| match e {
+        DiscError::Io(io) => io,
+        other => std::io::Error::other(other),
+    })?;
+    let mut out = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.read_to_end(&mut out)?;
+    Ok(out)
+}
+
 /// Validates CISO, GCZ, WIA, RVZ, WBFS, TGC, and NFS container headers before handing `path` to
 /// `nod`, catching zero/huge block sizes, shift overflows, non-monotonic offset tables, and
 /// implausible table counts before `nod` panics or allocates gigabytes.
@@ -46,21 +79,7 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
     let be32 = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
     let be64 = |b: &[u8], at: usize| u64::from_be_bytes(b[at..at + 8].try_into().unwrap());
 
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let mut file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(DiscError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "disc image path is not a regular file",
-        )));
-    }
+    let (mut file, meta) = open_regular_disc_file(path)?;
     let file_len = meta.len();
     if file_len < 4 {
         return Ok(());
@@ -314,6 +333,20 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
             total_sectors = total_sectors
                 .checked_add(num)
                 .ok_or_else(|| invalid("NFS LBA sector count overflow"))?;
+        }
+        // Also preflight NFS companion files (`htk.bin` and `hif_000000.nfs`) nonblockingly so a
+        // Unix FIFO at either companion path never hangs `nod::DiscReader::new`.
+        if let Some(dir) = path.parent() {
+            for companion in ["htk.bin", "hif_000000.nfs"] {
+                let p = dir.join(companion);
+                if p != path {
+                    match open_regular_disc_file(&p) {
+                        Ok(_) => {}
+                        Err(DiscError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
         }
     }
     Ok(())

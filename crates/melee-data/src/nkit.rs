@@ -813,6 +813,21 @@ pub fn restore_expected(
     Restored::open_with_cancel(nkit, Some(expected_crc32), &mut progress)?.write_rvz(out, progress)
 }
 
+/// Like [`restore_expected`], returning the held [`OutputLock`] (when supported by the filesystem)
+/// so the caller can write its verification sidecar stamp before releasing the exclusive lock.
+pub fn restore_expected_locked(
+    nkit: &Path,
+    expected_crc32: u32,
+    out: &Path,
+    mut progress: impl FnMut(Step) -> ControlFlow<()>,
+) -> Result<Option<OutputLock>, NKitError> {
+    Restored::open_with_cancel(nkit, Some(expected_crc32), &mut progress)?.write_rvz_then_locked(
+        out,
+        progress,
+        |_| {},
+    )
+}
+
 /// Checks the disc image at `path` against the CRC32 `recorded`, read whole through nod.
 pub fn verify_file(path: &Path, recorded: u32) -> Result<(), NKitError> {
     verify_file_with(path, recorded, |_| ControlFlow::Continue(()))
@@ -919,9 +934,19 @@ impl Restored {
     fn write_rvz_then(
         self,
         out: &Path,
-        mut progress: impl FnMut(Step) -> ControlFlow<()>,
+        progress: impl FnMut(Step) -> ControlFlow<()>,
         between: impl FnOnce(&Path),
     ) -> Result<(), NKitError> {
+        let _lock = self.write_rvz_then_locked(out, progress, between)?;
+        Ok(())
+    }
+
+    fn write_rvz_then_locked(
+        self,
+        out: &Path,
+        mut progress: impl FnMut(Step) -> ControlFlow<()>,
+        between: impl FnOnce(&Path),
+    ) -> Result<Option<OutputLock>, NKitError> {
         static NEXT_PART: AtomicU64 = AtomicU64::new(0);
         struct PartGuard {
             path: PathBuf,
@@ -1027,7 +1052,7 @@ impl Restored {
         if let Ok(d) = std::fs::File::open(dir) {
             let _ = d.sync_all();
         }
-        Ok(())
+        Ok(_restore_lock)
     }
 }
 
