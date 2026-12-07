@@ -312,45 +312,37 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
             }
         }
     } else if magic == NFS_MAGIC {
-        validate_nfs_header(&mut file, file_len, Some(magic))?;
-        // Also preflight NFS companion files (`../code/htk.bin`, fallback `htk.bin`, and numbered
-        // `hif_XXXXXX.nfs` members) in the canonical image directory nonblockingly so a Unix FIFO
-        // at any companion path `nod` will open never hangs `nod::DiscReader::new`, and validate
-        // canonical `hif_000000.nfs`'s header when a different member was selected.
+        let mut num_parts = validate_nfs_header(&mut file, file_len, Some(magic))?;
+        // Also preflight NFS companion files (`../code/htk.bin`, fallback `htk.bin`, and the
+        // numbered `hif_XXXXXX.nfs` members required by member zero's header) nonblockingly so a
+        // Unix FIFO at any companion path `nod` will open never hangs `nod::DiscReader::new`, and
+        // validate canonical `hif_000000.nfs`'s header when a different member was selected.
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if let Some(dir) = canon.parent() {
-            let mut key_found = false;
-            if let Some(parent) = dir.parent() {
-                let primary_key = parent.join("code").join("htk.bin");
-                if primary_key == canon || primary_key == path {
-                    key_found = true;
-                } else {
-                    match open_regular_disc_file(&primary_key) {
-                        Ok(_) => key_found = true,
-                        Err(DiscError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-            if !key_found {
-                let fallback_key = dir.join("htk.bin");
-                if fallback_key != canon && fallback_key != path {
-                    match open_regular_disc_file(&fallback_key) {
-                        Ok(_) => {}
-                        Err(DiscError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e),
-                    }
-                }
+            let primary_key = dir
+                .parent()
+                .map(|parent| parent.join("code").join("htk.bin"));
+            let resolved_key = primary_key
+                .as_deref()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+                .or_else(|| std::fs::canonicalize(dir.join("htk.bin")).ok());
+            if let Some(key_path) = resolved_key
+                && key_path != canon
+                && key_path != path
+            {
+                open_regular_disc_file(&key_path)?;
             }
             let member0 = dir.join("hif_000000.nfs");
             if member0 != canon && member0 != path {
                 match open_regular_disc_file(&member0) {
-                    Ok((mut f0, m0)) => validate_nfs_header(&mut f0, m0.len(), None)?,
+                    Ok((mut f0, m0)) => {
+                        num_parts = validate_nfs_header(&mut f0, m0.len(), None)?;
+                    }
                     Err(DiscError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e),
                 }
             }
-            for idx in 1..64u32 {
+            for idx in 1..num_parts.min(64) {
                 let p = dir.join(format!("hif_{idx:06}.nfs"));
                 if p == canon || p == path {
                     continue;
@@ -367,14 +359,18 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
 }
 
 /// Validates an NFS (`EGGS`..`SGGE`) header, rejecting truncated headers, zero/excessive LBA
-/// ranges, and range/sector count overflows before `nod` parses member zero.
+/// ranges, and range/sector count overflows before `nod` parses member zero, and returns the
+/// number of `hif_XXXXXX.nfs` parts referenced by the header (matching `nod`'s
+/// `NFSHeader::calculate_num_files`).
 fn validate_nfs_header(
     file: &mut std::fs::File,
     file_len: u64,
     pre_read_magic: Option<[u8; 4]>,
-) -> Result<(), DiscError> {
+) -> Result<u32, DiscError> {
     const NFS_MAGIC: [u8; 4] = *b"EGGS";
     const NFS_END_MAGIC: [u8; 4] = *b"SGGE";
+    const NFS_SECTOR_SIZE: u64 = 0x8000;
+    const NFS_PART_SIZE: u64 = 0xFA0_0000;
     let invalid = |msg: &'static str| {
         DiscError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
     };
@@ -407,7 +403,9 @@ fn validate_nfs_header(
             .checked_add(num)
             .ok_or_else(|| invalid("NFS LBA sector count overflow"))?;
     }
-    Ok(())
+    let total_bytes = u64::from(total_sectors) * NFS_SECTOR_SIZE + 0x200;
+    let num_parts = total_bytes.div_ceil(NFS_PART_SIZE).max(1) as u32;
+    Ok(num_parts)
 }
 
 /// Game ID and revision of the supported disc.
