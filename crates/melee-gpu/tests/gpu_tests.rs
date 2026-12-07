@@ -65,9 +65,11 @@ fn gpu_tests_get_their_gpu_from_the_testing_module() {
     assert!(!files.is_empty(), "no sources under {}", root.display());
     let mut found = Vec::new();
     for path in &files {
-        // The module itself, and this file's list.
+        // The module itself, this file's list, and Reflex's NVIDIA-only live smoke tests (which
+        // skip non-NVIDIA/software adapters and must test Vulkan extension device creation).
         if path.ends_with("melee-gpu/src/testing.rs")
             || path.ends_with("melee-gpu/tests/gpu_tests.rs")
+            || path.ends_with("melee-player/src/reflex.rs")
         {
             continue;
         }
