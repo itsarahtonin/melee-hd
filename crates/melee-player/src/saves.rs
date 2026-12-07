@@ -432,8 +432,18 @@ impl Kept {
         written
     }
 
-    /// Writes `bytes` to this session's stable per-filename `.unsaved-*` recovery path.
+    /// Whether this save keeper opened read-only because another import held `.import.lock` at boot.
+    pub fn is_writes_disabled(&self) -> bool {
+        self.writes_disabled
+    }
+
+    /// Writes `bytes` to this session's stable per-filename `.unsaved-*` recovery path, clearing
+    /// any previously queued stale-cleanup retry for `name` so the new recovery copy is not unlinked.
     fn write_recovery_for(&mut self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        self.recovery_cleanup_attempts.remove(name);
+        if self.recovery_cleanup_attempts.is_empty() {
+            self.cleanup_retry_after = None;
+        }
         let path = self
             .recovery_paths
             .entry(name.to_owned())
@@ -964,7 +974,8 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
                     }
                     Err(crate::recordings::ReadCappedError::Io(e)) => return Err(e),
                     Err(crate::recordings::ReadCappedError::NotRegular) => {
-                        if name.eq_ignore_ascii_case(SAVE_FILE) {
+                        let lower = name.to_ascii_lowercase();
+                        if name.eq_ignore_ascii_case(SAVE_FILE) || import_lower.contains(&lower) {
                             return Err(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
                                 format!("existing save {name} is not a regular file"),
@@ -973,7 +984,8 @@ pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
                         continue;
                     }
                     Err(crate::recordings::ReadCappedError::TooLarge(_)) => {
-                        if name.eq_ignore_ascii_case(SAVE_FILE) {
+                        let lower = name.to_ascii_lowercase();
+                        if name.eq_ignore_ascii_case(SAVE_FILE) || import_lower.contains(&lower) {
                             return Err(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
                                 format!(
@@ -1330,9 +1342,6 @@ pub fn unlocked(dir: &Path) -> Option<bool> {
     l.data.map(|d| melee_save::unlock::is_unlocked(&d.save))
 }
 
-/// Unlocks everything in the folder's save (`unlock::unlock_all`), written as the game's save
-/// writes it, at `now` (seconds since 2000-01-01, the clock's); the old save kept in the
-/// backups. Records stay.
 /// Acquires the import lock, falling back to `Ok(None)` only on filesystems that do not support
 /// advisory locks (`ErrorKind::Unsupported`) while still rejecting contention (`WouldBlock`) and
 /// real I/O errors.
@@ -1347,6 +1356,9 @@ fn acquire_import_lock_or_unsupported(dir: &Path) -> std::io::Result<Option<Impo
     }
 }
 
+/// Unlocks everything in the folder's save (`unlock::unlock_all`), written as the game's save
+/// writes it, at `now` (seconds since 2000-01-01, the clock's); the old save kept in the
+/// backups. Records stay.
 pub fn unlock_all(dir: &Path, now: u32) -> Result<(), String> {
     let _import_lock = acquire_import_lock_or_unsupported(dir).map_err(|e| e.to_string())?;
     let existing = read_dir(dir);
@@ -2032,6 +2044,27 @@ mod tests {
             assert!(
                 recoveries6_reverted.is_empty(),
                 "reverting to boot state in read-only mode must remove stale .unsaved-* copy"
+            );
+            // If a prior cleanup failed and queued a retry, writing a fresh recovery copy for
+            // the same file must cancel that pending cleanup instead of deleting the new save.
+            kept6.recovery_cleanup_attempts.insert(SAVE_FILE.into(), 1);
+            kept6.cleanup_retry_after = Some(Instant::now() - Duration::from_secs(1));
+            kept6.last_write_gen = None;
+            assert!(kept6.update_card(&card6_v2).is_empty());
+            assert!(
+                !kept6.recovery_cleanup_attempts.contains_key(SAVE_FILE),
+                "writing a fresh recovery copy must clear stale cleanup tracking"
+            );
+            kept6.retry_pending_recovery_cleanups();
+            let recoveries6_fresh: Vec<_> = std::fs::read_dir(&dir6)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".unsaved-"))
+                .collect();
+            assert_eq!(
+                recoveries6_fresh.len(),
+                1,
+                "stale cleanup retry must not delete a newly written recovery copy"
             );
         }
         // Failed recovery write (missing directory) must report failure (`retry_after.is_some()`).

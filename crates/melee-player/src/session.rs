@@ -365,6 +365,15 @@ impl Session {
         true
     }
 
+    /// Whether this session's save keeper opened read-only because another import held the lock at
+    /// startup.
+    pub(crate) fn saves_read_only(&self) -> bool {
+        self.console
+            .as_ref()
+            .and_then(|p| p.kept.as_ref())
+            .is_some_and(saves::Kept::is_writes_disabled)
+    }
+
     /// Drops the save keeper so shutting down or restarting after an external Save Import or
     /// Unlock All cannot flush deferred pre-import card changes over the newly written active save.
     pub(crate) fn discard_pending_saves(&mut self) {

@@ -562,6 +562,7 @@ pub enum Video {
         out_path: PathBuf,
         size: (u32, u32),
         pipe_timeout: Duration,
+        killed: bool,
     },
     Avi(Avi),
 }
@@ -646,6 +647,7 @@ impl Video {
                     out_path: path.to_owned(),
                     size,
                     pipe_timeout: FFMPEG_DEFAULT_TIMEOUT,
+                    killed: false,
                 })
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -682,6 +684,7 @@ impl Video {
                 child,
                 pipe,
                 pipe_timeout,
+                killed,
                 ..
             } => {
                 let res = pipe
@@ -693,6 +696,7 @@ impl Video {
                     Err(PipeWaitError::Closed) => Err("ffmpeg's input closed".into()),
                     Err(PipeWaitError::Io(e)) => Err(format!("ffmpeg: {e}")),
                     Err(PipeWaitError::TimedOut) => {
+                        *killed = true;
                         kill_and_join_ffmpeg(child, pipe);
                         Err(format!(
                             "ffmpeg timed out after {} ms accepting frames",
@@ -712,16 +716,22 @@ impl Video {
                 child,
                 pipe,
                 pipe_timeout,
+                killed,
                 ..
             } => {
                 let Some(p) = pipe.as_ref() else {
-                    return Ok(());
+                    return if *killed {
+                        Err("ffmpeg was terminated after timing out".into())
+                    } else {
+                        Ok(())
+                    };
                 };
                 match p.flush(*pipe_timeout) {
                     Ok(()) => Ok(()),
                     Err(PipeWaitError::Closed) => Err("ffmpeg's input closed".into()),
                     Err(PipeWaitError::Io(e)) => Err(format!("ffmpeg: {e}")),
                     Err(PipeWaitError::TimedOut) => {
+                        *killed = true;
                         kill_and_join_ffmpeg(child, pipe);
                         Err(format!(
                             "ffmpeg timed out after {} ms flushing frames",
@@ -742,8 +752,12 @@ impl Video {
                 pipe,
                 out_path,
                 pipe_timeout,
+                killed,
                 ..
             } => {
+                if *killed {
+                    return Err("ffmpeg was terminated after timing out".into());
+                }
                 // Flush and close stdin on the writer thread with a bounded timeout so a wedged
                 // encoder cannot hang `finish()` before `wait_or_kill`, then wait while output
                 // makes forward progress.
@@ -751,6 +765,7 @@ impl Video {
                     match p.close_and_wait(*pipe_timeout, Some(out_path.as_path())) {
                         Ok(err) => err,
                         Err(()) => {
+                            *killed = true;
                             if let Some(c) = child.take() {
                                 kill_and_reap_bounded(c, Duration::from_millis(500));
                             }
@@ -1596,6 +1611,7 @@ mod tests {
             out_path: PathBuf::new(),
             size: (2, 2),
             pipe_timeout: Duration::from_secs(5),
+            killed: false,
         };
         // Queue a small chunk so `finish()` flushes into the broken pipe.
         let _ = video.frame(&[0u8; 64]);
@@ -1627,6 +1643,7 @@ mod tests {
             out_path: PathBuf::new(),
             size: (2, 2),
             pipe_timeout: Duration::from_secs(5),
+            killed: false,
         };
         drop(dropped);
     }
@@ -1658,6 +1675,7 @@ mod tests {
             out_path: PathBuf::new(),
             size: (256, 256),
             pipe_timeout: Duration::from_millis(200),
+            killed: false,
         };
         let big_frame = vec![0x5Au8; 256 * 256 * 4];
         let start = Instant::now();
@@ -1669,7 +1687,12 @@ mod tests {
                 break;
             }
         }
-        if !timed_out {
+        if timed_out {
+            let err = video
+                .finish()
+                .expect_err("finish after timeout-kill must report error");
+            assert!(err.contains("terminated"), "unexpected error: {err}");
+        } else {
             let err = video.finish().expect_err("wedged child must time out");
             assert!(err.contains("timed out"), "unexpected error: {err}");
         }

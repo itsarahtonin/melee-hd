@@ -555,6 +555,7 @@ struct App {
     /// Reusable scratch buffer for draining GPU completion timestamps without per-frame
     /// allocations.
     done_buf: Vec<(u64, Instant)>,
+    matched_late_buf: Vec<LateInFlight>,
     /// Reusable scratch buffer for F3 / Advanced pacing graph snapshots without per-frame
     /// allocations.
     pacing_buf: latency::PacingSnapshot,
@@ -1699,6 +1700,7 @@ impl App {
         } else if long && !f.draws.is_empty() {
             // A long tick's frame is the scene's first after the load: it waits until the load's
             // length has passed, the frame from before the load on screen meanwhile.
+            self.live.reset_pacing_gap();
             self.hold.tick(Some(f), plan.due, later);
         } else {
             let drew = !f.draws.is_empty() && plan.render && !self.panel_pauses();
@@ -1935,7 +1937,8 @@ impl App {
         } else {
             done.clear();
         }
-        let mut matched_late: Vec<LateInFlight> = Vec::new();
+        let mut matched_late = std::mem::take(&mut self.matched_late_buf);
+        matched_late.clear();
         for (id, at) in done.drain(..) {
             if let Some(f) = self.inflight.iter_mut().find(|f| f.id == id) {
                 f.done_at = Some(at);
@@ -1948,7 +1951,7 @@ impl App {
         self.done_buf = done;
         if !matched_late.is_empty() {
             matched_late.sort_by_key(|e| e.frame.number);
-            for e in matched_late {
+            for e in matched_late.drain(..) {
                 let number = e.frame.number;
                 let same_display = e.frame.display_gen == self.display_gen;
                 let gpu_missed = self.finish_inflight(e.frame, false);
@@ -1959,6 +1962,7 @@ impl App {
             }
             self.drain_pending_displays(Instant::now());
         }
+        self.matched_late_buf = matched_late;
     }
 
     /// Takes in the frames the GPU finished: their costs and missed refreshes, and their log
@@ -4033,9 +4037,17 @@ impl App {
                     .as_mut()
                     .is_none_or(|a| a.session.flush_pending_saves());
                 if !flushed_active || !flushed_aside {
-                    settings::error_box(
-                        "Couldn't flush unsaved in-session save changes to the save folder; Export was cancelled so it doesn't export stale data.",
-                    );
+                    let read_only = self.session.as_ref().is_some_and(Session::saves_read_only)
+                        || self
+                            .aside
+                            .as_ref()
+                            .is_some_and(|a| a.session.saves_read_only());
+                    let msg = if read_only {
+                        "This session opened the save folder read-only (another save import was in progress at startup), so in-session changes have not been written to the save folder; Export was cancelled so it doesn't export an older save."
+                    } else {
+                        "Couldn't flush unsaved in-session save changes to the save folder; Export was cancelled so it doesn't export stale data."
+                    };
+                    settings::error_box(msg);
                 } else {
                     let save_dir = self.save_dir();
                     if let Some(f) = &mut self.front {
@@ -6306,6 +6318,7 @@ fn run(
         vrr_said: None,
         displayed_buf: Vec::new(),
         done_buf: Vec::new(),
+        matched_late_buf: Vec::new(),
         pacing_buf: latency::PacingSnapshot::default(),
         grid_mismatch_streak: 0,
         last_refresh_probe: None,
