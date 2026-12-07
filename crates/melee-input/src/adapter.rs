@@ -88,6 +88,9 @@ pub struct Adapter {
 struct Shared {
     /// The latest report, while the adapter is open, and when it came.
     report: Option<([u8; REPORT_LEN], Instant)>,
+    /// Whether the current adapter connection delivered at least one valid report (retained across
+    /// early stall cleanup so `run` logs a disconnect rather than a driver/open failure).
+    was_open: bool,
     ports: [Port; 4],
     /// The motors the game wants on, and those the adapter was last confirmed told (`None` until
     /// an initial rumble write succeeds on the current connection).
@@ -336,7 +339,7 @@ impl Inner {
                     for p in s.phob.iter_mut().flatten() {
                         p.reset();
                     }
-                    s.report.take().is_some()
+                    std::mem::take(&mut s.was_open) || s.report.take().is_some()
                 };
                 if self.stop.load(Ordering::Acquire) {
                     return;
@@ -527,6 +530,7 @@ impl Inner {
                 let mut s = self.lock();
                 if valid_report {
                     s.take(data.try_into().unwrap(), at);
+                    s.was_open = true;
                     if first {
                         eprintln!("input: GameCube adapter connected");
                         first = false;
