@@ -334,17 +334,15 @@ pub fn count_attack(r: &mut Running, gobj: GObjId) {
 /// Electrode), the growth to the Pokémon's size and the sizes it pulses through.
 #[doc(alias = "it_8027AAA0")]
 pub fn set_release_vars(r: &mut Running, ball: GObjId, gobj: GObjId, kind: i32) {
-    let a = |off| r.data.f32(ball_attr(r, ball, off));
+    let ball_base = ball_attr(r, ball, 0);
+    let a = |off| r.data.f32(ball_base.at(off));
     let (fall, fall_max) = if kind == ItKind::Electrode {
         (0.0, 0.0)
     } else {
         (a(0xC), a(0x10))
     };
     let (frames, grow) = (a(0x14), a(0x18));
-    let (size_frames, sizes_n) = (a(0x34), r.data.u32(ball_attr(r, ball, 0x38)) as i32);
-    let sizes: Vec<f32> = (0..sizes_n.max(0) as u32)
-        .map(|i| a(0x1C + 4 * i))
-        .collect();
+    let (size_frames, sizes_n) = (a(0x34), r.data.u32(ball_base.at(0x38)) as i32);
     let scale = attr_of(item(r.game, gobj)).f32(r.data, data::attr::SCALE);
     let v = vars(r.game, gobj);
     v.set_f32(spawn::FALL, fall);
@@ -361,8 +359,12 @@ pub fn set_release_vars(r: &mut Running, ball: GObjId, gobj: GObjId, kind: i32) 
     v.set_f32(spawn::PHASE, 0.0);
     v.set_f32(spawn::SIZE_NEXT, 0.0);
     v.set_f32(spawn::SIZE_LEFT, 0.0);
-    for (i, s) in sizes.into_iter().enumerate() {
-        v.set_f32(spawn::SIZES + 4 * i, mem(fp::fmuls(reg(s), reg(scale))));
+    for i in 0..sizes_n.max(0) as u32 {
+        let s = r.data.f32(ball_base.at(0x1C + 4 * i));
+        v.set_f32(
+            spawn::SIZES + 4 * i as usize,
+            mem(fp::fmuls(reg(s), reg(scale))),
+        );
     }
 }
 
