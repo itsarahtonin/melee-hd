@@ -46,10 +46,20 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
     let be32 = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
     let be64 = |b: &[u8], at: usize| u64::from_be_bytes(b[at..at + 8].try_into().unwrap());
 
-    let mut file = std::fs::File::open(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Ok(());
+        return Err(DiscError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "disc image path is not a regular file",
+        )));
     }
     let file_len = meta.len();
     if file_len < 4 {
@@ -1124,6 +1134,37 @@ mod tests {
             Err(DiscError::InvalidFst(_))
         ));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disc_and_nkit_preflight_reject_unix_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = std::env::temp_dir().join(format!("melee-hd-disc-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe.iso");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path and `0o600` is a valid mode.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let Err(err) = Disc::open(&fifo) else {
+            panic!("FIFO must fail Disc::open without blocking");
+        };
+        assert!(
+            matches!(err, DiscError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "unexpected Disc::open error: {err}"
+        );
+        let Err(nkit_err) = crate::nkit::Header::of(&fifo) else {
+            panic!("FIFO must fail Header::of without blocking");
+        };
+        assert!(
+            matches!(nkit_err, NKitError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "unexpected Header::of error: {nkit_err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
