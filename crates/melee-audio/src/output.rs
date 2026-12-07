@@ -1993,12 +1993,15 @@ mod tests {
             played > RATE as usize * 4 / 10,
             "{played} samples played in the half second after"
         );
-        // Pinning the default device by its name switches routing mode (System Default -> pinned)
-        // and must reopen once; re-applying the same pinned name must not reopen again.
+        // On CPAL (macOS/Linux/fallback), pinning the default device by its name switches routing
+        // mode (System Default -> pinned) and must reopen once; native Windows WASAPI compares
+        // endpoint ID + exclusive mode, so pinning the already-open default endpoint does not
+        // reopen. Re-applying the same configuration must never reopen on either backend.
         let default = cpal::default_host()
             .default_output_device()
             .and_then(|d| device_name(&d));
         let mut expected_opens = 2u32;
+        let routes_via_cpal = !out.describe.contains("WASAPI");
         if let Some(name) = default
             && cpal::default_host()
                 .output_devices()
@@ -2009,11 +2012,13 @@ mod tests {
                 ..OutputOptions::default()
             });
             play_silence(&mut out, 300);
-            expected_opens += 1;
+            if routes_via_cpal {
+                expected_opens += 1;
+            }
             assert_eq!(
                 out.opened(),
                 expected_opens,
-                "pinning default device by name must reopen to switch routing mode"
+                "pinning default device by name reopen behavior mismatch"
             );
             out.configure(&OutputOptions {
                 device: Some(name),
@@ -2031,11 +2036,13 @@ mod tests {
                 ..OutputOptions::default()
             });
             play_silence(&mut out, 300);
-            expected_opens += 1;
+            if routes_via_cpal {
+                expected_opens += 1;
+            }
             assert_eq!(
                 out.opened(),
                 expected_opens,
-                "switching from pinned device back to unpinned default must reopen"
+                "switching from pinned device back to unpinned default reopen behavior mismatch"
             );
         }
         // Re-applying an unpinned fallback/default configuration when already unpinned must not reopen.
