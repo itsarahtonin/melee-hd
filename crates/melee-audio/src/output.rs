@@ -952,11 +952,13 @@ impl Control {
             .clone()
     }
 
-    /// Returns whether the configured device target differs from `current_name` without cloning
-    /// `OutputOptions` on every 20 ms poll tick.
-    fn wants_device_poll(&self, current_name: &str) -> bool {
+    /// Returns whether the configured device target differs from `(current_name, pinned)` without
+    /// cloning `OutputOptions` on every 20 ms poll tick. When the open stream is default-following
+    /// (`!pinned`), polling stays active even if the user later pinned `current_name` explicitly
+    /// (since CoreAudio builds default-following vs pinned streams differently).
+    fn wants_device_poll(&self, current_name: &str, pinned: bool) -> bool {
         let opts = self.options.lock().unwrap_or_else(|e| e.into_inner());
-        opts.device.as_deref() != Some(current_name)
+        !pinned || opts.device.as_deref() != Some(current_name)
     }
 
     fn stopping(&self) -> bool {
@@ -1393,11 +1395,11 @@ fn run_cpal(ring: &Arc<Ring>, ctl: &Arc<Control>, mut first: Option<mpsc::Sender
         ctl.lost.store(false, Ordering::Relaxed);
         let options = ctl.options();
         let reopen = first.is_none();
-        let opened = cpal_device(&host, &options).and_then(|(device, name, id)| {
-            open_cpal(&device, ring, ctl, reopen).map(|o| (o, name, id))
+        let opened = cpal_device(&host, &options).and_then(|(device, name, id, pinned)| {
+            open_cpal(&device, ring, ctl, reopen).map(|o| (o, name, id, pinned))
         });
         match opened {
-            Ok(((stream, rate, buffer), name, id)) => {
+            Ok(((stream, rate, buffer), name, id, pinned)) => {
                 said = false;
                 ctl.opened.fetch_add(1, Ordering::Relaxed);
                 let info = Info {
@@ -1441,15 +1443,18 @@ fn run_cpal(ring: &Arc<Ring>, ctl: &Arc<Control>, mut first: Option<mpsc::Sender
                     let recheck = ctl.recheck.swap(false, Ordering::AcqRel);
                     let look = recheck
                         || (looked.elapsed() >= Duration::from_secs(1)
-                            && ctl.wants_device_poll(&name));
+                            && ctl.wants_device_poll(&name, pinned));
                     if look {
                         looked = Instant::now();
                         let opts = ctl.options();
                         let same = match cpal_device(&host, &opts) {
-                            Ok((_, wanted_name, wanted_id)) => match (&id, &wanted_id) {
-                                (Some(a), Some(b)) => a == b,
-                                _ => wanted_name == name,
-                            },
+                            Ok((_, wanted_name, wanted_id, wanted_pinned)) => {
+                                wanted_pinned == pinned
+                                    && match (&id, &wanted_id) {
+                                        (Some(a), Some(b)) => a == b,
+                                        _ => wanted_name == name,
+                                    }
+                            }
                             Err(_) => false,
                         };
                         if !same {
@@ -1476,25 +1481,26 @@ fn run_cpal(ring: &Arc<Ring>, ctl: &Arc<Control>, mut first: Option<mpsc::Sender
     }
 }
 
-/// The device `options` name while it's there, else the default, its name, and its stable ID when
-/// the backend provides one.
+/// The device `options` name while it's there, else the default, its name, its stable ID when
+/// the backend provides one, and whether the device was explicitly pinned (`true`) vs resolved
+/// via `default_output_device()` (`false`, which on macOS CoreAudio follows system default changes).
 fn cpal_device(
     host: &cpal::Host,
     options: &OutputOptions,
-) -> Result<(cpal::Device, String, Option<cpal::DeviceId>), String> {
+) -> Result<(cpal::Device, String, Option<cpal::DeviceId>, bool), String> {
     if let Some(want) = &options.device
         && let Ok(mut all) = host.output_devices()
         && let Some(d) = all.find(|d| device_name(d).as_deref() == Some(want.as_str()))
     {
         let id = d.id().ok();
-        return Ok((d, want.clone(), id));
+        return Ok((d, want.clone(), id, true));
     }
     let d = host
         .default_output_device()
         .ok_or("no audio output device")?;
     let id = d.id().ok();
     let name = device_name(&d).unwrap_or_else(|| "the default device".to_owned());
-    Ok((d, name, id))
+    Ok((d, name, id, false))
 }
 
 /// A device through cpal, shared, with buffers of about 5 ms where it allows that.
