@@ -1229,6 +1229,9 @@ pub struct Player {
     metadata_timed_out: bool,
     /// Last file `(len, modified)` observed during opportunistic pending-metadata polling.
     metadata_last_stat: Option<(u64, Option<SystemTime>)>,
+    /// Queue-mode entries skipped internally as permanently unreadable (`TerminalFailed`) since
+    /// the caller last drained this count via [`Player::take_skipped_terminal`].
+    skipped_terminal: u32,
 }
 
 /// Snapshot of the currently active replay's runtime state on [`Player`], saved before polling a
@@ -1311,6 +1314,7 @@ impl Player {
             metadata_grace_since: None,
             metadata_timed_out: false,
             metadata_last_stat: None,
+            skipped_terminal: 0,
         }
     }
 
@@ -1387,6 +1391,7 @@ impl Player {
                     if self.comm.settings.queue_mode() {
                         let bad = self.comm.replay_path().to_owned();
                         eprintln!("skipping unreadable queued replay {bad}");
+                        self.skipped_terminal += 1;
                         self.comm.mark_current_seen(&bad);
                         self.comm.next_replay(&mut *self.out);
                         continue;
@@ -1416,6 +1421,13 @@ impl Player {
             self.hard_ffw = self.comm.settings.mirror();
             return PollOutcome::Loaded(Box::new(Loaded { replay, watch }));
         }
+    }
+
+    /// Returns and resets the number of permanently unreadable queue entries skipped internally
+    /// by [`Player::poll_status`] so callers can distinguish an exhausted all-corrupt queue from
+    /// an initially empty one.
+    pub(crate) fn take_skipped_terminal(&mut self) -> u32 {
+        std::mem::take(&mut self.skipped_terminal)
     }
 
     /// Marks the currently stuck queue entry as seen and advances past it (used by hidden-mode
@@ -3428,5 +3440,29 @@ mod tests {
         );
         assert_eq!(key_b.path, b_raw);
         assert_eq!(key_b.queue_index, Some(1));
+    }
+
+    #[test]
+    fn all_corrupt_queue_reports_skipped_terminal_and_becomes_idle() {
+        let mut f = File::new("all-corrupt-queue");
+        let corrupt = f.dir.join("corrupt.slp");
+        std::fs::write(&corrupt, b"not a valid slippi replay").unwrap();
+        let subdir = f.dir.join("dir_entry");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let corrupt_str = json_str(&corrupt.display().to_string());
+        let dir_str = json_str(&subdir.display().to_string());
+        f.write(&format!(
+            r#"{{"mode":"queue","queue":[{{"path":"{corrupt_str}"}},{{"path":"{dir_str}"}}]}}"#
+        ));
+
+        let mut p = Player::new(f.comm(), false, Box::new(Lines::default()));
+        assert!(matches!(p.poll_status(), PollOutcome::Idle));
+        assert_eq!(
+            p.take_skipped_terminal(),
+            2,
+            "both unreadable queue entries must be reported as skipped"
+        );
+        assert_eq!(p.take_skipped_terminal(), 0);
+        assert!(matches!(p.poll_status(), PollOutcome::Idle));
     }
 }

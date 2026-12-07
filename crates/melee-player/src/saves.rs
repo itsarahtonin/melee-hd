@@ -167,6 +167,10 @@ pub struct Kept {
     /// FNV-1a hash of the last pending update bytes written to a sibling `.unsaved-*` recovery
     /// file when an external on-disk change could not be archived into `backups/`.
     saved_recovery: BTreeMap<String, u64>,
+    /// True when [`Kept::open`] could not take a consistent snapshot under `.import.lock` (e.g.
+    /// another save import stayed locked past the boot wait budget). While set, this session
+    /// never overwrites active files on disk, preserving any pending edits in `.unsaved-*` files.
+    writes_disabled: bool,
     #[cfg(test)]
     image_compares: u64,
     files: BTreeMap<String, Vec<u8>>,
@@ -180,52 +184,87 @@ impl Kept {
     /// the game reads as it is, never one it would offer to repair, erase or format
     /// (docs/player.md, "The menus the player offers").
     pub fn open(dir: &Path) -> (Vec<u8>, Kept) {
+        // Take a consistent snapshot under `.import.lock` whenever `backups/` already exists (or
+        // appears during our initial directory scan) so a concurrent save import that has removed
+        // the old save or not yet published the new one cannot cause this session to boot blank
+        // and later replace the newly imported active save.
+        let mut boot_lock: Option<ImportLock> = None;
+        let mut writes_disabled = false;
+        if backups(dir).is_dir() {
+            match acquire_import_lock(dir) {
+                Ok(lock) => boot_lock = Some(lock),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    eprintln!(
+                        "another save import is in progress at boot: starting read-only so the active save won't be overwritten"
+                    );
+                    writes_disabled = true;
+                }
+                Err(_) => {}
+            }
+        }
         let mut files = read_dir(dir);
+        if boot_lock.is_none() && !writes_disabled && backups(dir).join(".import.lock").exists() {
+            match acquire_import_lock(dir) {
+                Ok(lock) => {
+                    boot_lock = Some(lock);
+                    files = read_dir(dir);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    eprintln!(
+                        "another save import is in progress at boot: starting read-only so the active save won't be overwritten"
+                    );
+                    writes_disabled = true;
+                }
+                Err(_) => {}
+            }
+        }
         let mut skip_backup_once = BTreeSet::new();
         let (card, notes) = if files.contains_key(SAVE_FILE) {
             let (mut card, notes) = card_of(&files);
             if let Err(why) = judge_card(&mut card) {
-                // Wait briefly for any concurrent save import to finish and re-read under the
-                // import lock before quarantining, so a freshly imported good save is booted as
-                // active instead of being quarantined or overwritten by a provisional blank card.
-                match acquire_import_lock(dir) {
-                    Ok(_lock) => {
-                        files = read_dir(dir);
-                        if files.contains_key(SAVE_FILE) {
-                            let (mut fresh_card, fresh_notes) = card_of(&files);
-                            if let Err(fresh_why) = judge_card(&mut fresh_card) {
-                                eprintln!(
-                                    "the save {fresh_why}: it's moved to the backups, and Melee offers a new one"
-                                );
-                                if let Err(e) = quarantine_damaged(dir, SAVE_FILE) {
-                                    eprintln!("couldn't move the save to the backups: {e}");
-                                    skip_backup_once.insert(SAVE_FILE.to_owned());
-                                }
-                                files.remove(SAVE_FILE);
-                                card_of(&files)
-                            } else {
-                                (fresh_card, fresh_notes)
-                            }
-                        } else {
-                            card_of(&files)
+                if boot_lock.is_none() && !writes_disabled {
+                    match acquire_import_lock(dir) {
+                        Ok(lock) => {
+                            boot_lock = Some(lock);
+                            files = read_dir(dir);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            eprintln!(
+                                "the save {why}, and another save operation is in progress: leaving the file on disk untouched and starting read-only"
+                            );
+                            writes_disabled = true;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "the save {why}, and couldn't lock the backups folder ({e}): leaving the file on disk untouched and starting read-only"
+                            );
+                            writes_disabled = true;
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        eprintln!(
-                            "the save {why}, and another save operation is in progress: leaving the file on disk untouched"
-                        );
-                        skip_backup_once.insert(SAVE_FILE.to_owned());
-                        files.remove(SAVE_FILE);
+                }
+                if boot_lock.is_some() {
+                    if files.contains_key(SAVE_FILE) {
+                        let (mut fresh_card, fresh_notes) = card_of(&files);
+                        if let Err(fresh_why) = judge_card(&mut fresh_card) {
+                            eprintln!(
+                                "the save {fresh_why}: it's moved to the backups, and Melee offers a new one"
+                            );
+                            if let Err(e) = quarantine_damaged(dir, SAVE_FILE) {
+                                eprintln!("couldn't move the save to the backups: {e}");
+                                skip_backup_once.insert(SAVE_FILE.to_owned());
+                            }
+                            files.remove(SAVE_FILE);
+                            card_of(&files)
+                        } else {
+                            (fresh_card, fresh_notes)
+                        }
+                    } else {
                         card_of(&files)
                     }
-                    Err(e) => {
-                        eprintln!(
-                            "the save {why}, and couldn't lock the backups folder ({e}): leaving the file on disk untouched"
-                        );
-                        skip_backup_once.insert(SAVE_FILE.to_owned());
-                        files.remove(SAVE_FILE);
-                        card_of(&files)
-                    }
+                } else {
+                    skip_backup_once.insert(SAVE_FILE.to_owned());
+                    files.remove(SAVE_FILE);
+                    card_of(&files)
                 }
             } else {
                 (card, notes)
@@ -233,6 +272,7 @@ impl Kept {
         } else {
             card_of(&files)
         };
+        drop(boot_lock);
         for n in notes {
             eprintln!("the save folder's {n}: left off the card");
         }
@@ -247,6 +287,7 @@ impl Kept {
             warned_lock: false,
             preserved_external: BTreeMap::new(),
             saved_recovery: BTreeMap::new(),
+            writes_disabled,
             #[cfg(test)]
             image_compares: 0,
         };
@@ -355,6 +396,25 @@ impl Kept {
             self.image_compares += 1;
         }
         if image == self.image.as_slice() {
+            return (Vec::new(), true);
+        }
+        // When boot could not acquire `.import.lock` (e.g. a concurrent import was still running),
+        // never replace the active save on disk; preserve any in-session edits to `.unsaved-*`.
+        if self.writes_disabled {
+            let now = files_of(image);
+            for (name, bytes) in &now {
+                if self.files.get(name) == Some(bytes) {
+                    continue;
+                }
+                let pending_hash = fnv1a_64(bytes);
+                if self.saved_recovery.get(name) != Some(&pending_hash)
+                    && write_pending_recovery(&self.dir, name, bytes).is_ok()
+                {
+                    self.saved_recovery.insert(name.clone(), pending_hash);
+                }
+            }
+            self.image.clear();
+            self.image.extend_from_slice(image);
             return (Vec::new(), true);
         }
         // Serialize against concurrent save imports or unlocks without blocking gameplay ticks:
@@ -1692,5 +1752,81 @@ mod tests {
         assert_eq!(flushed, vec![SAVE_FILE.to_owned()]);
         assert!(dir4.join(SAVE_FILE).is_file());
         let _ = std::fs::remove_dir_all(&dir4);
+
+        // Case 5: Boot while another process holds `.import.lock` before publishing `SAVE_FILE`
+        // (and releases it within the boot wait budget): `Kept::open` waits for the lock and boots
+        // with the newly imported active save instead of starting blank.
+        let mut valid_card = Card::blank();
+        let valid_console = console();
+        let mut valid_clock = Clock::at(100);
+        valid_card.format(&valid_console, 100);
+        let valid_header = melee::Header {
+            comment: [0; 0x40],
+            banner: vec![0; melee::BANNER],
+            icons: vec![0; melee::ICONS],
+        };
+        let (r, _) = melee::create(
+            &mut valid_card,
+            &melee::SaveData::default(),
+            &valid_header,
+            &valid_console,
+            &mut valid_clock,
+        );
+        assert_eq!(r, 0);
+        let valid_gci = files_of(valid_card.image()).remove(SAVE_FILE).unwrap();
+        let dir5 = std::env::temp_dir().join(format!(
+            "melee-hd-kept-boot-wait-import-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir5);
+        std::fs::create_dir_all(&dir5).unwrap();
+        let lock5 = try_acquire_import_lock(&dir5).expect("acquire import lock");
+        let dir5_bg = dir5.clone();
+        let gci_bg = valid_gci.clone();
+        let publisher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            std::fs::write(dir5_bg.join(SAVE_FILE), &gci_bg).unwrap();
+            drop(lock5);
+        });
+        let (img5, kept5) = Kept::open(&dir5);
+        publisher.join().unwrap();
+        assert!(!kept5.writes_disabled);
+        assert_eq!(
+            files_of(&img5).get(SAVE_FILE),
+            Some(&valid_gci),
+            "Kept::open must wait on .import.lock and boot the newly published active save"
+        );
+        let _ = std::fs::remove_dir_all(&dir5);
+
+        // Case 6: Boot while `.import.lock` remains held past the 500 ms wait budget: starts
+        // read-only so once the concurrent import publishes the active save, creating a new save
+        // in the contended session never overwrites the active GCI (writes `.unsaved-*` instead).
+        let dir6 = std::env::temp_dir().join(format!(
+            "melee-hd-kept-boot-timeout-readonly-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir6);
+        std::fs::create_dir_all(&dir6).unwrap();
+        let lock6 = try_acquire_import_lock(&dir6).expect("acquire import lock");
+        let (img6, mut kept6) = Kept::open(&dir6);
+        assert!(kept6.writes_disabled);
+        let imported_active = b"NEWLY_IMPORTED_ACTIVE_SAVE".to_vec();
+        std::fs::write(dir6.join(SAVE_FILE), &imported_active).unwrap();
+        drop(lock6);
+        let mut card6 = Card::from_image(img6).unwrap();
+        insert_gci(&mut card6);
+        assert!(kept6.update(card6.image()).is_empty());
+        assert_eq!(
+            std::fs::read(dir6.join(SAVE_FILE)).unwrap(),
+            imported_active,
+            "contended read-only session must never replace the newly imported active save"
+        );
+        let recoveries6: Vec<_> = std::fs::read_dir(&dir6)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".unsaved-"))
+            .collect();
+        assert_eq!(recoveries6.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir6);
     }
 }

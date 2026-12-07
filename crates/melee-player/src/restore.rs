@@ -61,46 +61,47 @@ fn rvz_in(cache: &Path, crc32: u32) -> PathBuf {
         .join(format!("{GAME_ID}-{REVISION}-{crc32:08X}.rvz"))
 }
 
-/// Sidecar stamp written next to a verified cached RVZ recording its `(len, mtime, crc32)`.
+/// Sidecar stamp written next to a verified cached RVZ recording its `(len, mtime, file_id, crc32)`.
 fn stamp_for(rvz: &Path) -> PathBuf {
     let mut s = rvz.as_os_str().to_os_string();
     s.push(".ok");
     PathBuf::from(s)
 }
 
-type FileIdentity = (u64, u64, u32, Option<melee_slippi::replay::FileId>);
+type FileIdentity = (u64, u64, u32, melee_slippi::replay::FileId);
 
+/// Derives `(len, mtime_secs, mtime_nanos, file_id)` from a single opened regular file handle so
+/// metadata and OS file identity cannot disagree across separate path lookups. Returns `None` if
+/// the path is not a regular file or the OS exposes no stable file ID (forcing CRC verification).
 fn file_identity(rvz: &Path) -> Option<FileIdentity> {
-    let meta = std::fs::metadata(rvz).ok()?;
+    let file = crate::recordings::open_regular(rvz).ok()?;
+    let meta = file.metadata().ok()?;
     let mtime = meta
         .modified()
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?;
-    let fid = melee_slippi::replay::metadata_file_id(&meta).or_else(|| {
-        std::fs::File::open(rvz)
-            .ok()
-            .and_then(|f| melee_slippi::replay::file_id(&f))
-    });
+    let fid = melee_slippi::replay::file_id(&file)?;
     Some((meta.len(), mtime.as_secs(), mtime.subsec_nanos(), fid))
 }
 
-type VerifiedKey = (
-    PathBuf,
-    u64,
-    u64,
-    u32,
-    Option<melee_slippi::replay::FileId>,
-    u32,
-);
+fn stamp_text((len, secs, nanos, fid): FileIdentity, crc32: u32) -> String {
+    format!(
+        "v2 {len} {secs} {nanos} {} {crc32:08X}\n",
+        fid.encode_token()
+    )
+}
+
+type VerifiedKey = (PathBuf, u64, u64, u32, melee_slippi::replay::FileId, u32);
 
 fn verified_cache() -> &'static Mutex<HashSet<VerifiedKey>> {
     static CACHE: OnceLock<Mutex<HashSet<VerifiedKey>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn write_stamp_for(rvz: &Path, (len, secs, nanos, fid): FileIdentity, crc32: u32) {
-    let stamp = format!("{len} {secs} {nanos} {crc32:08X}\n");
+fn write_stamp_for(rvz: &Path, id: FileIdentity, crc32: u32) {
+    let (len, secs, nanos, fid) = id;
+    let stamp = stamp_text(id, crc32);
     let stamp_path = stamp_for(rvz);
     if let Err(e) = crate::pipelines::write_cache_atomic(&stamp_path, stamp.as_bytes()) {
         eprintln!(
@@ -121,9 +122,10 @@ fn write_stamp(rvz: &Path, crc32: u32) {
 }
 
 fn stamp_matches(rvz: &Path, crc32: u32) -> bool {
-    let Some((len, secs, nanos, fid)) = file_identity(rvz) else {
+    let Some(id) = file_identity(rvz) else {
         return false;
     };
+    let (len, secs, nanos, fid) = id;
     if verified_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -131,7 +133,7 @@ fn stamp_matches(rvz: &Path, crc32: u32) -> bool {
     {
         return true;
     }
-    let expected = format!("{len} {secs} {nanos} {crc32:08X}\n");
+    let expected = stamp_text(id, crc32);
     if std::fs::read_to_string(stamp_for(rvz)).is_ok_and(|got| got == expected) {
         verified_cache()
             .lock()
@@ -351,10 +353,7 @@ pub struct Pending {
 fn restored_stamped_in(cache: &Path, path: &Path) -> Option<PathBuf> {
     let header = Header::of(path).ok().flatten()?;
     let rvz = rvz_in(cache, header.crc32);
-    if rvz.is_file()
-        && stamp_matches(&rvz, header.crc32)
-        && melee_data::disc::Disc::open(&rvz).is_ok()
-    {
+    if stamp_matches(&rvz, header.crc32) && melee_data::disc::Disc::open(&rvz).is_ok() {
         Some(rvz)
     } else {
         None
@@ -583,6 +582,30 @@ mod tests {
         std::fs::write(&rvz, &larger).unwrap();
         assert_eq!(restored_in(&cache, &nkit), None);
         assert!(!rvz.exists() && !stamp_for(&rvz).exists());
+        // Replacing a stamped RVZ with a different Melee-header image that preserves the exact
+        // same byte length and mtime must still miss both the in-memory cache and the `.ok`
+        // sidecar (different OS FileId), trigger CRC verification, and clear the replacement.
+        std::fs::copy(&plain, &rvz).unwrap();
+        let orig_mtime = std::fs::metadata(&rvz).unwrap().modified().unwrap();
+        write_stamp(&rvz, 0x0123_ABCD);
+        let replacement = dir.join("replacement.rvz");
+        let mut alt = std::fs::read(&plain).unwrap();
+        alt[0x1000] ^= 0x55;
+        std::fs::write(&replacement, &alt).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        std::fs::rename(&replacement, &rvz).unwrap();
+        assert_eq!(
+            restored_in(&cache, &nkit),
+            None,
+            "same-size/same-mtime replacement must not bypass CRC verification via .ok sidecar"
+        );
+        assert!(!rvz.exists() && !stamp_for(&rvz).exists());
+
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(found, (None, None, None));
         assert_eq!(then, (Some(rvz), None, None));

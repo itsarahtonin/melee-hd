@@ -325,6 +325,25 @@ pub struct FileId {
     file_index: u64,
 }
 
+impl FileId {
+    /// Encodes this OS file identity as a compact, platform-tagged ASCII token suitable for
+    /// persisting in cache verification sidecars.
+    pub fn encode_token(&self) -> String {
+        #[cfg(unix)]
+        {
+            format!("u:{:x}:{:x}", self.dev, self.ino)
+        }
+        #[cfg(windows)]
+        {
+            format!("w:{:x}:{:x}", self.volume_serial, self.file_index)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            "x".to_owned()
+        }
+    }
+}
+
 /// Returns the OS-level identity from path `Metadata` without opening the file, when the platform
 /// exposes it (`dev` + `ino` on Unix; `None` on Windows, where a handle is required).
 pub fn metadata_file_id(meta: &std::fs::Metadata) -> Option<FileId> {

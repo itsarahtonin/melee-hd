@@ -215,7 +215,9 @@ pub fn play(
         let mut pending_since: Option<(comm::PendingKey, std::time::Instant)> = None;
         let mut said = played > 0 || attempted > 0;
         let loaded = loop {
-            match player.poll_status() {
+            let outcome = player.poll_status();
+            attempted += player.take_skipped_terminal();
+            match outcome {
                 comm::PollOutcome::Loaded(l) => break Some(*l),
                 comm::PollOutcome::Idle => {
                     pending_since = None;
@@ -225,7 +227,7 @@ pub fn play(
                     }
                 }
                 comm::PollOutcome::Pending(key) => {
-                    if played > 0 || attempted > 0 {
+                    if played > 0 || attempted > 0 || player.comm.settings.queue_mode() {
                         let start = match &mut pending_since {
                             Some((prev_key, start)) if *prev_key == key => *start,
                             slot => {
