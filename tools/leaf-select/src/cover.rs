@@ -67,6 +67,57 @@ fn json_str(line: &str, after: &str, key: &str) -> Option<String> {
     None
 }
 
+/// A string-array field of a line of cargo's JSON messages (e.g. `"filenames":[...]`).
+fn json_str_array(line: &str, key: &str) -> Vec<String> {
+    let pat = format!("\"{key}\":[");
+    let Some(at) = line.find(&pat) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut chars = line[at + pat.len()..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ']' => break,
+            '"' => {
+                let mut s = String::new();
+                while let Some(ch) = chars.next() {
+                    match ch {
+                        '"' => {
+                            out.push(s);
+                            break;
+                        }
+                        '\\' => match chars.next() {
+                            Some('n') => s.push('\n'),
+                            Some('t') => s.push('\t'),
+                            Some(esc) => s.push(esc),
+                            None => return out,
+                        },
+                        ch => s.push(ch),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Maps a Cargo artifact path (e.g. `deps/libmelee_sim-<hash>.rlib` or `deps/leaf-<hash>[.exe]`)
+/// to rustc's sibling `.d` dep-info file path.
+fn dep_info_for_artifact(path: &Path) -> Option<PathBuf> {
+    let ext = path.extension().and_then(|e| e.to_str());
+    let is_lib = matches!(ext, Some("rlib" | "so" | "dylib" | "dll"));
+    if is_lib {
+        let stem = path.file_stem()?.to_str()?;
+        let stem = stem.strip_prefix("lib").unwrap_or(stem);
+        Some(path.with_file_name(format!("{stem}.d")))
+    } else if matches!(ext, None | Some("exe")) {
+        Some(path.with_extension("d"))
+    } else {
+        None
+    }
+}
+
 /// Builds leaf-check's test binary instrumented into `target_dir` (`tests` names families, all
 /// of them in the one binary; none builds every test target), with those an earlier build made
 /// kept.
@@ -127,17 +178,42 @@ pub fn build(
             .map(|_| built(target_dir))
             .unwrap_or_default()
     };
+    let mut dep_files: BTreeSet<PathBuf> = if tests.is_empty() {
+        BTreeSet::new()
+    } else {
+        std::fs::read_to_string(target_dir.join("leaf-select-deps.txt"))
+            .map(|t| {
+                t.lines()
+                    .filter(|l| !l.is_empty())
+                    .map(PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     for line in out.lines() {
-        if !line.contains("\"reason\":\"compiler-artifact\"")
-            || !line.contains("\"kind\":[\"test\"]")
-        {
+        if !line.contains("\"reason\":\"compiler-artifact\"") {
+            continue;
+        }
+        for file in json_str_array(line, "filenames") {
+            if let Some(dep) = dep_info_for_artifact(Path::new(&file))
+                && dep.is_file()
+            {
+                dep_files.insert(dep);
+            }
+        }
+        if !line.contains("\"kind\":[\"test\"]") {
             continue;
         }
         if let (Some(name), Some(exe)) = (
             json_str(line, "\"target\":{", "name"),
             json_str(line, "", "executable"),
         ) {
-            exes.insert(name, PathBuf::from(exe));
+            let exe_path = PathBuf::from(exe);
+            let dep = exe_path.with_extension("d");
+            if dep.is_file() {
+                dep_files.insert(dep);
+            }
+            exes.insert(name, exe_path);
         }
     }
     let list: String = exes
@@ -145,6 +221,11 @@ pub fn build(
         .map(|(n, e)| format!("{n}\t{}\n", e.display()))
         .collect();
     std::fs::write(target_dir.join("leaf-select-exes.tsv"), list).expect("the binaries' list");
+    let deps_list: String = dep_files
+        .iter()
+        .map(|d| format!("{}\n", d.display()))
+        .collect();
+    std::fs::write(target_dir.join("leaf-select-deps.txt"), deps_list).expect("the dep-info list");
     exes
 }
 
@@ -206,6 +287,11 @@ pub struct RunOpts {
     pub keep: bool,
     /// The tests' output on ours instead of `logs/JOB.log`.
     pub stdout: bool,
+    /// Check rustc `.d` dep-info inputs against the prebuilt executable's mtime (`run` mode).
+    /// Disabled in `cover` mode because `cover::build` just ensured the binary is up to date.
+    pub check_fresh: bool,
+    /// Coverage target directory holding `leaf-select-deps.txt`.
+    pub target_dir: PathBuf,
 }
 
 /// Runs `job` from the instrumented binary `exe` as the verification runs it (its family's
@@ -378,10 +464,6 @@ pub fn record(tree: &Tree, job: &Job, exe: &Path, lcov: &str, data_log: &str) ->
     }
 }
 
-/// Runs `jobs` `parallel` at a time, each from its test's binary in `exes`; prints each as it
-/// ends (`NAME<TAB>SECONDS<TAB>HOW`), and for each that passed its fingerprint now, with the
-/// reach it may have just recorded (`fingerprint<TAB>NAME<TAB>FINGERPRINT`): the key the next
-/// verification will look its pass up by. Whether all passed.
 /// Parses Cargo's Makefile-style `.d` dep-info file for a built executable, returning the input
 /// paths listed on the first dependency rule.
 fn parse_dep_info(text: &str) -> Vec<PathBuf> {
@@ -424,10 +506,10 @@ fn parse_dep_info(text: &str) -> Vec<PathBuf> {
     deps
 }
 
-/// Checks Cargo's `.d` dep-info file, `Cargo.lock`, and every manifest/source file tracked by
-/// `tree` (selective crates, whole crates, and harness sources) against `exe`'s mtime, returning
-/// the first input file modified after `exe` was built, if any.
-fn stale_input(tree: &Tree, exe: &Path) -> Option<String> {
+/// Checks rustc's actual `.d` dep-info files for `exe` and its compiled dependency crates
+/// (recorded in `target_dir/leaf-select-deps.txt` by [`build`]) against `exe`'s mtime, returning
+/// the first real compiler input modified after `exe` was built, if any.
+fn stale_input(root: &Path, target_dir: &Path, exe: &Path) -> Option<String> {
     let built = std::fs::metadata(exe).and_then(|m| m.modified()).ok()?;
     let check = |full: &Path| -> Option<String> {
         std::fs::metadata(full)
@@ -435,33 +517,31 @@ fn stale_input(tree: &Tree, exe: &Path) -> Option<String> {
             .ok()
             .is_some_and(|t| t > built)
             .then(|| {
-                let shown = full.strip_prefix(&tree.root).unwrap_or(full);
+                let shown = full.strip_prefix(root).unwrap_or(full);
                 shown.display().to_string()
             })
     };
-    if let Some(changed) = check(&tree.root.join("Cargo.lock")) {
-        return Some(changed);
-    }
-    for rel in tree
-        .layout
-        .manifests
-        .iter()
-        .chain(&tree.whole)
-        .map(String::as_str)
-        .chain(tree.index.files.iter().map(|f| f.rel.as_str()))
-    {
-        if let Some(changed) = check(&tree.root.join(rel)) {
-            return Some(changed);
+    let mut dep_files = BTreeSet::new();
+    dep_files.insert(exe.with_extension("d"));
+    if let Ok(list) = std::fs::read_to_string(target_dir.join("leaf-select-deps.txt")) {
+        for line in list.lines().filter(|l| !l.is_empty()) {
+            dep_files.insert(PathBuf::from(line));
         }
     }
-    if let Ok(dep_text) = std::fs::read_to_string(exe.with_extension("d")) {
+    let mut seen_inputs = BTreeSet::new();
+    for dep_file in dep_files {
+        let Ok(dep_text) = std::fs::read_to_string(&dep_file) else {
+            continue;
+        };
         for path in parse_dep_info(&dep_text) {
             let full = if path.is_absolute() {
                 path
             } else {
-                tree.root.join(path)
+                root.join(path)
             };
-            if let Some(changed) = check(&full) {
+            if seen_inputs.insert(full.clone())
+                && let Some(changed) = check(&full)
+            {
                 return Some(changed);
             }
         }
@@ -479,9 +559,13 @@ pub fn run_all(
     parallel: usize,
     o: &RunOpts,
 ) -> bool {
-    let stale_binary = exes
-        .get(crate::crates::BINARY)
-        .and_then(|exe| stale_input(tree, exe));
+    let stale_binary = o
+        .check_fresh
+        .then(|| {
+            exes.get(crate::crates::BINARY)
+                .and_then(|exe| stale_input(&tree.root, &o.target_dir, exe))
+        })
+        .flatten();
     let queue = Mutex::new(jobs.iter().rev().collect::<Vec<_>>());
     let ok = Mutex::new(true);
     std::thread::scope(|s| {
@@ -560,5 +644,58 @@ mod tests {
                 PathBuf::from(r"C:\my repo\b.rs"),
             ]
         );
+    }
+
+    #[test]
+    fn maps_cargo_artifacts_to_dep_info_and_ignores_uncompiled_files() {
+        let line = r#"{"reason":"compiler-artifact","filenames":["/t/deps/libmelee_sim-abc.rlib","/t/deps/libmelee_sim-abc.rmeta"]}"#;
+        assert_eq!(
+            json_str_array(line, "filenames"),
+            vec![
+                "/t/deps/libmelee_sim-abc.rlib",
+                "/t/deps/libmelee_sim-abc.rmeta",
+            ]
+        );
+        assert_eq!(
+            dep_info_for_artifact(Path::new("/t/deps/libmelee_sim-abc.rlib")),
+            Some(PathBuf::from("/t/deps/melee_sim-abc.d"))
+        );
+        assert_eq!(
+            dep_info_for_artifact(Path::new("/t/deps/libmelee_sim-abc.rmeta")),
+            None
+        );
+        assert_eq!(
+            dep_info_for_artifact(Path::new("/t/deps/leaf-123.exe")),
+            Some(PathBuf::from("/t/deps/leaf-123.d"))
+        );
+
+        let dir = std::env::temp_dir().join(format!("melee-hd-leaf-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let compiled = dir.join("compiled.rs");
+        let uncompiled = dir.join("boundary_tests.rs");
+        std::fs::write(&compiled, "fn a() {}").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let exe = target.join("leaf-1.exe");
+        std::fs::write(&exe, b"bin").unwrap();
+        let dep = target.join("melee_sim-abc.d");
+        std::fs::write(&dep, format!("{}: {}\n", dep.display(), compiled.display())).unwrap();
+        std::fs::write(
+            target.join("leaf-select-deps.txt"),
+            format!("{}\n", dep.display()),
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Editing an uncompiled file (e.g. #[cfg(test)]-only module) must not mark exe stale.
+        std::fs::write(&uncompiled, "fn test_only() {}").unwrap();
+        assert_eq!(stale_input(&dir, &target, &exe), None);
+        // Editing an input actually recorded in rustc's .d dep-info must mark exe stale.
+        std::fs::write(&compiled, "fn a() { 1 }").unwrap();
+        assert_eq!(
+            stale_input(&dir, &target, &exe).as_deref(),
+            Some("compiled.rs")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

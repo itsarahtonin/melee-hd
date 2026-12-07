@@ -202,6 +202,8 @@ fn main() {
                 threads: o.threads,
                 keep: o.keep,
                 stdout: o.stdout,
+                check_fresh: cmd != "cover",
+                target_dir: o.target.clone(),
             };
             if !cover::run_all(&tree, &selected, &exes, &o.reach, parallel, &ro) {
                 std::process::exit(1);

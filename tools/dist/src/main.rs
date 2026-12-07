@@ -370,6 +370,33 @@ fn stage_copy(built: &Path, out: &Path) -> Result<PathBuf, String> {
     ))
 }
 
+/// Whether `name` matches the exact staging filename `melee-hd.new-<pid>-<seq>{EXE}` created by
+/// [`stage_copy`].
+fn is_staging_file(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("melee-hd.new-")
+        .and_then(|s| s.strip_suffix(EXE))
+    else {
+        return false;
+    };
+    let Some((pid, seq)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !seq.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && seq.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether `a` and `b` refer to the same existing directory (resolving symlinks and relative
+/// segments when possible).
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
 /// Copies the build to `out`, moving a copy that's still running aside.
 fn install(built: &Path, out: &Path) -> Result<PathBuf, String> {
     install_with(built, out, |from, to| std::fs::rename(from, to))
@@ -383,11 +410,11 @@ fn install_with(
     let shown = |p: &Path| p.display().to_string();
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", shown(out)))?;
     let _lock = InstallLock::acquire(out)?;
-    // Sweep only orphaned staging files before publishing; retain any `melee-hd.old-*` fallback
-    // copies until the replacement executable is safely published at `dest`.
+    // Sweep only orphaned staging files matching `melee-hd.new-<pid>-<seq>{EXE}` before publishing;
+    // retain unrelated files and any `melee-hd.old-*` fallback copies until replacement succeeds.
     if let Ok(entries) = std::fs::read_dir(out) {
         for e in entries.flatten() {
-            if e.file_name().to_string_lossy().starts_with("melee-hd.new-") {
+            if e.file_name().to_str().is_some_and(is_staging_file) {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -902,21 +929,25 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
     let shared_pgo_lock = match mode {
         pgo::Mode::Profile(dir) => {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            let path = dir.join(".pgo.lock");
-            let f = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            f.try_lock().map_err(|_| {
-                format!(
-                    "another dist --pgo-profile/--pgo-use is active in {}",
-                    dir.display()
-                )
-            })?;
-            Some(f)
+            if same_dir(&base, dir) {
+                None
+            } else {
+                let path = dir.join(".pgo.lock");
+                let f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                f.try_lock().map_err(|_| {
+                    format!(
+                        "another dist --pgo-profile/--pgo-use is active in {}",
+                        dir.display()
+                    )
+                })?;
+                Some(f)
+            }
         }
         pgo::Mode::Use(dir) => {
             let record_path = dir.join(&record_name);
@@ -927,49 +958,53 @@ fn run_pgo(a: &Args, mode: &pgo::Mode, target: &Path) -> Result<(), String> {
             if !profile_path.is_file() {
                 return Err(format!("no profile at {}", profile_path.display()));
             }
-            let path = dir.join(".pgo.lock");
-            // Open an existing lock read-only first so read-only CI caches or shared mounts still
-            // take a shared lock without needing write permission; fall back to creating it when
-            // missing, or warn and continue unlocked if the directory itself is read-only.
-            let opened = match std::fs::File::open(&path) {
-                Ok(f) => Some(f),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    match std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create(true)
-                        .truncate(false)
-                        .open(&path)
-                    {
-                        Ok(f) => Some(f),
-                        Err(err)
-                            if matches!(
-                                err.kind(),
-                                std::io::ErrorKind::PermissionDenied
-                                    | std::io::ErrorKind::ReadOnlyFilesystem
-                            ) =>
-                        {
-                            eprintln!(
-                                "dist: warning: {}: {err}; continuing --pgo-use without a shared lock",
-                                path.display()
-                            );
-                            None
-                        }
-                        Err(err) => return Err(format!("{}: {err}", path.display())),
-                    }
-                }
-                Err(e) => return Err(format!("{}: {e}", path.display())),
-            };
-            if let Some(f) = opened {
-                f.try_lock_shared().map_err(|_| {
-                    format!(
-                        "another dist --pgo-profile build is updating {}",
-                        dir.display()
-                    )
-                })?;
-                Some(f)
-            } else {
+            if same_dir(&base, dir) {
                 None
+            } else {
+                let path = dir.join(".pgo.lock");
+                // Open an existing lock read-only first so read-only CI caches or shared mounts still
+                // take a shared lock without needing write permission; fall back to creating it when
+                // missing, or warn and continue unlocked if the directory itself is read-only.
+                let opened = match std::fs::File::open(&path) {
+                    Ok(f) => Some(f),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        match std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .create(true)
+                            .truncate(false)
+                            .open(&path)
+                        {
+                            Ok(f) => Some(f),
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    std::io::ErrorKind::PermissionDenied
+                                        | std::io::ErrorKind::ReadOnlyFilesystem
+                                ) =>
+                            {
+                                eprintln!(
+                                    "dist: warning: {}: {err}; continuing --pgo-use without a shared lock",
+                                    path.display()
+                                );
+                                None
+                            }
+                            Err(err) => return Err(format!("{}: {err}", path.display())),
+                        }
+                    }
+                    Err(e) => return Err(format!("{}: {e}", path.display())),
+                };
+                if let Some(f) = opened {
+                    f.try_lock_shared().map_err(|_| {
+                        format!(
+                            "another dist --pgo-profile build is updating {}",
+                            dir.display()
+                        )
+                    })?;
+                    Some(f)
+                } else {
+                    None
+                }
             }
         }
         pgo::Mode::Full => None,
@@ -1344,6 +1379,36 @@ mod tests {
 
         assert!(!staged_path.exists());
         assert_eq!(std::fs::read(&colliding).unwrap(), b"crash-left-profile");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_only_removes_exact_staging_files_and_same_dir_detects_aliases() {
+        assert!(is_staging_file(&format!("melee-hd.new-1234-0{EXE}")));
+        assert!(!is_staging_file("melee-hd.new-notes.txt"));
+        assert!(!is_staging_file("melee-hd.new-1234"));
+        assert!(!is_staging_file(&format!("melee-hd.new-abc-0{EXE}")));
+        assert!(!is_staging_file(&format!("melee-hd.new-1234-0-extra{EXE}")));
+
+        let dir = std::env::temp_dir().join(format!("melee-hd-sweep-exact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let built = dir.join(format!("built{EXE}"));
+        std::fs::write(&built, b"binary").unwrap();
+        let unrelated = out.join("melee-hd.new-notes.txt");
+        let orphan = out.join(format!("melee-hd.new-99999-0{EXE}"));
+        std::fs::write(&unrelated, b"keep me").unwrap();
+        std::fs::write(&orphan, b"stale").unwrap();
+
+        install(&built, &out).unwrap();
+        assert!(
+            unrelated.exists(),
+            "unrelated melee-hd.new-* file must stay"
+        );
+        assert!(!orphan.exists(), "orphaned staging file must be swept");
+        assert!(same_dir(&out, &dir.join("out").join(".")));
+        assert!(!same_dir(&out, &dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
