@@ -37,6 +37,7 @@ const MAX_SPARE_DATA: usize = 64 * 1024;
 const MAX_SPARE_PACKETS: usize = 512;
 const MAX_SPARE_DELTA: usize = 4096;
 const MAX_SPARE_TMEM: usize = 256;
+const MAX_SPARE_TMEM_BYTES: usize = 64 * 1024;
 
 /// Residency budget for texture source snapshots retained on the render thread (`Held`).
 const HELD_MEMORY_BUDGET: usize = 32 << 20;
@@ -133,6 +134,10 @@ impl Packets {
         if self.delta.tmem.capacity() > MAX_SPARE_TMEM {
             self.delta.tmem.shrink_to(MAX_SPARE_TMEM);
         }
+        self.delta.tmem_bytes.clear();
+        if self.delta.tmem_bytes.capacity() > MAX_SPARE_TMEM_BYTES {
+            self.delta.tmem_bytes.shrink_to(MAX_SPARE_TMEM_BYTES);
+        }
         self.delta.bp_mask = None;
         self.delta.tev = None;
     }
@@ -177,7 +182,8 @@ impl Changes {
                 state.konst_bg,
             ) = (cra, cbg, kra, kbg);
         }
-        for (at, bytes) in &delta.tmem[self.tmem.clone()] {
+        for (at, range) in &delta.tmem[self.tmem.clone()] {
+            let bytes = &delta.tmem_bytes[range.clone()];
             state.tmem[*at as usize..*at as usize + bytes.len()].copy_from_slice(bytes);
         }
     }
@@ -469,6 +475,9 @@ impl Threaded {
                         xf: Vec::with_capacity(d.xf.len().min(MAX_SPARE_DELTA)),
                         tev: None,
                         tmem: Vec::with_capacity(d.tmem.len().min(MAX_SPARE_TMEM)),
+                        tmem_bytes: Vec::with_capacity(
+                            d.tmem_bytes.len().min(MAX_SPARE_TMEM_BYTES),
+                        ),
                     },
                 }
             }

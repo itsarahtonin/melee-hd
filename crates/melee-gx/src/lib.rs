@@ -135,7 +135,10 @@ pub struct Delta {
     pub xf: Vec<(u16, u32)>,
     /// The TEV color and konst registers (color RA, color BG, konst RA, konst BG), if any changed.
     pub tev: Option<[[u32; 4]; 4]>,
-    pub tmem: Vec<(u32, Vec<u8>)>,
+    /// `(tmem_offset, range_in_tmem_bytes)` entries for palette uploads, backed by one retained
+    /// `tmem_bytes` buffer so repeated `LOADTLUT` commands do not allocate per upload.
+    pub tmem: Vec<(u32, std::ops::Range<usize>)>,
+    pub tmem_bytes: Vec<u8>,
 }
 
 impl Delta {
@@ -494,11 +497,12 @@ impl State {
         if std::mem::take(&mut t.tev) {
             into.tev = Some([self.color_ra, self.color_bg, self.konst_ra, self.konst_bg]);
         }
-        into.tmem.extend(
-            t.tmem
-                .drain(..)
-                .map(|(at, len)| (at, self.tmem[at as usize..(at + len) as usize].to_vec())),
-        );
+        for (at, len) in t.tmem.drain(..) {
+            let start = into.tmem_bytes.len();
+            into.tmem_bytes
+                .extend_from_slice(&self.tmem[at as usize..(at + len) as usize]);
+            into.tmem.push((at, start..into.tmem_bytes.len()));
+        }
     }
 
     /// The pending one-shot BP register write mask (`0x00FF_FFFF` when unmasked).
@@ -528,7 +532,8 @@ impl State {
         if let Some([cra, cbg, kra, kbg]) = delta.tev {
             (self.color_ra, self.color_bg, self.konst_ra, self.konst_bg) = (cra, cbg, kra, kbg);
         }
-        for (at, bytes) in &delta.tmem {
+        for (at, range) in &delta.tmem {
+            let bytes = &delta.tmem_bytes[range.clone()];
             self.tmem[*at as usize..*at as usize + bytes.len()].copy_from_slice(bytes);
         }
     }
