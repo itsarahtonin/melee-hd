@@ -45,14 +45,90 @@ const LINUX_VULKAN_ICD_DIRS: [&str; 3] = [
     "/run/opengl-driver/share/vulkan/icd.d",
 ];
 
-/// Glob filter passed to `VK_LOADER_DRIVERS_DISABLE` to skip Mesa's Lavapipe CPU rasterizer while
-/// hardware Vulkan ICDs are probed, avoiding permanently mapping `libLLVM.so` + `libvulkan_lvp.so`.
-#[cfg(target_os = "linux")]
-const LAVAPIPE_DISABLE_FILTER: &str = "*lvp*,*lavapipe*";
+/// PCI vendor IDs for common Linux Vulkan hardware drivers.
+#[cfg(any(target_os = "linux", test))]
+const PCI_VENDOR_AMD: u16 = 0x1002;
+#[cfg(any(target_os = "linux", test))]
+const PCI_VENDOR_NVIDIA: u16 = 0x10de;
+#[cfg(any(target_os = "linux", test))]
+const PCI_VENDOR_VIRTIO: u16 = 0x1af4;
+#[cfg(any(target_os = "linux", test))]
+const PCI_VENDOR_INTEL: u16 = 0x8086;
 
+/// Exact `VK_LOADER_DRIVERS_DISABLE` value we set, stored so fallback only removes our own filter.
 #[cfg(target_os = "linux")]
-static LAVAPIPE_SUPPRESSED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static SUPPRESSED_DRIVERS_FILTER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Parses a `0x...` hex integer from a Linux `/sys/bus/pci/devices/*/{class,vendor}` file.
+#[cfg(any(target_os = "linux", test))]
+fn parse_sysfs_hex(text: &str) -> Option<u32> {
+    let trimmed = text.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u32::from_str_radix(hex, 16).ok()
+}
+
+/// Scans `pci_devices_dir` (`/sys/bus/pci/devices`) for PCI display controllers (base class
+/// `0x03`, e.g. VGA / 3D / Display controllers) and returns their vendor IDs. Returns empty on
+/// non-PCI / SoC systems or when sysfs is unavailable.
+#[cfg(any(target_os = "linux", test))]
+fn pci_display_vendors_in(pci_devices_dir: &std::path::Path) -> Vec<u16> {
+    let Ok(entries) = std::fs::read_dir(pci_devices_dir) else {
+        return Vec::new();
+    };
+    let mut vendors = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(class_text) = std::fs::read_to_string(path.join("class")) else {
+            continue;
+        };
+        let Some(class) = parse_sysfs_hex(&class_text) else {
+            continue;
+        };
+        if (class >> 16) != 0x03 {
+            continue;
+        }
+        let Ok(vendor_text) = std::fs::read_to_string(path.join("vendor")) else {
+            continue;
+        };
+        if let Some(vendor) = parse_sysfs_hex(&vendor_text).and_then(|v| u16::try_from(v).ok())
+            && !vendors.contains(&vendor)
+        {
+            vendors.push(vendor);
+        }
+    }
+    vendors
+}
+
+/// Builds the `VK_LOADER_DRIVERS_DISABLE` glob filter for Linux hardware Vulkan discovery: always
+/// skips Mesa Lavapipe (`*lvp*,*lavapipe*`), and when PCI display vendors are known skips Mesa /
+/// vendor ICDs for GPUs absent from the machine (avoiding `dlopen`ing `libvulkan_radeon.so` ->
+/// 40+ MiB `libLLVM.so`, `libvulkan_asahi.so`, etc. on systems without those GPUs).
+#[cfg(any(target_os = "linux", test))]
+fn vulkan_disable_filter(pci_display_vendors: &[u16], is_aarch64: bool) -> String {
+    let mut parts = vec!["*lvp*", "*lavapipe*"];
+    if !pci_display_vendors.is_empty() {
+        if !pci_display_vendors.contains(&PCI_VENDOR_AMD) {
+            parts.push("*radeon*");
+        }
+        if !pci_display_vendors.contains(&PCI_VENDOR_INTEL) {
+            parts.push("*intel*");
+        }
+        if !pci_display_vendors.contains(&PCI_VENDOR_NVIDIA) {
+            parts.push("*nvidia*");
+            parts.push("*nouveau*");
+        }
+        if !pci_display_vendors.contains(&PCI_VENDOR_VIRTIO) {
+            parts.push("*virtio*");
+        }
+        if !is_aarch64 {
+            parts.push("*asahi*");
+        }
+    }
+    parts.join(",")
+}
 
 /// Whether a Vulkan ICD manifest filename names a hardware (non-software) driver for the current
 /// pointer width.
@@ -121,43 +197,51 @@ fn is_single_threaded() -> bool {
         == Some(1)
 }
 
-/// On Linux, suppresses Mesa's Lavapipe ICD (`VK_LOADER_DRIVERS_DISABLE=*lvp*,*lavapipe*`) before
-/// creating a `wgpu::Instance` whenever the user hasn't configured Vulkan ICD env vars and a
-/// hardware Vulkan ICD manifest exists in standard directories. Call once at startup before
-/// spawning threads; [`choose`] automatically clears this override and retries Lavapipe if
-/// hardware Vulkan and GL discovery both fail.
+/// On Linux, sets `VK_LOADER_DRIVERS_DISABLE` before creating a `wgpu::Instance` whenever the user
+/// hasn't configured Vulkan ICD env vars and a hardware Vulkan ICD manifest exists in standard
+/// directories, skipping Lavapipe and absent PCI vendor ICDs (e.g. `radeon_icd` / `asahi_icd` on
+/// an NVIDIA desktop) so the Vulkan loader does not permanently map 40+ MiB of `libLLVM.so`.
+/// Call once at startup before spawning threads; [`choose`] automatically clears this override and
+/// retries full Vulkan discovery if no hardware Vulkan GPU is found.
 pub fn prefer_hardware_vulkan() {
     #[cfg(target_os = "linux")]
     {
-        use std::sync::atomic::Ordering;
-        if LAVAPIPE_SUPPRESSED.load(Ordering::Acquire) {
+        let mut slot = SUPPRESSED_DRIVERS_FILTER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
             return;
         }
         let dirs: [&std::path::Path; 3] = LINUX_VULKAN_ICD_DIRS.map(std::path::Path::new);
         let is_64bit = cfg!(target_pointer_width = "64");
         if should_suppress_lavapipe(|var| std::env::var_os(var).is_some(), &dirs, is_64bit) {
+            let vendors = pci_display_vendors_in(std::path::Path::new("/sys/bus/pci/devices"));
+            let filter = vulkan_disable_filter(&vendors, cfg!(target_arch = "aarch64"));
             // SAFETY: Called before spawning threads (or verified single-threaded in `choose`),
             // and only sets `VK_LOADER_DRIVERS_DISABLE` when none of the Vulkan ICD override env
             // vars are present.
             unsafe {
-                std::env::set_var("VK_LOADER_DRIVERS_DISABLE", LAVAPIPE_DISABLE_FILTER);
+                std::env::set_var("VK_LOADER_DRIVERS_DISABLE", &filter);
             }
-            LAVAPIPE_SUPPRESSED.store(true, Ordering::Release);
+            *slot = Some(filter);
         }
     }
 }
 
 #[cfg(target_os = "linux")]
-fn restore_lavapipe_if_suppressed() -> bool {
-    use std::sync::atomic::Ordering;
-    if !LAVAPIPE_SUPPRESSED.swap(false, Ordering::AcqRel) {
+fn restore_vulkan_drivers_if_suppressed() -> bool {
+    let prev = SUPPRESSED_DRIVERS_FILTER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let Some(expected) = prev else {
         return false;
-    }
+    };
     if std::env::var_os("VK_LOADER_DRIVERS_DISABLE").as_deref()
-        == Some(std::ffi::OsStr::new(LAVAPIPE_DISABLE_FILTER))
+        == Some(std::ffi::OsStr::new(expected.as_str()))
     {
-        // SAFETY: Only reached on fallback when hardware Vulkan (and GL, in the default path)
-        // failed to find a GPU after we set `VK_LOADER_DRIVERS_DISABLE` ourselves.
+        // SAFETY: Only reached on fallback when filtered Vulkan discovery found no hardware GPU
+        // after we set `VK_LOADER_DRIVERS_DISABLE` ourselves.
         unsafe {
             std::env::remove_var("VK_LOADER_DRIVERS_DISABLE");
         }
@@ -304,7 +388,9 @@ pub fn choose(
             Ok(adapter) => return Ok((instance, adapter, Chosen::FromEnv)),
             Err(err) => {
                 #[cfg(target_os = "linux")]
-                if backends.contains(wgpu::Backends::VULKAN) && restore_lavapipe_if_suppressed() {
+                if backends.contains(wgpu::Backends::VULKAN)
+                    && restore_vulkan_drivers_if_suppressed()
+                {
                     let retry = wgpu::Instance::new(wgpu::InstanceDescriptor {
                         backends: wgpu::Backends::VULKAN,
                         ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
@@ -332,6 +418,19 @@ pub fn choose(
     {
         return Ok((primary, first.expect("an adapter"), Chosen::Primary));
     }
+    #[cfg(target_os = "linux")]
+    let (primary, first) = if restore_vulkan_drivers_if_suppressed() {
+        let retry = make_primary();
+        let adapter = suitable(&retry);
+        if let Ok(a) = &adapter
+            && !software(&a.get_info())
+        {
+            return Ok((retry, adapter.expect("an adapter"), Chosen::Primary));
+        }
+        (retry, adapter)
+    } else {
+        (primary, first)
+    };
     let desc = wgpu::InstanceDescriptor {
         backends: wgpu::Backends::GL,
         ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
@@ -342,17 +441,6 @@ pub fn choose(
     };
     let gl = wgpu::Instance::new(desc);
     let second = suitable(&gl);
-    #[cfg(target_os = "linux")]
-    let (primary, first) = {
-        let gl_is_gpu = second.as_ref().is_ok_and(|a| !software(&a.get_info()));
-        if !gl_is_gpu && restore_lavapipe_if_suppressed() {
-            let retry = make_primary();
-            let adapter = suitable(&retry);
-            (retry, adapter)
-        } else {
-            (primary, first)
-        }
-    };
     let class = |r: &Result<wgpu::Adapter, String>| r.as_ref().ok().map(|a| kind(&a.get_info()));
     match (pick(class(&first), class(&second)), first, second) {
         (Some(Chosen::Primary), Ok(a), _) => Ok((primary, a, Chosen::Primary)),
@@ -812,5 +900,56 @@ mod tests {
         assert_eq!(parse_proc_status_threads(sample), Some(1));
         assert_eq!(parse_proc_status_threads("Threads:\t24\n"), Some(24));
         assert_eq!(parse_proc_status_threads("Name:\tfoo\n"), None);
+    }
+
+    #[test]
+    fn vulkan_disable_filter_skips_absent_pci_gpu_vendors() {
+        // NVIDIA-only x86_64 desktop: disable Lavapipe plus absent AMD/Intel/VirtIO/Asahi ICDs.
+        assert_eq!(
+            vulkan_disable_filter(&[PCI_VENDOR_NVIDIA], false),
+            "*lvp*,*lavapipe*,*radeon*,*intel*,*virtio*,*asahi*"
+        );
+        // Hybrid Intel + NVIDIA laptop keeps both Intel and NVIDIA ICDs enabled.
+        assert_eq!(
+            vulkan_disable_filter(&[PCI_VENDOR_INTEL, PCI_VENDOR_NVIDIA], false),
+            "*lvp*,*lavapipe*,*radeon*,*virtio*,*asahi*"
+        );
+        // AMD-only ARM64 keeps Radeon and Asahi enabled, disables Intel/NVIDIA/VirtIO.
+        assert_eq!(
+            vulkan_disable_filter(&[PCI_VENDOR_AMD], true),
+            "*lvp*,*lavapipe*,*intel*,*nvidia*,*nouveau*,*virtio*"
+        );
+        // Unknown / non-PCI system (e.g. Raspberry Pi / container) only skips Lavapipe.
+        assert_eq!(vulkan_disable_filter(&[], true), "*lvp*,*lavapipe*");
+    }
+
+    #[test]
+    fn pci_display_vendor_scan_reads_class_03_devices_only() {
+        let root = std::env::temp_dir().join(format!(
+            "melee-gpu-pci-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let gpu = root.join("dev-gpu");
+        let audio = root.join("dev-audio");
+        let igpu = root.join("dev-igpu");
+        std::fs::create_dir_all(&gpu).unwrap();
+        std::fs::create_dir_all(&audio).unwrap();
+        std::fs::create_dir_all(&igpu).unwrap();
+        std::fs::write(gpu.join("class"), "0x030000\n").unwrap();
+        std::fs::write(gpu.join("vendor"), "0x10de\n").unwrap();
+        std::fs::write(audio.join("class"), "0x040300\n").unwrap();
+        std::fs::write(audio.join("vendor"), "0x1002\n").unwrap();
+        std::fs::write(igpu.join("class"), "0x030200\n").unwrap();
+        std::fs::write(igpu.join("vendor"), "0x8086\n").unwrap();
+
+        let mut vendors = pci_display_vendors_in(&root);
+        vendors.sort_unstable();
+        assert_eq!(vendors, vec![PCI_VENDOR_NVIDIA, PCI_VENDOR_INTEL]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
