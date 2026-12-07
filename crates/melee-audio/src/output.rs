@@ -2002,48 +2002,52 @@ mod tests {
             .and_then(|d| device_name(&d));
         let mut expected_opens = 2u32;
         let routes_via_cpal = !out.describe.contains("WASAPI");
-        if let Some(name) = default
-            && cpal::default_host()
-                .output_devices()
-                .is_ok_and(|mut all| all.any(|d| device_name(&d).as_deref() == Some(name.as_str())))
-        {
-            out.configure(&OutputOptions {
-                device: Some(name.clone()),
-                ..OutputOptions::default()
+        if let Some(name) = default {
+            let matching_count = cpal::default_host().output_devices().map_or(0, |all| {
+                all.filter(|d| device_name(d).as_deref() == Some(name.as_str()))
+                    .count()
             });
-            play_silence(&mut out, 300);
-            if routes_via_cpal {
-                expected_opens += 1;
+            // On WASAPI, duplicate friendly names can resolve to a different endpoint than the
+            // system default; only assert exact open counts when the name is unique (or on CPAL).
+            if matching_count == 1 || (routes_via_cpal && matching_count > 0) {
+                out.configure(&OutputOptions {
+                    device: Some(name.clone()),
+                    ..OutputOptions::default()
+                });
+                play_silence(&mut out, 300);
+                if routes_via_cpal {
+                    expected_opens += 1;
+                }
+                assert_eq!(
+                    out.opened(),
+                    expected_opens,
+                    "pinning default device by name reopen behavior mismatch"
+                );
+                out.configure(&OutputOptions {
+                    device: Some(name),
+                    ..OutputOptions::default()
+                });
+                play_silence(&mut out, 300);
+                assert_eq!(
+                    out.opened(),
+                    expected_opens,
+                    "re-applying the same pinned device must not reopen"
+                );
+                // Falling back via a missing device name switches back to unpinned System Default.
+                out.configure(&OutputOptions {
+                    device: Some("no such device".to_owned()),
+                    ..OutputOptions::default()
+                });
+                play_silence(&mut out, 300);
+                if routes_via_cpal {
+                    expected_opens += 1;
+                }
+                assert_eq!(
+                    out.opened(),
+                    expected_opens,
+                    "switching from pinned device back to unpinned default reopen behavior mismatch"
+                );
             }
-            assert_eq!(
-                out.opened(),
-                expected_opens,
-                "pinning default device by name reopen behavior mismatch"
-            );
-            out.configure(&OutputOptions {
-                device: Some(name),
-                ..OutputOptions::default()
-            });
-            play_silence(&mut out, 300);
-            assert_eq!(
-                out.opened(),
-                expected_opens,
-                "re-applying the same pinned device must not reopen"
-            );
-            // Falling back via a missing device name switches back to unpinned System Default.
-            out.configure(&OutputOptions {
-                device: Some("no such device".to_owned()),
-                ..OutputOptions::default()
-            });
-            play_silence(&mut out, 300);
-            if routes_via_cpal {
-                expected_opens += 1;
-            }
-            assert_eq!(
-                out.opened(),
-                expected_opens,
-                "switching from pinned device back to unpinned default reopen behavior mismatch"
-            );
         }
         // Re-applying an unpinned fallback/default configuration when already unpinned must not reopen.
         for device in [Some("no such device".to_owned()), None] {
