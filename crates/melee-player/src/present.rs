@@ -1309,6 +1309,9 @@ pub struct Shown {
     /// polled before the caller asked, and the refresh period when the display is known to be
     /// fixed.
     feedback: crate::feedback::Feedback,
+    /// Per-monitor hardware vblank clock (Windows DXGI `IDXGIOutput::WaitForVBlank()`, a no-op
+    /// elsewhere), shared across Vulkan and DX12 so JIT scheduling locks to the window's monitor.
+    vblank: crate::timing::VblankClock,
     presents: u64,
     /// Presents numbered `<= steer_after` were submitted before the latest monitor/refresh switch
     /// so any late OS feedback for them still updates latency logs without steering pacing.
@@ -1438,6 +1441,7 @@ impl Shown {
             describe(&gpu.adapter)
         );
         let feedback = crate::feedback::Feedback::new(&gpu.adapter, &surface, &window);
+        let vblank = crate::timing::VblankClock::new(&window);
         Shown {
             window,
             surface: Some(surface),
@@ -1450,6 +1454,7 @@ impl Shown {
             timeout_retries: 0,
             copyable,
             feedback,
+            vblank,
             presents: 0,
             steer_after: 0,
             displayed: Vec::new(),
@@ -1470,16 +1475,31 @@ impl Shown {
         &self.feedback
     }
 
-    /// Ends the presentation feedback while the event loop's display connection still lives
-    /// ([`crate::feedback::Feedback::end`]).
+    /// The window's per-monitor refresh grid: Windows DXGI `WaitForVBlank` where active, else the
+    /// presentation feedback's refresh grid (Wayland `wp_presentation`, macOS `CADisplayLink`).
+    pub fn refresh_grid(&self) -> Option<crate::jit::Grid> {
+        self.vblank.grid().or_else(|| self.feedback.grid())
+    }
+
+    /// Keeps the per-monitor vblank clock locked to this window's current monitor after moves,
+    /// resizes, or display changes.
+    pub fn sync_vblank_monitor(&self) {
+        self.vblank.sync_monitor(&self.window);
+    }
+
+    /// Ends the presentation feedback and per-monitor vblank clock while the event loop's display
+    /// connection still lives ([`crate::feedback::Feedback::end`]).
     pub fn end_feedback(&mut self) {
         self.feedback.end();
+        self.vblank.stop();
     }
 
     /// Leaks the presentation feedback, if it's still open, without touching it: for after the
-    /// event loop's display connection is gone ([`crate::feedback::Feedback::forget`]).
+    /// event loop's display connection is gone ([`crate::feedback::Feedback::forget`]). The
+    /// per-monitor vblank clock has no display-connection dependency and still stops cleanly.
     pub fn forget_feedback(&mut self) {
         self.feedback.forget();
+        self.vblank.stop();
     }
 
     /// Clears any cached display refresh grid after the window moves to another monitor or
@@ -1488,6 +1508,7 @@ impl Shown {
     /// their log timestamps.
     pub fn reset_feedback_grid(&mut self) {
         self.feedback.reset_grid();
+        self.vblank.reset();
         self.steer_after = self.presents;
         for d in &mut self.displayed {
             d.steers_pacing = false;

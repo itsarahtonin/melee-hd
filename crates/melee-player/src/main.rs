@@ -954,7 +954,7 @@ impl App {
     /// it changes.
     fn sync(&mut self) -> (jit::Policy, Option<jit::Grid>) {
         let mut expected = self.monitor_hz.map(|m| pacing::refresh_period(Some(m)));
-        let window = self.shown.as_ref().and_then(|s| s.feedback().grid());
+        let window = self.shown.as_ref().and_then(present::Shown::refresh_grid);
         let (mut grid, mismatched_period) =
             timing::refresh_grid_checked(expected, window, self.on_primary_monitor);
         if let Some(period) = mismatched_period
@@ -984,15 +984,17 @@ impl App {
                         (self.mismatch_backoff * 2).min(Duration::from_secs(30));
                 }
                 expected = self.monitor_hz.map(|m| pacing::refresh_period(Some(m)));
+                let window = self.shown.as_ref().and_then(present::Shown::refresh_grid);
                 grid = timing::refresh_grid_checked(expected, window, self.on_primary_monitor).0;
             }
         } else {
             self.grid_mismatch_streak = 0;
             self.last_mismatch_period = None;
             self.mismatch_backoff = Duration::from_millis(500);
-            // On a non-primary monitor without a per-window refresh grid (e.g. Windows Vulkan),
-            // probe the nominal monitor rate periodically so rate-only switches without a move or
-            // resize event still update pacing while keeping the primary-only DWM phase gate.
+            // On a non-primary monitor without a per-window refresh grid (e.g. X11, or Windows
+            // when DXGI WaitForVBlank is unavailable), probe the nominal monitor rate periodically
+            // so rate-only switches without a move or resize event still update pacing while
+            // keeping the primary-only DWM phase gate.
             if !self.on_primary_monitor
                 && grid.is_none()
                 && self.args.refresh.is_none()
@@ -1003,6 +1005,7 @@ impl App {
                 self.last_refresh_probe = Some(Instant::now());
                 self.update_refresh();
                 expected = self.monitor_hz.map(|m| pacing::refresh_period(Some(m)));
+                let window = self.shown.as_ref().and_then(present::Shown::refresh_grid);
                 grid = timing::refresh_grid_checked(expected, window, self.on_primary_monitor).0;
             }
         }
@@ -2319,6 +2322,7 @@ impl App {
         let Some(s) = &self.shown else {
             return (pacing::refresh_period(None), false);
         };
+        s.sync_vblank_monitor();
         let mon = s.window.current_monitor();
         self.on_primary_monitor = match (&mon, s.window.primary_monitor()) {
             (Some(cur), Some(pri)) => *cur == pri,

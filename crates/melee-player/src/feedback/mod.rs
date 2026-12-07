@@ -78,7 +78,8 @@ impl Feedback {
     /// has none (or `MELEE_PRESENT_FEEDBACK=0`). With `MELEE_PRESENT_FEEDBACK=watch` (for
     /// measuring) the frames' measured times go to the latency log and nothing else: the pacing
     /// runs as on a system that measures none, with the refreshes it knows (as Windows on Vulkan
-    /// does from the compositor's timing), and the log says when its frames really showed.
+    /// does from the per-monitor DXGI vblank clock or compositor timing fallback), and the log
+    /// says when its frames really showed.
     pub fn new(
         adapter: &wgpu::Adapter,
         surface: &wgpu::Surface<'static>,
@@ -250,7 +251,8 @@ impl Feedback {
     }
 
     /// The display's refreshes, where the source knows them (Wayland's feedback, macOS's
-    /// display link; on Windows the compositor's timing gives them, [`crate::timing`]).
+    /// display link; on Windows [`crate::timing::VblankClock`] gives per-monitor `WaitForVBlank`
+    /// timing with DWM compositor fallback).
     pub fn grid(&self) -> Option<Grid> {
         match &self.os {
             #[cfg(all(

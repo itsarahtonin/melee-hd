@@ -9,13 +9,20 @@
 //! spin for the last [`SPIN`]. [`Guard`] learns how late the event loop's wake-ups come, so the
 //! precise wait starts before the worst of them.
 //!
-//! **Refresh times.** On Windows the desktop compositor's timing (`DwmGetCompositionTimingInfo`)
-//! gives the time of a recent refresh and the refresh period, from which every refresh follows.
-//! It describes the display the compositor runs on, so it's taken only when its period matches
-//! the window's monitor's refresh rate. Elsewhere the window's presentation feedback gives them
-//! ([`crate::feedback`]: Wayland's presentation-time protocol, macOS's `CADisplayLink`); where
-//! nothing does (X11), the scheduler runs ticks at their own cadence.
+//! **Refresh times.** On Windows a per-monitor [`VblankClock`] runs a `THREAD_PRIORITY_TIME_CRITICAL`
+//! thread calling `IDXGIOutput::WaitForVBlank()` on the window's current `HMONITOR` (for both
+//! Vulkan and DX12, on primary and secondary monitors alike), smoothing the observed vblank
+//! period and scanout phase into a lock-free snapshot. If `WaitForVBlank()` is unavailable or
+//! stalls (RDP, headless, display sleep), [`refresh_grid_checked`] falls back to the desktop
+//! compositor's timing (`DwmGetCompositionTimingInfo`) on the primary monitor when its period
+//! matches the window's monitor's refresh rate. Elsewhere the window's presentation feedback
+//! gives them ([`crate::feedback`]: Wayland's presentation-time protocol, macOS's
+//! `CADisplayLink`); where nothing does (X11), the scheduler runs ticks at their own cadence.
 
+#[cfg(any(windows, test))]
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, Ordering};
+#[cfg(any(windows, test))]
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::jit::Grid;
@@ -89,33 +96,35 @@ impl Guard {
     }
 }
 
-/// The display's refreshes, where the system says when they come (the compositor on Windows,
-/// else `window`, the window's presentation feedback's) and the period matches `expected` (the
-/// window's monitor's refresh period) within 1%.
+/// The display's refreshes, where the window's per-monitor clock (Windows DXGI `WaitForVBlank`,
+/// Wayland `wp_presentation`, macOS `CADisplayLink`) or the OS compositor fallback (Windows DWM)
+/// says when they come and the period matches `expected` (the window's monitor's refresh period)
+/// within 1%.
 #[cfg(test)]
 pub fn refresh_grid(expected: Option<Duration>, window: Option<Grid>) -> Option<Grid> {
     refresh_grid_checked(expected, window, true).0
 }
 
-/// [`refresh_grid`], plus the raw mismatched period when both OS and window candidates disagreed
-/// with `expected` by more than 1% (used to detect runtime display refresh-rate switches without
-/// letting a wrong-monitor compositor grid mask a valid window grid). When `use_os` is `false`
-/// (e.g., on Windows when the window is on a non-primary monitor whose vblank phase differs from
-/// DWM's primary-display timing), the OS-wide grid is skipped so per-window feedback or cadence
-/// pacing is used instead.
+/// [`refresh_grid`], plus the raw mismatched period when both per-window and OS candidates
+/// disagreed with `expected` by more than 1% (used to detect runtime display refresh-rate
+/// switches without letting a wrong-monitor compositor grid mask a valid per-window grid).
+/// Per-window timing (`window`, e.g. Windows per-monitor [`VblankClock`], Wayland
+/// `wp_presentation`, or macOS `CADisplayLink`) takes priority; when it is absent or disagrees
+/// with `expected` and `use_os` is `true` (e.g. primary monitor on Windows), falls back to the
+/// OS-wide compositor grid (`DwmGetCompositionTimingInfo`).
 pub fn refresh_grid_checked(
     expected: Option<Duration>,
     window: Option<Grid>,
     use_os: bool,
 ) -> (Option<Grid>, Option<Duration>) {
+    if let Some(g) = window.and_then(|g| of_monitor(g, expected)) {
+        return (Some(g), None);
+    }
     let os_grid = use_os.then(os::refresh_grid).flatten();
     if let Some(g) = os_grid.and_then(|g| of_monitor(g, expected)) {
         return (Some(g), None);
     }
-    if let Some(g) = window.and_then(|g| of_monitor(g, expected)) {
-        return (Some(g), None);
-    }
-    (None, os_grid.or(window).map(|g| g.period))
+    (None, window.or(os_grid).map(|g| g.period))
 }
 
 /// `g`, if its period matches `expected` within 1%.
@@ -127,21 +136,770 @@ fn of_monitor(g: Grid, expected: Option<Duration>) -> Option<Grid> {
     ok.then_some(g)
 }
 
+/// Minimum and maximum plausible display refresh periods (1000 Hz .. 20 Hz).
+#[cfg(any(windows, test))]
+const VBLANK_MIN_PERIOD_NS: f64 = 1_000_000.0;
+#[cfg(any(windows, test))]
+const VBLANK_MAX_PERIOD_NS: f64 = 50_000_000.0;
+/// Maximum gap between vblank samples before assuming sleep/wake or a stall and re-locking.
+#[cfg(any(windows, test))]
+const VBLANK_MAX_GAP_NS: f64 = 250_000_000.0;
+/// Relative tolerance for treating an interval or phase error as matching the locked refresh rate,
+/// floored at [`VBLANK_MIN_TOL_NS`] for high-refresh displays where OS wake-up jitter (tens of
+/// microseconds) exceeds 2% of a 240-360 Hz period, and capped at [`VBLANK_MAX_TOL_FRAC`].
+#[cfg(any(windows, test))]
+const VBLANK_TOLERANCE: f64 = 0.02;
+#[cfg(any(windows, test))]
+const VBLANK_MIN_TOL_NS: f64 = 250_000.0;
+#[cfg(any(windows, test))]
+const VBLANK_MAX_TOL_FRAC: f64 = 0.10;
+/// Consecutive consistent intervals needed to establish lock (4 samples = 3 intervals).
+#[cfg(any(windows, test))]
+const VBLANK_LOCK_INTERVALS: usize = 3;
+/// Consecutive divergent samples before breaking lock and re-locking (survives a single wake-up
+/// spike or skipped vblank while catching real refresh-rate switches in ~3 refreshes).
+#[cfg(any(windows, test))]
+const VBLANK_DIVERGE_LIMIT: u32 = 3;
+/// Period EMA smoothing factor once locked (unbiased over raw inter-vblank deltas).
+#[cfg(any(windows, test))]
+const VBLANK_PERIOD_ALPHA: f64 = 0.04;
+/// Phase pull factor when a wake-up arrives earlier than predicted: hardware vblank cannot fire
+/// early, so an early wake proves our predicted phase was late.
+#[cfg(any(windows, test))]
+const VBLANK_PHASE_EARLY_GAIN: f64 = 0.5;
+/// Phase pull factor when a wake-up arrives later than predicted: small so OS preemption spikes
+/// barely perturb phase while crystal frequency drift stays bounded to microseconds.
+#[cfg(any(windows, test))]
+const VBLANK_PHASE_LATE_GAIN: f64 = 0.05;
+/// Consecutive too-fast `WaitForVBlank()` returns before backing off (guards against broken
+/// virtual/RDP drivers that return `S_OK` immediately without waiting).
+#[cfg(any(windows, test))]
+const VBLANK_TOO_FAST_LIMIT: u32 = 3;
+/// Default bounded wait when joining the background vblank thread on shutdown.
+#[cfg(windows)]
+const VBLANK_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
+/// Minimum age before a published vblank snapshot is treated as stalled and ignored (triggering
+/// DWM fallback on primary monitors).
+#[cfg(any(windows, test))]
+const VBLANK_STALE_MIN: Duration = Duration::from_millis(250);
+/// Maximum staleness cutoff regardless of refresh rate.
+#[cfg(any(windows, test))]
+const VBLANK_STALE_MAX: Duration = Duration::from_secs(1);
+
+/// Result of feeding one `(qpc, Instant)` vblank observation into [`VblankTracker`].
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VblankStep {
+    /// Sample accepted; `Some` once locked on a stable refresh cadence, `None` while warming up.
+    Sample(Option<VblankEstimate>),
+    /// Sample arrived faster than [`VBLANK_MIN_PERIOD_NS`]; caller should back off if repeated.
+    TooFast,
+}
+
+/// A smoothed vblank period and scanout phase anchored to the latest `(qpc, Instant)` observation.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VblankEstimate {
+    pub phase: Instant,
+    pub period: Duration,
+    pub last_sample: Instant,
+    pub last_qpc: i64,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug)]
+struct LockedVblank {
+    /// Reference QPC tick for `phase_rel` (rebased periodically to preserve full `f64` precision).
+    anchor_qpc: i64,
+    /// Smoothed latest vblank edge in QPC ticks relative to `anchor_qpc`.
+    phase_rel: f64,
+    /// Smoothed refresh period in QPC ticks.
+    period_ticks: f64,
+}
+
+/// Deterministic estimator turning raw `(qpc, Instant)` `WaitForVBlank()` wake-ups into a
+/// smoothed [`VblankEstimate`].
+///
+/// Wake-up jitter on Windows is one-sided (the thread can wake late, never before the hardware
+/// vblank interrupt). The tracker uses an unbiased EMA on raw inter-vblank deltas for the period
+/// and an asymmetric phase pull (fast toward earlier wakes, slow toward later wakes) so phase
+/// hugs the true scanout edge while ignoring OS preemption spikes and adapting rapidly to
+/// refresh-rate changes or sleep/wake gaps.
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+pub(crate) struct VblankTracker {
+    freq: i64,
+    prev_qpc: Option<i64>,
+    recent: [Option<(i64, Instant)>; VBLANK_LOCK_INTERVALS + 1],
+    recent_len: usize,
+    locked: Option<LockedVblank>,
+    divergent_streak: u32,
+}
+
+#[cfg(any(windows, test))]
+impl VblankTracker {
+    pub fn new(freq: i64) -> Self {
+        Self {
+            freq,
+            prev_qpc: None,
+            recent: [None; VBLANK_LOCK_INTERVALS + 1],
+            recent_len: 0,
+            locked: None,
+            divergent_streak: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.prev_qpc = None;
+        self.recent = [None; VBLANK_LOCK_INTERVALS + 1];
+        self.recent_len = 0;
+        self.locked = None;
+        self.divergent_streak = 0;
+    }
+
+    fn record_recent(&mut self, qpc: i64, at: Instant) {
+        if self.recent_len < self.recent.len() {
+            self.recent[self.recent_len] = Some((qpc, at));
+            self.recent_len += 1;
+        } else {
+            self.recent.rotate_left(1);
+            self.recent[self.recent.len() - 1] = Some((qpc, at));
+        }
+    }
+
+    fn ticks_to_ns(&self, ticks: f64) -> f64 {
+        ticks * 1e9 / self.freq as f64
+    }
+
+    fn tol_ticks(&self, period_ticks: f64) -> f64 {
+        let floor_ticks = VBLANK_MIN_TOL_NS * self.freq as f64 / 1e9;
+        (period_ticks * VBLANK_TOLERANCE)
+            .max(floor_ticks)
+            .min(period_ticks * VBLANK_MAX_TOL_FRAC)
+    }
+
+    fn estimate(&self, lock: LockedVblank, qpc: i64, at: Instant) -> Option<VblankEstimate> {
+        let period_ns = self.ticks_to_ns(lock.period_ticks);
+        if !period_ns.is_finite()
+            || !(VBLANK_MIN_PERIOD_NS..=VBLANK_MAX_PERIOD_NS).contains(&period_ns)
+        {
+            return None;
+        }
+        let rel_qpc = (qpc - lock.anchor_qpc) as f64;
+        let delta_ns = self.ticks_to_ns(rel_qpc - lock.phase_rel);
+        if !delta_ns.is_finite() || delta_ns.abs() > VBLANK_MAX_GAP_NS {
+            return None;
+        }
+        let phase = if delta_ns >= 0.0 {
+            at.checked_sub(Duration::from_nanos(delta_ns.round() as u64))
+                .unwrap_or(at)
+        } else {
+            at + Duration::from_nanos((-delta_ns).round() as u64)
+        };
+        Some(VblankEstimate {
+            phase,
+            period: Duration::from_nanos(period_ns.round() as u64),
+            last_sample: at,
+            last_qpc: qpc,
+        })
+    }
+
+    fn try_lock_from_recent(&mut self, qpc: i64, at: Instant) -> Option<VblankEstimate> {
+        if self.recent_len < self.recent.len() {
+            return None;
+        }
+        let mut samples = [0i64; VBLANK_LOCK_INTERVALS + 1];
+        for (dst, slot) in samples.iter_mut().zip(self.recent) {
+            *dst = slot?.0;
+        }
+        let mut deltas = [0.0f64; VBLANK_LOCK_INTERVALS];
+        for i in 0..VBLANK_LOCK_INTERVALS {
+            let dt = samples[i + 1].saturating_sub(samples[i]);
+            if dt <= 0 {
+                return None;
+            }
+            let dt_f = dt as f64;
+            let dt_ns = self.ticks_to_ns(dt_f);
+            if !(VBLANK_MIN_PERIOD_NS..=VBLANK_MAX_PERIOD_NS).contains(&dt_ns) {
+                return None;
+            }
+            deltas[i] = dt_f;
+        }
+        let mut sorted = deltas;
+        sorted.sort_by(f64::total_cmp);
+        let median = sorted[VBLANK_LOCK_INTERVALS / 2];
+        let tol = self.tol_ticks(median);
+        if deltas.iter().any(|&d| (d - median).abs() > tol) {
+            return None;
+        }
+        let period_ticks = deltas.iter().sum::<f64>() / VBLANK_LOCK_INTERVALS as f64;
+        // Project every warm-up wake-up to the latest vblank and pick the earliest (minimum),
+        // since OS wake-up jitter is one-sided positive.
+        let mut min_phase_rel = 0.0f64;
+        for (i, &s) in samples.iter().enumerate() {
+            let steps_to_latest = (VBLANK_LOCK_INTERVALS - i) as f64;
+            let projected_rel = (s - qpc) as f64 + steps_to_latest * period_ticks;
+            if projected_rel < min_phase_rel {
+                min_phase_rel = projected_rel;
+            }
+        }
+        // Guard against any slight period overestimate pulling the initial phase implausibly early.
+        let min_bound = -self.tol_ticks(period_ticks);
+        let lock = LockedVblank {
+            anchor_qpc: qpc,
+            phase_rel: min_phase_rel.max(min_bound),
+            period_ticks,
+        };
+        self.locked = Some(lock);
+        self.divergent_streak = 0;
+        self.estimate(lock, qpc, at)
+    }
+
+    pub fn push(&mut self, qpc: i64, at: Instant) -> VblankStep {
+        if self.freq <= 0 {
+            return VblankStep::Sample(None);
+        }
+        let dt_ticks = if let Some(prev) = self.prev_qpc {
+            let dt = qpc.saturating_sub(prev);
+            if dt <= 0 {
+                self.reset();
+                self.prev_qpc = Some(qpc);
+                self.record_recent(qpc, at);
+                return VblankStep::Sample(None);
+            }
+            let dt_ns = self.ticks_to_ns(dt as f64);
+            if dt_ns < VBLANK_MIN_PERIOD_NS {
+                self.prev_qpc = Some(qpc);
+                return VblankStep::TooFast;
+            }
+            if dt_ns > VBLANK_MAX_GAP_NS {
+                self.reset();
+                self.prev_qpc = Some(qpc);
+                self.record_recent(qpc, at);
+                return VblankStep::Sample(None);
+            }
+            Some(dt)
+        } else {
+            None
+        };
+
+        self.prev_qpc = Some(qpc);
+        self.record_recent(qpc, at);
+
+        let Some(mut lock) = self.locked else {
+            return VblankStep::Sample(self.try_lock_from_recent(qpc, at));
+        };
+
+        // Rebase anchor every 60 seconds so relative QPC offsets keep full `f64` precision even
+        // after months of system uptime.
+        let since_anchor = qpc.saturating_sub(lock.anchor_qpc);
+        if since_anchor > self.freq.saturating_mul(60) {
+            lock.anchor_qpc = qpc;
+            lock.phase_rel -= since_anchor as f64;
+        }
+
+        let rel_qpc = (qpc - lock.anchor_qpc) as f64;
+        let steps_f = (rel_qpc - lock.phase_rel) / lock.period_ticks;
+        let n = steps_f.round() as i64;
+        let tol_ticks = self.tol_ticks(lock.period_ticks);
+
+        if n == 1 {
+            let expected = lock.phase_rel + lock.period_ticks;
+            let err = rel_qpc - expected;
+            if err.abs() <= tol_ticks {
+                self.divergent_streak = 0;
+                if let Some(dt) = dt_ticks {
+                    let dt_f = dt as f64;
+                    if (dt_f - lock.period_ticks).abs() <= tol_ticks {
+                        lock.period_ticks += VBLANK_PERIOD_ALPHA * (dt_f - lock.period_ticks);
+                    }
+                }
+                let gain = if err < 0.0 {
+                    VBLANK_PHASE_EARLY_GAIN
+                } else {
+                    VBLANK_PHASE_LATE_GAIN
+                };
+                lock.phase_rel = expected + err * gain;
+                self.locked = Some(lock);
+                return VblankStep::Sample(self.estimate(lock, qpc, at));
+            }
+            self.divergent_streak += 1;
+            if self.divergent_streak >= VBLANK_DIVERGE_LIMIT {
+                self.locked = None;
+                self.divergent_streak = 0;
+                return VblankStep::Sample(self.try_lock_from_recent(qpc, at));
+            }
+            // Hold the predicted grid across a single >2% wake-up spike instead of shifting phase.
+            lock.phase_rel = expected;
+            self.locked = Some(lock);
+            return VblankStep::Sample(self.estimate(lock, qpc, at));
+        }
+
+        self.divergent_streak += 1;
+        if self.divergent_streak >= VBLANK_DIVERGE_LIMIT {
+            self.locked = None;
+            self.divergent_streak = 0;
+            return VblankStep::Sample(self.try_lock_from_recent(qpc, at));
+        }
+        if (2..=4).contains(&n) {
+            // Preserve phase across a transient skipped vblank while waiting to see if the next
+            // sample returns to the locked rate or confirms a refresh-rate halving.
+            lock.phase_rel += (n as f64) * lock.period_ticks;
+            self.locked = Some(lock);
+        }
+        VblankStep::Sample(self.estimate(lock, qpc, at))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn offset_instant(base: Instant, nanos: i64) -> Option<Instant> {
+    if nanos >= 0 {
+        base.checked_add(Duration::from_nanos(nanos as u64))
+    } else {
+        base.checked_sub(Duration::from_nanos(nanos.unsigned_abs()))
+    }
+}
+
+/// Lock-free seqlock + control state shared between [`VblankClock`] and its background worker.
+#[cfg(any(windows, test))]
+struct VblankShared {
+    epoch: Instant,
+    /// Seqlock sequence counter: even = consistent snapshot, odd = write in progress.
+    seq: AtomicU64,
+    /// `target_gen` that the published snapshot belongs to.
+    snap_gen: AtomicU64,
+    /// Smoothed vblank phase in signed nanoseconds relative to `epoch`.
+    phase_ns: AtomicI64,
+    /// Smoothed vblank period in nanoseconds (`0` when unlocked or unavailable).
+    period_ns: AtomicU64,
+    /// Timestamp of the latest actual `WaitForVBlank()` return in signed nanoseconds from `epoch`.
+    last_sample_ns: AtomicI64,
+    /// Exact raw QPC counter value captured beside `last_sample_ns`.
+    last_qpc: AtomicI64,
+    /// Current target monitor (`HMONITOR` as `isize`, `0` if none).
+    target_monitor: AtomicIsize,
+    /// Bumped on every monitor change or explicit reset so readers immediately ignore stale
+    /// snapshots from a previous monitor/mode and the worker re-binds promptly.
+    target_gen: AtomicU64,
+    /// Signals the worker to exit.
+    stop: AtomicBool,
+    /// Wakes the worker immediately out of error/no-output backoff on monitor change or shutdown.
+    ctrl_lock: Mutex<()>,
+    ctrl_cv: Condvar,
+    /// Signaled by the worker right before exiting so shutdown can join cleanly with a bound.
+    done_lock: Mutex<bool>,
+    done_cv: Condvar,
+}
+
+#[cfg(any(windows, test))]
+impl VblankShared {
+    fn new(initial_monitor: isize) -> Self {
+        Self {
+            epoch: Instant::now(),
+            seq: AtomicU64::new(0),
+            snap_gen: AtomicU64::new(0),
+            phase_ns: AtomicI64::new(0),
+            period_ns: AtomicU64::new(0),
+            last_sample_ns: AtomicI64::new(0),
+            last_qpc: AtomicI64::new(0),
+            target_monitor: AtomicIsize::new(initial_monitor),
+            target_gen: AtomicU64::new(1),
+            stop: AtomicBool::new(false),
+            ctrl_lock: Mutex::new(()),
+            ctrl_cv: Condvar::new(),
+            done_lock: Mutex::new(false),
+            done_cv: Condvar::new(),
+        }
+    }
+
+    fn publish(&self, generation: u64, est: Option<VblankEstimate>) {
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+
+        self.snap_gen.store(generation, Ordering::Relaxed);
+        match est {
+            Some(e) => {
+                let phase_ns = crate::jit::nanos_between(self.epoch, e.phase)
+                    .clamp(i64::MIN as i128, i64::MAX as i128)
+                    as i64;
+                let last_ns = crate::jit::nanos_between(self.epoch, e.last_sample)
+                    .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                let period_ns = e.period.as_nanos().min(u64::MAX as u128) as u64;
+                self.phase_ns.store(phase_ns, Ordering::Relaxed);
+                self.period_ns.store(period_ns, Ordering::Relaxed);
+                self.last_sample_ns.store(last_ns, Ordering::Relaxed);
+                self.last_qpc.store(e.last_qpc, Ordering::Relaxed);
+            }
+            None => {
+                self.period_ns.store(0, Ordering::Relaxed);
+            }
+        }
+
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    fn read_grid(&self, now: Instant) -> Option<Grid> {
+        let want_gen = self.target_gen.load(Ordering::Acquire);
+        for _ in 0..8 {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let snap_gen = self.snap_gen.load(Ordering::Relaxed);
+            let period_ns = self.period_ns.load(Ordering::Relaxed);
+            let phase_ns = self.phase_ns.load(Ordering::Relaxed);
+            let last_sample_ns = self.last_sample_ns.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 != s2 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if snap_gen != want_gen || period_ns == 0 {
+                return None;
+            }
+            let period = Duration::from_nanos(period_ns);
+            let last_sample = offset_instant(self.epoch, last_sample_ns)?;
+            let stale_limit = VBLANK_STALE_MIN
+                .max(period.saturating_mul(6))
+                .min(VBLANK_STALE_MAX);
+            if now.saturating_duration_since(last_sample) > stale_limit {
+                return None;
+            }
+            let phase = offset_instant(self.epoch, phase_ns)?;
+            return Some(Grid { phase, period });
+        }
+        None
+    }
+
+    fn wait_backoff(&self, dur: Duration, seen_gen: u64) {
+        let deadline = Instant::now() + dur;
+        let mut guard = self.ctrl_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.stop.load(Ordering::Acquire)
+            && self.target_gen.load(Ordering::Acquire) == seen_gen
+        {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (g, res) = self
+                .ctrl_cv
+                .wait_timeout(guard, left)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+
+    fn notify_ctrl(&self) {
+        let _guard = self.ctrl_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.ctrl_cv.notify_all();
+    }
+}
+
+/// Platform/mock source of per-monitor vblank wake-ups consumed by [`vblank_worker`].
+#[cfg(any(windows, test))]
+trait VblankSource: Send + 'static {
+    /// Called once on the worker thread before entering the wait loop.
+    fn on_thread_start(&self) {}
+    /// Resolves the output for `monitor` (refreshing topology when `force_refresh` is true).
+    fn bind(&mut self, monitor: isize, force_refresh: bool) -> bool;
+    /// Releases the currently bound output.
+    fn unbind(&mut self);
+    /// Whether the underlying display topology/factory is still current.
+    fn is_current(&self) -> bool;
+    /// Blocks until the next vblank on the bound output and returns `(qpc, Instant)`.
+    fn wait_vblank(&mut self) -> Result<(i64, Instant), ()>;
+    /// QPC ticks per second.
+    fn qpc_freq(&self) -> i64;
+}
+
+#[cfg(any(windows, test))]
+fn vblank_worker<S: VblankSource>(shared: Arc<VblankShared>, mut source: S, min_backoff: Duration) {
+    source.on_thread_start();
+
+    let freq = source.qpc_freq();
+    let mut tracker = VblankTracker::new(freq);
+    let mut bound_gen = u64::MAX;
+    let mut bound_monitor = 0isize;
+    let mut bound = false;
+    let mut force_factory_refresh = false;
+    let mut backoff = min_backoff;
+    let mut too_fast_streak = 0u32;
+    let mut vblanks_since_current_check = 0u32;
+
+    while !shared.stop.load(Ordering::Acquire) {
+        let target_gen = shared.target_gen.load(Ordering::Acquire);
+        let target_monitor = shared.target_monitor.load(Ordering::Acquire);
+
+        if !bound || bound_gen != target_gen || bound_monitor != target_monitor {
+            let target_changed = bound_gen != target_gen || bound_monitor != target_monitor;
+            let force_refresh = force_factory_refresh || target_changed || !source.is_current();
+            if target_changed {
+                backoff = min_backoff;
+            }
+            source.unbind();
+            tracker.reset();
+            shared.publish(target_gen, None);
+            too_fast_streak = 0;
+            vblanks_since_current_check = 0;
+            bound_gen = target_gen;
+            bound_monitor = target_monitor;
+            bound = target_monitor != 0 && source.bind(target_monitor, force_refresh);
+            if !bound {
+                force_factory_refresh = true;
+                shared.wait_backoff(backoff, target_gen);
+                backoff = (backoff * 2).min(Duration::from_secs(1));
+                continue;
+            }
+            force_factory_refresh = false;
+        }
+
+        match source.wait_vblank() {
+            Ok((qpc, at)) => {
+                if shared.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if shared.target_gen.load(Ordering::Acquire) != bound_gen {
+                    continue;
+                }
+                match tracker.push(qpc, at) {
+                    VblankStep::Sample(est) => {
+                        too_fast_streak = 0;
+                        if est.is_some() {
+                            backoff = min_backoff;
+                        }
+                        shared.publish(bound_gen, est);
+                    }
+                    VblankStep::TooFast => {
+                        too_fast_streak += 1;
+                        if too_fast_streak >= VBLANK_TOO_FAST_LIMIT {
+                            // Virtual/broken output returning immediately without waiting: drop
+                            // the output and back off so we never spin at TIME_CRITICAL priority.
+                            source.unbind();
+                            bound = false;
+                            force_factory_refresh = true;
+                            tracker.reset();
+                            shared.publish(bound_gen, None);
+                            let wait = backoff.max(min_backoff.saturating_mul(2));
+                            shared.wait_backoff(wait, bound_gen);
+                            backoff = (wait * 2).min(Duration::from_secs(1));
+                            continue;
+                        }
+                    }
+                }
+                vblanks_since_current_check += 1;
+                if vblanks_since_current_check >= 60 {
+                    vblanks_since_current_check = 0;
+                    if !source.is_current() {
+                        source.unbind();
+                        bound = false;
+                        force_factory_refresh = true;
+                    }
+                }
+            }
+            Err(()) => {
+                source.unbind();
+                bound = false;
+                force_factory_refresh = true;
+                tracker.reset();
+                shared.publish(bound_gen, None);
+                if shared.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                shared.wait_backoff(backoff, bound_gen);
+                backoff = (backoff * 2).min(Duration::from_secs(1));
+            }
+        }
+    }
+
+    source.unbind();
+    let mut done = shared.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+    *done = true;
+    shared.done_cv.notify_all();
+}
+
+/// Inner thread handle shared by Windows [`VblankClock`] and cross-platform unit tests.
+#[cfg(any(windows, test))]
+struct VblankClockInner {
+    shared: Arc<VblankShared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    shutdown_timeout: Duration,
+}
+
+#[cfg(any(windows, test))]
+impl VblankClockInner {
+    fn start<S: VblankSource>(
+        initial_monitor: isize,
+        source: S,
+        min_backoff: Duration,
+        shutdown_timeout: Duration,
+    ) -> Self {
+        let shared = Arc::new(VblankShared::new(initial_monitor));
+        let worker_shared = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("vblank clock".into())
+            .spawn(move || vblank_worker(worker_shared, source, min_backoff))
+            .ok();
+        Self {
+            shared,
+            thread,
+            shutdown_timeout,
+        }
+    }
+
+    fn set_monitor(&self, monitor: isize) {
+        if self.shared.target_monitor.load(Ordering::Acquire) == monitor {
+            return;
+        }
+        self.shared.target_monitor.store(monitor, Ordering::Release);
+        self.shared.target_gen.fetch_add(1, Ordering::AcqRel);
+        self.shared.notify_ctrl();
+    }
+
+    fn reset(&self) {
+        self.shared.target_gen.fetch_add(1, Ordering::AcqRel);
+        self.shared.notify_ctrl();
+    }
+
+    fn grid_at(&self, now: Instant) -> Option<Grid> {
+        self.shared.read_grid(now)
+    }
+
+    fn stop(&mut self) {
+        let Some(handle) = self.thread.take() else {
+            return;
+        };
+        self.shared.stop.store(true, Ordering::Release);
+        self.shared.notify_ctrl();
+
+        let deadline = Instant::now() + self.shutdown_timeout;
+        let mut done = self
+            .shared
+            .done_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (g, res) = self
+                .shared
+                .done_cv
+                .wait_timeout(done, left)
+                .unwrap_or_else(|e| e.into_inner());
+            done = g;
+            if res.timed_out() {
+                break;
+            }
+        }
+        let finished = *done;
+        drop(done);
+        if finished {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for VblankClockInner {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Per-monitor hardware vblank clock: on Windows, tracks the window's current `HMONITOR` via a
+/// dedicated `THREAD_PRIORITY_TIME_CRITICAL` thread calling `IDXGIOutput::WaitForVBlank()` and
+/// publishes its smoothed [`Grid`] lock-free for both Vulkan and DX12; a no-op elsewhere.
+pub struct VblankClock {
+    #[cfg(windows)]
+    inner: VblankClockInner,
+}
+
+impl VblankClock {
+    /// Starts tracking vblanks for `window`'s current monitor.
+    pub fn new(window: &winit::window::Window) -> VblankClock {
+        #[cfg(windows)]
+        {
+            let monitor = os::window_monitor(window).unwrap_or(0);
+            VblankClock {
+                inner: VblankClockInner::start(
+                    monitor,
+                    os::DxgiVblankSource::new(),
+                    Duration::from_millis(50),
+                    VBLANK_SHUTDOWN_TIMEOUT,
+                ),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = window;
+            VblankClock {}
+        }
+    }
+
+    /// Updates the tracked monitor from `window` (no-op if the window is still on the same
+    /// monitor).
+    pub fn sync_monitor(&self, window: &winit::window::Window) {
+        #[cfg(windows)]
+        self.inner
+            .set_monitor(os::window_monitor(window).unwrap_or(0));
+        #[cfg(not(windows))]
+        let _ = window;
+    }
+
+    /// Clears the published vblank phase/period after a monitor or display-mode change so the
+    /// worker re-checks DXGI topology and re-locks cleanly.
+    pub fn reset(&self) {
+        #[cfg(windows)]
+        self.inner.reset();
+    }
+
+    /// The latest fresh per-monitor refresh grid, or `None` while warming up, unavailable
+    /// (RDP/headless), or stalled.
+    pub fn grid(&self) -> Option<Grid> {
+        #[cfg(windows)]
+        {
+            self.inner.grid_at(Instant::now())
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// Signals the background vblank thread to stop and joins it with a bounded timeout.
+    pub fn stop(&mut self) {
+        #[cfg(windows)]
+        self.inner.stop();
+    }
+}
+
 #[cfg(windows)]
 mod os {
     use std::cell::OnceCell;
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND};
     use windows_sys::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
     use windows_sys::Win32::System::Performance::{
         QueryPerformanceCounter, QueryPerformanceFrequency,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
-        TIMER_ALL_ACCESS, WaitForSingleObject,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentThread, INFINITE,
+        SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_TIME_CRITICAL, TIMER_ALL_ACCESS,
+        WaitForSingleObject,
     };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+    use super::VblankSource;
     use crate::jit::Grid;
 
     /// A thread's high-resolution waitable timer.
@@ -183,6 +941,123 @@ mod os {
         });
         if !slept {
             std::thread::sleep(d);
+        }
+    }
+
+    /// Returns the window's current `HMONITOR` as an opaque `isize`.
+    pub fn window_monitor(window: &winit::window::Window) -> Option<isize> {
+        let RawWindowHandle::Win32(h) = window.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        let hwnd = h.hwnd.get() as HWND;
+        // SAFETY: `hwnd` is the live winit window handle; `MonitorFromWindow` returns the nearest
+        // monitor handle or null on failure.
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        (!hmon.is_null()).then_some(hmon as isize)
+    }
+
+    /// DXGI `IDXGIOutput::WaitForVBlank()` source owned exclusively by the vblank worker thread.
+    pub(super) struct DxgiVblankSource {
+        factory: Option<IDXGIFactory1>,
+        output: Option<IDXGIOutput>,
+        freq: i64,
+    }
+
+    impl DxgiVblankSource {
+        pub fn new() -> Self {
+            let mut freq = 0i64;
+            // SAFETY: `freq` is a plain output integer.
+            unsafe { QueryPerformanceFrequency(&mut freq) };
+            Self {
+                factory: None,
+                output: None,
+                freq,
+            }
+        }
+
+        fn ensure_factory(&mut self, force_refresh: bool) -> Option<&IDXGIFactory1> {
+            let stale = force_refresh
+                || self
+                    .factory
+                    .as_ref()
+                    // SAFETY: querying whether our thread-owned factory still reflects current
+                    // display topology.
+                    .is_none_or(|f| !unsafe { f.IsCurrent() }.as_bool());
+            if stale {
+                self.output = None;
+                // SAFETY: creating a fresh DXGI 1.1 factory on this worker thread.
+                self.factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
+            }
+            self.factory.as_ref()
+        }
+    }
+
+    impl VblankSource for DxgiVblankSource {
+        fn on_thread_start(&self) {
+            // SAFETY: `GetCurrentThread()` returns the pseudo-handle for this worker thread.
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            }
+        }
+
+        fn bind(&mut self, monitor: isize, force_refresh: bool) -> bool {
+            self.output = None;
+            let Some(factory) = self.ensure_factory(force_refresh) else {
+                return false;
+            };
+            let mut adapter_idx = 0u32;
+            loop {
+                // SAFETY: enumerating DXGI adapters on our valid factory until
+                // `DXGI_ERROR_NOT_FOUND`.
+                let Ok(adapter) = (unsafe { factory.EnumAdapters1(adapter_idx) }) else {
+                    break;
+                };
+                adapter_idx += 1;
+                let mut output_idx = 0u32;
+                loop {
+                    // SAFETY: enumerating DXGI outputs on the adapter until
+                    // `DXGI_ERROR_NOT_FOUND`.
+                    let Ok(output) = (unsafe { adapter.EnumOutputs(output_idx) }) else {
+                        break;
+                    };
+                    output_idx += 1;
+                    // SAFETY: querying output descriptor on a valid `IDXGIOutput`.
+                    if let Ok(desc) = unsafe { output.GetDesc() }
+                        && desc.AttachedToDesktop.as_bool()
+                        && desc.Monitor.0 as isize == monitor
+                    {
+                        self.output = Some(output);
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        fn unbind(&mut self) {
+            self.output = None;
+        }
+
+        fn is_current(&self) -> bool {
+            self.factory
+                .as_ref()
+                // SAFETY: querying `IsCurrent` on our thread-owned factory.
+                .is_some_and(|f| unsafe { f.IsCurrent() }.as_bool())
+        }
+
+        fn wait_vblank(&mut self) -> Result<(i64, Instant), ()> {
+            let output = self.output.as_ref().ok_or(())?;
+            // SAFETY: valid `IDXGIOutput` owned exclusively by this worker thread.
+            unsafe { output.WaitForVBlank() }.map_err(|_| ())?;
+            let mut qpc = 0i64;
+            // SAFETY: plain output counter captured immediately on `WaitForVBlank()` return.
+            unsafe { QueryPerformanceCounter(&mut qpc) };
+            let at = Instant::now();
+            Ok((qpc, at))
+        }
+
+        fn qpc_freq(&self) -> i64 {
+            self.freq
         }
     }
 
@@ -241,6 +1116,8 @@ mod os {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
     #[test]
@@ -312,8 +1189,8 @@ mod tests {
             let second = Duration::from_secs(1);
             assert!(g.phase + second >= before && g.phase <= Instant::now() + second);
         }
-        // Where the system has no grid of its own, the window's feedback gives it, checked
-        // against the monitor's rate like any other.
+        // Per-window grids take priority over OS fallback when matching `expected`, on both
+        // primary (`use_os = true`) and secondary (`use_os = false`) monitors.
         let window = Grid {
             phase: before,
             period: Duration::from_secs_f64(1.0 / 59.95),
@@ -321,9 +1198,7 @@ mod tests {
         let sixty = Some(Duration::from_secs_f64(1.0 / 60.0));
         assert_eq!(of_monitor(window, sixty), Some(window));
         assert_eq!(of_monitor(window, Some(Duration::from_millis(7))), None);
-        if os::refresh_grid().is_none() {
-            assert_eq!(refresh_grid(sixty, Some(window)), Some(window));
-        }
+        assert_eq!(refresh_grid(sixty, Some(window)), Some(window));
         // When the window grid matches `expected`, it must not be masked by a wrong-monitor OS
         // grid; when neither matches, `refresh_grid_checked` reports the mismatched period.
         let one_forty_four = Duration::from_secs_f64(1.0 / 144.0);
@@ -332,12 +1207,12 @@ mod tests {
             period: one_forty_four,
         };
         let (matched, mismatch) = refresh_grid_checked(Some(one_forty_four), Some(win_144), true);
-        assert!(matched.is_some());
+        assert_eq!(matched, Some(win_144));
         assert_eq!(mismatch, None);
         let (none, mismatch) =
             refresh_grid_checked(Some(Duration::from_secs(1)), Some(win_144), true);
         assert_eq!(none, None);
-        assert!(mismatch.is_some());
+        assert_eq!(mismatch, Some(one_forty_four));
         // With `use_os = false` (secondary monitor on Windows), the OS grid is skipped so the
         // window grid is returned directly and `None` window yields `(None, None)`.
         assert_eq!(
@@ -345,5 +1220,563 @@ mod tests {
             (Some(win_144), None)
         );
         assert_eq!(refresh_grid_checked(sixty, None, false), (None, None));
+        // When `window` is `None` (e.g. `WaitForVBlank` unavailable or stalled), `use_os = true`
+        // falls back cleanly to the OS compositor grid when available.
+        let os_grid = os::refresh_grid();
+        let (fallback, mismatch) = refresh_grid_checked(None, None, true);
+        assert_eq!(mismatch, None);
+        assert_eq!(fallback.map(|g| g.period), os_grid.map(|g| g.period));
+    }
+
+    /// Feeds a synthetic stream at `hz` with deterministic one-sided wake-up jitter and checks
+    /// that [`VblankTracker`] locks quickly with accurate period and minimum-jitter scanout phase.
+    #[test]
+    fn vblank_tracker_locks_period_and_minimum_phase_under_jitter() {
+        const FREQ: i64 = 10_000_000; // 10 MHz QPC
+        let base_instant = Instant::now();
+        for hz in [59.94_f64, 60.0, 120.0, 144.0, 240.0, 360.0] {
+            let period_s = 1.0 / hz;
+            let period_ns = period_s * 1e9;
+            let mut tracker = VblankTracker::new(FREQ);
+            let mut last_est = None;
+            for i in 0..120u64 {
+                let true_ns = i as f64 * period_ns;
+                // One-sided wake-up jitter between 10 us and 120 us (zero early wakes).
+                let jitter_us = 10 + ((i * 37) % 111);
+                let sample_ns = true_ns + jitter_us as f64 * 1_000.0;
+                let qpc = (sample_ns * FREQ as f64 / 1e9).round() as i64;
+                let at = base_instant + Duration::from_nanos(sample_ns.round() as u64);
+                match tracker.push(qpc, at) {
+                    VblankStep::Sample(est) => {
+                        if i < VBLANK_LOCK_INTERVALS as u64 {
+                            assert!(est.is_none(), "{hz} Hz locked too early at {i}");
+                        } else {
+                            let e = est.unwrap_or_else(|| panic!("{hz} Hz unlocked at {i}"));
+                            last_est = Some((i, e));
+                        }
+                    }
+                    VblankStep::TooFast => panic!("{hz} Hz flagged TooFast at {i}"),
+                }
+            }
+            let (last_i, est) = last_est.expect("locked estimate");
+            let period_err_us = (est.period.as_secs_f64() - period_s).abs() * 1e6;
+            assert!(
+                period_err_us < 15.0,
+                "{hz} Hz period error {period_err_us:.2} us too large"
+            );
+            // Phase should hug the bottom of the one-sided jitter distribution (near true vblank +
+            // minimum 10 us wake floor), well below the mean wake-up offset (~65 us).
+            let true_latest =
+                base_instant + Duration::from_nanos((last_i as f64 * period_ns).round() as u64);
+            let phase_offset_us =
+                crate::jit::nanos_between(true_latest, est.phase) as f64 / 1_000.0;
+            assert!(
+                (-25.0..=50.0).contains(&phase_offset_us),
+                "{hz} Hz phase offset {phase_offset_us:.1} us out of expected range"
+            );
+        }
+    }
+
+    #[test]
+    fn vblank_tracker_survives_single_spike_and_skipped_vblank() {
+        const FREQ: i64 = 10_000_000;
+        let t0 = Instant::now();
+        let period_ns = 1e9 / 144.0;
+        let mut tracker = VblankTracker::new(FREQ);
+
+        let push = |tracker: &mut VblankTracker, ns: f64| -> Option<VblankEstimate> {
+            let qpc = (ns * FREQ as f64 / 1e9).round() as i64;
+            let at = t0 + Duration::from_nanos(ns.round() as u64);
+            match tracker.push(qpc, at) {
+                VblankStep::Sample(e) => e,
+                VblankStep::TooFast => panic!("unexpected TooFast"),
+            }
+        };
+
+        for i in 0..20u64 {
+            let e = push(&mut tracker, i as f64 * period_ns);
+            if i >= VBLANK_LOCK_INTERVALS as u64 {
+                assert!(e.is_some());
+            }
+        }
+        // Single 1.5 ms OS preemption spike at frame 20 (>20% of 144 Hz period): must keep lock
+        // and hold predicted phase without shifting by 1.5 ms.
+        let spiked = push(&mut tracker, 20.0 * period_ns + 1_500_000.0).expect("stays locked");
+        let true_20 = t0 + Duration::from_nanos((20.0 * period_ns).round() as u64);
+        assert!(
+            crate::jit::nanos_between(true_20, spiked.phase).abs() < 50_000,
+            "single spike shifted phase"
+        );
+        // Frame 21 wakes back on time: must stay locked and recover immediately.
+        let recovered = push(&mut tracker, 21.0 * period_ns).expect("stays locked");
+        assert!((recovered.period.as_secs_f64() - 1.0 / 144.0).abs() < 1e-5);
+
+        // Skip frame 22 completely (2x period gap): must stay locked on the 144 Hz grid.
+        let after_skip = push(&mut tracker, 23.0 * period_ns).expect("stays locked across skip");
+        assert!((after_skip.period.as_secs_f64() - 1.0 / 144.0).abs() < 1e-5);
+        let back = push(&mut tracker, 24.0 * period_ns).expect("stays locked after skip");
+        let true_24 = t0 + Duration::from_nanos((24.0 * period_ns).round() as u64);
+        assert!(crate::jit::nanos_between(true_24, back.phase).abs() < 50_000);
+    }
+
+    #[test]
+    fn vblank_tracker_relocks_on_refresh_rate_changes() {
+        const FREQ: i64 = 10_000_000;
+        let t0 = Instant::now();
+        for (from_hz, to_hz) in [
+            (60.0_f64, 144.0_f64),
+            (144.0, 60.0),
+            (120.0, 60.0),
+            (60.0, 50.0),
+        ] {
+            let mut tracker = VblankTracker::new(FREQ);
+            let mut now_ns = 0.0f64;
+            let p1 = 1e9 / from_hz;
+            let p2 = 1e9 / to_hz;
+
+            for _ in 0..16 {
+                now_ns += p1;
+                let qpc = (now_ns * FREQ as f64 / 1e9).round() as i64;
+                let at = t0 + Duration::from_nanos(now_ns.round() as u64);
+                let _ = tracker.push(qpc, at);
+            }
+            // Switch refresh rate and feed 10 frames at the new rate.
+            let mut latest = None;
+            for _ in 0..10 {
+                now_ns += p2;
+                let qpc = (now_ns * FREQ as f64 / 1e9).round() as i64;
+                let at = t0 + Duration::from_nanos(now_ns.round() as u64);
+                if let VblankStep::Sample(e) = tracker.push(qpc, at) {
+                    latest = e;
+                }
+            }
+            let est = latest.unwrap_or_else(|| panic!("{from_hz} -> {to_hz} failed to re-lock"));
+            let err_pct = (est.period.as_secs_f64() * to_hz - 1.0).abs();
+            assert!(
+                err_pct < 0.005,
+                "{from_hz} -> {to_hz}: locked period {:?} off by {:.3}%",
+                est.period,
+                err_pct * 100.0
+            );
+        }
+    }
+
+    #[test]
+    fn vblank_tracker_resets_on_sleep_wake_gap_and_rejects_vrr_jitter() {
+        const FREQ: i64 = 10_000_000;
+        let t0 = Instant::now();
+        let p = 1e9 / 60.0;
+        let mut tracker = VblankTracker::new(FREQ);
+        let mut now_ns = 0.0;
+
+        for _ in 0..10 {
+            now_ns += p;
+            let qpc = (now_ns * FREQ as f64 / 1e9).round() as i64;
+            let _ = tracker.push(qpc, t0 + Duration::from_nanos(now_ns.round() as u64));
+        }
+        // Sleep/wake 2-second gap: must drop lock immediately, then re-lock after 3 fresh intervals.
+        now_ns += 2_000_000_000.0;
+        let qpc = (now_ns * FREQ as f64 / 1e9).round() as i64;
+        assert_eq!(
+            tracker.push(qpc, t0 + Duration::from_nanos(now_ns.round() as u64)),
+            VblankStep::Sample(None)
+        );
+        for step in 0..3 {
+            now_ns += p;
+            let qpc = (now_ns * FREQ as f64 / 1e9).round() as i64;
+            let res = tracker.push(qpc, t0 + Duration::from_nanos(now_ns.round() as u64));
+            if step < 2 {
+                assert_eq!(res, VblankStep::Sample(None));
+            } else {
+                assert!(matches!(res, VblankStep::Sample(Some(_))));
+            }
+        }
+
+        // Erratic VRR-like intervals (alternating 7 ms, 13 ms, 10 ms, 16 ms): must stay unlocked.
+        let mut vrr = VblankTracker::new(FREQ);
+        let mut t_ns = 0.0;
+        for &ms in &[7.0, 13.0, 10.0, 16.0, 8.0, 15.0, 9.5, 14.5, 7.5, 12.0] {
+            t_ns += ms * 1_000_000.0;
+            let qpc = (t_ns * FREQ as f64 / 1e9).round() as i64;
+            let res = vrr.push(qpc, t0 + Duration::from_nanos(t_ns.round() as u64));
+            assert_eq!(res, VblankStep::Sample(None));
+        }
+    }
+
+    #[test]
+    fn vblank_tracker_flags_too_fast_returns_and_rebases_large_qpc() {
+        const FREQ: i64 = 10_000_000;
+        let t0 = Instant::now();
+        let mut tracker = VblankTracker::new(FREQ);
+        assert_eq!(tracker.push(1_000_000, t0), VblankStep::Sample(None));
+        // 50 us later (< 1 ms minimum period): flagged as TooFast.
+        assert_eq!(
+            tracker.push(1_000_500, t0 + Duration::from_micros(50)),
+            VblankStep::TooFast
+        );
+
+        // Start at a huge QPC (~30 days uptime at 10 MHz) and run past a 60-second rebase.
+        let mut high = VblankTracker::new(FREQ);
+        let base_qpc: i64 = 26_000_000_000_000;
+        let period_ticks = FREQ / 100; // exact 100 Hz = 10 ms = 100_000 ticks
+        let mut last = None;
+        // 65 seconds worth of 100 Hz ticks triggers anchor rebasing at 60 s.
+        for i in 0..6500i64 {
+            let qpc = base_qpc + i * period_ticks;
+            let at = t0 + Duration::from_millis((i * 10) as u64);
+            if let VblankStep::Sample(e) = high.push(qpc, at) {
+                last = e;
+            }
+        }
+        let est = last.expect("locked across rebase");
+        assert_eq!(est.period, Duration::from_millis(10));
+        assert_eq!(est.last_qpc, base_qpc + 6499 * period_ticks);
+        assert_eq!(est.phase, t0 + Duration::from_millis(64_990));
+    }
+
+    /// Deterministic mock [`VblankSource`] for testing [`VblankClockInner`] lifecycle, monitor
+    /// switches, errors/no-output fallback, too-fast guards, stalls, and clean shutdown.
+    struct MockSource {
+        state: Arc<Mutex<MockState>>,
+        bound_monitor: Option<isize>,
+        qpc: i64,
+    }
+
+    struct MockState {
+        /// Map monitor ID -> refresh period (in QPC ticks at 10 MHz); absent = no output.
+        monitors: std::collections::HashMap<isize, i64>,
+        /// Next error count to inject from `wait_vblank()`.
+        fail_next: usize,
+        /// If true, `wait_vblank()` returns tiny 50 us steps to trigger `TooFast` backoff.
+        too_fast: bool,
+        /// If true, `wait_vblank()` blocks on `unblock_cv` until `unblock` becomes true.
+        block_wait: bool,
+        unblock: bool,
+        /// Track bind calls `(monitor, force_refresh)`.
+        binds: Vec<(isize, bool)>,
+        unbinds: usize,
+        current: bool,
+        /// Real wall-clock pacing per mock vblank (small so tests run fast).
+        wait_delay: Duration,
+    }
+
+    struct MockControl {
+        state: Arc<Mutex<MockState>>,
+        cv: Arc<Condvar>,
+        wait_calls: Arc<AtomicUsize>,
+    }
+
+    impl MockSource {
+        fn pair() -> (Self, MockControl) {
+            let state = Arc::new(Mutex::new(MockState {
+                monitors: std::collections::HashMap::new(),
+                fail_next: 0,
+                too_fast: false,
+                block_wait: false,
+                unblock: false,
+                binds: Vec::new(),
+                unbinds: 0,
+                current: true,
+                wait_delay: Duration::from_millis(1),
+            }));
+            let cv = Arc::new(Condvar::new());
+            let wait_calls = Arc::new(AtomicUsize::new(0));
+            let src = Self {
+                state: Arc::clone(&state),
+                bound_monitor: None,
+                qpc: 1_000_000,
+            };
+            let ctrl = MockControl {
+                state,
+                cv,
+                wait_calls,
+            };
+            (src, ctrl)
+        }
+    }
+
+    struct MockSourceWithCv {
+        inner: MockSource,
+        cv: Arc<Condvar>,
+        wait_calls: Arc<AtomicUsize>,
+    }
+
+    impl VblankSource for MockSourceWithCv {
+        fn bind(&mut self, monitor: isize, force_refresh: bool) -> bool {
+            let mut st = self.inner.state.lock().unwrap();
+            st.binds.push((monitor, force_refresh));
+            st.current = true;
+            if st.monitors.contains_key(&monitor) {
+                self.inner.bound_monitor = Some(monitor);
+                true
+            } else {
+                self.inner.bound_monitor = None;
+                false
+            }
+        }
+
+        fn unbind(&mut self) {
+            if self.inner.bound_monitor.take().is_some() {
+                self.inner.state.lock().unwrap().unbinds += 1;
+            }
+        }
+
+        fn is_current(&self) -> bool {
+            self.inner.state.lock().unwrap().current
+        }
+
+        fn wait_vblank(&mut self) -> Result<(i64, Instant), ()> {
+            self.wait_calls.fetch_add(1, Ordering::Relaxed);
+            let (step, delay, fail) = {
+                let mut st = self.inner.state.lock().unwrap();
+                if st.block_wait {
+                    while !st.unblock {
+                        st = self.cv.wait(st).unwrap();
+                    }
+                    return Err(());
+                }
+                if st.fail_next > 0 {
+                    st.fail_next -= 1;
+                    (0, st.wait_delay, true)
+                } else if st.too_fast {
+                    (500, Duration::ZERO, false) // 50 us at 10 MHz
+                } else if let Some(mon) = self.inner.bound_monitor
+                    && let Some(&ticks) = st.monitors.get(&mon)
+                {
+                    (ticks, st.wait_delay, false)
+                } else {
+                    (0, st.wait_delay, true)
+                }
+            };
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            if fail {
+                return Err(());
+            }
+            self.inner.qpc += step;
+            let at = Instant::now();
+            Ok((self.inner.qpc, at))
+        }
+
+        fn qpc_freq(&self) -> i64 {
+            10_000_000
+        }
+    }
+
+    fn wait_until<T>(timeout: Duration, mut pred: impl FnMut() -> Option<T>) -> Option<T> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some(v) = pred() {
+                return Some(v);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        pred()
+    }
+
+    #[test]
+    fn vblank_clock_publishes_switches_monitors_and_resets_cleanly() {
+        let (src, ctrl) = MockSource::pair();
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            // Monitor 1: 60 Hz (166_667 ticks @ 10 MHz); Monitor 2: 144 Hz (69_444 ticks @ 10 MHz).
+            st.monitors.insert(1, 166_667);
+            st.monitors.insert(2, 69_444);
+        }
+        let mut clock = VblankClockInner::start(
+            1,
+            MockSourceWithCv {
+                inner: src,
+                cv: Arc::clone(&ctrl.cv),
+                wait_calls: Arc::clone(&ctrl.wait_calls),
+            },
+            Duration::from_millis(5),
+            Duration::from_millis(250),
+        );
+
+        let g1 = wait_until(Duration::from_secs(2), || clock.grid_at(Instant::now()))
+            .expect("monitor 1 should lock");
+        let sixty = Duration::from_secs_f64(1.0 / 60.0);
+        assert!(
+            (g1.period.as_secs_f64() - sixty.as_secs_f64()).abs() < 1e-4,
+            "unexpected monitor 1 period {:?}",
+            g1.period
+        );
+
+        // Switching to monitor 2 must immediately hide monitor 1's snapshot and lock onto 144 Hz.
+        clock.set_monitor(2);
+        assert_eq!(clock.grid_at(Instant::now()), None);
+        let g2 = wait_until(Duration::from_secs(2), || clock.grid_at(Instant::now()))
+            .expect("monitor 2 should lock");
+        let one_forty_four = Duration::from_secs_f64(1.0 / 144.0);
+        assert!(
+            (g2.period.as_secs_f64() - one_forty_four.as_secs_f64()).abs() < 1e-4,
+            "unexpected monitor 2 period {:?}",
+            g2.period
+        );
+
+        // Explicit reset immediately invalidates the snapshot and re-locks on the same monitor.
+        clock.reset();
+        assert_eq!(clock.grid_at(Instant::now()), None);
+        let g2_again = wait_until(Duration::from_secs(2), || clock.grid_at(Instant::now()))
+            .expect("monitor 2 should re-lock after reset");
+        assert!((g2_again.period.as_secs_f64() - one_forty_four.as_secs_f64()).abs() < 1e-4);
+
+        // Staleness check: querying > 250 ms in the future treats the snapshot as stalled.
+        assert_eq!(
+            clock.grid_at(Instant::now() + Duration::from_millis(400)),
+            None
+        );
+
+        clock.stop();
+        assert!(clock.thread.is_none());
+        let st = ctrl.state.lock().unwrap();
+        assert!(st.binds.iter().any(|&(m, _)| m == 1));
+        assert!(st.binds.iter().any(|&(m, _)| m == 2));
+        assert!(st.unbinds >= 2);
+    }
+
+    #[test]
+    fn vblank_clock_falls_back_on_errors_no_output_and_too_fast() {
+        let (src, ctrl) = MockSource::pair();
+        // Start with no outputs (RDP/headless scenario).
+        let mut clock = VblankClockInner::start(
+            99,
+            MockSourceWithCv {
+                inner: src,
+                cv: Arc::clone(&ctrl.cv),
+                wait_calls: Arc::clone(&ctrl.wait_calls),
+            },
+            Duration::from_millis(5),
+            Duration::from_millis(250),
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(clock.grid_at(Instant::now()), None);
+        // Fallback path in `refresh_grid_checked` cleanly yields DWM (or None when use_os = false).
+        assert_eq!(
+            refresh_grid_checked(
+                Some(Duration::from_secs_f64(1.0 / 60.0)),
+                clock.grid_at(Instant::now()),
+                false
+            ),
+            (None, None)
+        );
+
+        // Output becomes available (monitor attached / RDP reconnected): recovers cleanly.
+        ctrl.state.lock().unwrap().monitors.insert(99, 100_000); // 100 Hz
+        clock.reset();
+        let g = wait_until(Duration::from_secs(2), || clock.grid_at(Instant::now()))
+            .expect("should recover once output appears");
+        assert!((g.period.as_secs_f64() - 0.01).abs() < 1e-4);
+
+        // Inject transient WaitForVBlank error: clears snapshot and recovers automatically.
+        ctrl.state.lock().unwrap().fail_next = 2;
+        let cleared = wait_until(Duration::from_secs(2), || {
+            clock.grid_at(Instant::now()).is_none().then_some(())
+        });
+        assert!(cleared.is_some(), "error must clear published snapshot");
+        let recovered = wait_until(Duration::from_secs(2), || clock.grid_at(Instant::now()))
+            .expect("should recover after transient WaitForVBlank errors");
+        assert!((recovered.period.as_secs_f64() - 0.01).abs() < 1e-4);
+
+        // Broken virtual output returning instantaneously: triggers TooFast backoff instead of
+        // spinning and clears the snapshot.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.too_fast = true;
+            st.wait_delay = Duration::ZERO;
+        }
+        let cleared = wait_until(Duration::from_secs(2), || {
+            clock.grid_at(Instant::now()).is_none().then_some(())
+        });
+        assert!(cleared.is_some(), "TooFast must clear published snapshot");
+        let before = ctrl.wait_calls.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(30));
+        let after = ctrl.wait_calls.load(Ordering::Relaxed);
+        assert!(
+            after - before < 10,
+            "TooFast guard failed to back off: {} calls in 30 ms",
+            after - before
+        );
+
+        clock.stop();
+    }
+
+    #[test]
+    fn vblank_clock_shutdown_joins_cleanly_and_bounds_wedged_driver() {
+        let (src, ctrl) = MockSource::pair();
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.monitors.insert(7, 166_667);
+            st.block_wait = true;
+        }
+        let mut clock = VblankClockInner::start(
+            7,
+            MockSourceWithCv {
+                inner: src,
+                cv: Arc::clone(&ctrl.cv),
+                wait_calls: Arc::clone(&ctrl.wait_calls),
+            },
+            Duration::from_millis(5),
+            Duration::from_millis(40),
+        );
+        // Wait until the worker enters the blocked `wait_vblank()` call.
+        assert!(
+            wait_until(Duration::from_secs(1), || {
+                (ctrl.wait_calls.load(Ordering::Relaxed) >= 1).then_some(())
+            })
+            .is_some()
+        );
+        // Even with a wedged driver, `stop()` returns promptly within the bounded shutdown timeout.
+        let t0 = Instant::now();
+        clock.stop();
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "shutdown hung on wedged driver: {:?}",
+            t0.elapsed()
+        );
+        // Release the mock thread so it exits cleanly before test teardown.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.unblock = true;
+            ctrl.cv.notify_all();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dxgi_vblank_clock_starts_and_stops_cleanly() {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+
+        // SAFETY: querying the primary monitor handle at origin (0, 0) for smoke-testing DXGI
+        // enumeration and clean shutdown (gracefully passes headless/RDP if null).
+        let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        let mut clock = VblankClockInner::start(
+            hmon as isize,
+            os::DxgiVblankSource::new(),
+            Duration::from_millis(50),
+            VBLANK_SHUTDOWN_TIMEOUT,
+        );
+        if !hmon.is_null() {
+            // Give a live desktop up to 500 ms to lock; headless/RDP sessions may leave it None.
+            if let Some(g) =
+                wait_until(Duration::from_millis(500), || clock.grid_at(Instant::now()))
+            {
+                assert!(
+                    g.period >= Duration::from_millis(1) && g.period <= Duration::from_millis(50),
+                    "unexpected DXGI vblank period {:?}",
+                    g.period
+                );
+            }
+        }
+        let t0 = Instant::now();
+        clock.stop();
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "DXGI vblank clock shutdown took too long: {:?}",
+            t0.elapsed()
+        );
     }
 }
