@@ -267,18 +267,14 @@ fn scan_preset_file(
     }
     let text = read_text_file_capped(preset_path, MAX_PRESET_FILE_BYTES)?
         .ok_or_else(|| format!("{}: file not found", preset_path.display()))?;
-    let stripped = strip_block_comments(&text);
     preset_stack.push(key.clone());
     let base_dir = preset_path.parent().unwrap_or_else(|| Path::new("."));
-    for raw_line in stripped.lines() {
+    for stmt in parse_preset_statements(&text) {
         if cancelled.load(Ordering::Acquire) {
             return Err("cancelled".to_owned());
         }
-        let trimmed = raw_line.trim_start();
-        if let Some(ref_rest) = trimmed.strip_prefix("#reference")
-            && ref_rest.starts_with(char::is_whitespace)
-        {
-            if let Some(rel) = extract_reference_path(ref_rest) {
+        match stmt {
+            PresetStmt::Reference(rel) => {
                 let ref_path = base_dir.join(rel);
                 // Librashader expands `$...$` preset path wildcards (e.g. `$PRESET$`,
                 // `$PRESET_DIR$`) before loading; skip preflight missing-file errors for wildcard
@@ -294,19 +290,90 @@ fn scan_preset_file(
                     cancelled,
                 )?;
             }
+            PresetStmt::Shader(rel) => {
+                let shader_path = base_dir.join(rel);
+                let mut stack = Vec::new();
+                scan_shader_includes(&shader_path, &mut stack, shader_stats, cancelled)?;
+            }
+        }
+    }
+    preset_stack.pop();
+    scanned_presets.insert(key);
+    Ok(())
+}
+
+#[cfg(any(feature = "presets", test))]
+enum PresetStmt<'a> {
+    Reference(&'a str),
+    Shader(&'a str),
+}
+
+/// Strips trailing `//` and `#` inline comments outside double quotes on a preset assignment value.
+#[cfg(any(feature = "presets", test))]
+fn strip_inline_comment(val: &str) -> &str {
+    let bytes = val.as_bytes();
+    let mut i = 0;
+    let mut in_quote = false;
+    while i < bytes.len() {
+        if in_quote {
+            if bytes[i] == b'"' {
+                in_quote = false;
+            }
+            i += 1;
+        } else if bytes[i] == b'"' {
+            in_quote = true;
+            i += 1;
+        } else if bytes[i] == b'#' || (bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/')) {
+            return &val[..i];
+        } else {
+            i += 1;
+        }
+    }
+    val
+}
+
+/// Lexes `#reference` directives and `shaderN = ...` assignments from a `.slangp` preset using
+/// `librashader-presets`'s token-boundary rules: `/* ... */` block comments and `//`/`#` comments
+/// are recognized at statement boundaries, while assignment values are read to end of line without
+/// treating literal `/*` inside paths as a comment opener.
+#[cfg(any(feature = "presets", test))]
+fn parse_preset_statements(text: &str) -> Vec<PresetStmt<'_>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if let Some(rest) = text[i..].strip_prefix("#reference")
+            && rest.starts_with(char::is_whitespace)
+        {
+            let line_end = text[i..].find('\n').map_or(bytes.len(), |off| i + off);
+            let ref_rest = &text[i + "#reference".len()..line_end];
+            if let Some(rel) = extract_reference_path(ref_rest) {
+                out.push(PresetStmt::Reference(rel));
+            }
+            i = line_end;
             continue;
         }
-        if trimmed.starts_with("//") || trimmed.starts_with('#') {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            if let Some(end) = text[i..].find("*/") {
+                i += end + 2;
+                continue;
+            }
+            break;
+        }
+        if bytes[i] == b'#' || (bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/')) {
+            i = text[i..].find('\n').map_or(bytes.len(), |off| i + off);
             continue;
         }
-        let line = trimmed
-            .split("//")
-            .next()
-            .unwrap_or("")
-            .split('#')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let line_end = text[i..].find('\n').map_or(bytes.len(), |off| i + off);
+        let line = text[i..line_end].trim_end_matches('\r');
+        i = line_end;
         let Some((key, val)) = line.split_once('=') else {
             continue;
         };
@@ -317,67 +384,10 @@ fn scan_preset_file(
         if !is_shader_key {
             continue;
         }
-        let rel = val.trim().trim_matches('"').trim_matches('\'');
-        if rel.is_empty() {
-            continue;
-        }
-        let shader_path = base_dir.join(rel);
-        let mut stack = Vec::new();
-        scan_shader_includes(&shader_path, &mut stack, shader_stats, cancelled)?;
-    }
-    preset_stack.pop();
-    scanned_presets.insert(key);
-    Ok(())
-}
-
-/// Strips `/* ... */` block comments from `.slangp` presets while respecting quoted strings and
-/// single-line comments (`//` and non-`#reference` `#`), matching `librashader-presets`'s lexer.
-#[cfg(any(feature = "presets", test))]
-fn strip_block_comments(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    let mut in_quote = false;
-    while i < bytes.len() {
-        if in_quote {
-            let ch = text[i..].chars().next().unwrap();
-            if ch == '"' || ch == '\n' {
-                in_quote = false;
-            }
-            out.push(ch);
-            i += ch.len_utf8();
-        } else if bytes[i] == b'"' {
-            in_quote = true;
-            out.push('"');
-            i += 1;
-        } else if (bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/'))
-            || (bytes[i] == b'#'
-                && !text[i..]
-                    .strip_prefix("#reference")
-                    .is_some_and(|r| r.starts_with(char::is_whitespace)))
-        {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                let ch = text[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i < bytes.len() {
-                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    i += 2;
-                    break;
-                }
-                if bytes[i] == b'\n' {
-                    out.push('\n');
-                }
-                i += 1;
-            }
-            out.push(' ');
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+        let cleaned = strip_inline_comment(val).trim();
+        let rel = cleaned.trim_matches('"').trim_matches('\'');
+        if !rel.is_empty() {
+            out.push(PresetStmt::Shader(rel));
         }
     }
     out
@@ -1321,6 +1331,30 @@ mod tests {
             "/*\n#reference \"missing_in_comment.slangp\"\n*/\n# /* not a block comment\n#reference my presets/base preset.slangp\n",
         )
         .unwrap();
+
+        // Statement lexer must preserve `/*` inside unquoted shader values and `#`/`//` inside
+        // quoted shader paths, while still stripping trailing comments outside quotes.
+        let stmts = parse_preset_statements(
+            "/* ignored\nshader0 = fake.slang\n*/\n\
+             shader0 = passes/*mask.slang\n\
+             shader1 = \"shaders/crt#2.slang\" // trailing\n\
+             shader2 = \"shaders/a//b.slang\" # trailing\n",
+        );
+        let shaders: Vec<&str> = stmts
+            .iter()
+            .filter_map(|s| match s {
+                PresetStmt::Shader(p) => Some(*p),
+                PresetStmt::Reference(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            shaders,
+            vec![
+                "passes/*mask.slang",
+                "shaders/crt#2.slang",
+                "shaders/a//b.slang",
+            ]
+        );
         check_preset_includes(&spaced_p, &cancelled)
             .expect("commented and unquoted spaced #reference must pass preflight");
 

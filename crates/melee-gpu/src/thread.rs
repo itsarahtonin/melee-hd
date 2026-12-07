@@ -660,7 +660,12 @@ impl Sink for Threaded {
 
     fn draw(&mut self, state: &State, draw: &Draw<'_>, mem: &dyn Memory) {
         self.changes(state);
-        self.send_textures(state, mem);
+        let early_out = Self::draw_will_early_out(
+            state,
+            draw.count == 0,
+            matches!(draw.primitive & 0xF8, 0x80 | 0x90 | 0x98 | 0xA0),
+        );
+        self.send_textures_for_draw(state, mem, !early_out);
         let worker = self.least_loaded(u32::from(draw.count));
         let start = self.batch.data.len();
         let fetched = draw.fetched || !self.send_arrays(state, draw, mem);
@@ -954,7 +959,14 @@ impl Threaded {
     /// from its decoded vertices (F2).
     pub fn draw_mesh(&mut self, state: &State, mesh: &Arc<Mesh>, mem: &dyn Memory) {
         self.changes(state);
-        self.send_textures(state, mem);
+        let early_out = Self::draw_will_early_out(
+            state,
+            mesh.is_empty(),
+            mesh.runs
+                .iter()
+                .all(|r| r.0 == crate::mesh::Kind::Triangles),
+        );
+        self.send_textures_for_draw(state, mem, !early_out);
         if self.gpu_transforms {
             let worker = self.least_loaded(0);
             self.batch.packets.push(Packet::GpuMesh {
@@ -1045,8 +1057,30 @@ impl Threaded {
         }
     }
 
+    /// Whether `Renderer` will early-out before resolving textures (empty scissor, empty geometry,
+    /// or full backface+frontface culling on a triangles-only draw).
+    fn draw_will_early_out(state: &State, empty: bool, triangles_only: bool) -> bool {
+        if empty {
+            return true;
+        }
+        let vp = xform::Viewport::of(&state.xf);
+        let (scissor, _) = Renderer::scissor(state, &vp);
+        if scissor[2] == 0 || scissor[3] == 0 {
+            return true;
+        }
+        crate::gpu_mesh::cull_mode(state) == 3 && triangles_only
+    }
+
     /// Sends the render thread the memory the draw's textures read, where it doesn't hold it.
+    #[cfg(test)]
     pub(crate) fn send_textures(&mut self, state: &State, mem: &dyn Memory) {
+        self.send_textures_for_draw(state, mem, true);
+    }
+
+    /// Updates GPU-copy tracking and (when `resolve_textures` is true) sends any backing memory
+    /// needed for the draw. Early-out draws only refresh exact-matching live GPU copies, matching
+    /// `Renderer::touch_sampled_gpu_copies` without demoting mismatched copies or hashing RAM.
+    fn send_textures_for_draw(&mut self, state: &State, mem: &dyn Memory, resolve_textures: bool) {
         let mut seen = 0u8;
         let draw_start_seq = self.held_seq.wrapping_add(1);
         for map in texture_maps(state) {
@@ -1080,6 +1114,9 @@ impl Threaded {
                         c.last_used = self.frames;
                         continue;
                     }
+                    if !resolve_textures {
+                        continue;
+                    }
                     // Mismatched sample or padded stride will trigger `Renderer::materialize` and
                     // move future copies at this address onto the CPU path.
                     let entry = (c.footprint, c.copy);
@@ -1090,6 +1127,9 @@ impl Threaded {
                     self.gpu_copies.remove(&image.address);
                     self.footprints.remove_if_copy(image.address, copy);
                 }
+            }
+            if !resolve_textures {
+                continue;
             }
             // Any remaining GPU copy overlapping the sampled byte range will be materialized on
             // the render thread (`Renderer::texture_resolved`); mirror that demotion to `on_cpu`.

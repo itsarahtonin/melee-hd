@@ -402,3 +402,66 @@ fn narrowing_gpu_copy_at_same_address_keeps_address_on_gpu() {
         "narrowed copy at the same base address must remain GPU-resident"
     );
 }
+
+/// An early-out (empty-scissor or fully-culled) draw that samples a GPU copy with mismatched
+/// format/size must not demote `Threaded`'s GPU-copy tracking, so a subsequent exact-match draw
+/// keeps hitting the GPU copy without hashing or uploading backing RAM.
+#[test]
+fn culled_mismatch_then_exact_keeps_gpu_copy_on_threaded() {
+    use melee_gx::texture::{SETIMAGE0, SETIMAGE3, reg};
+
+    let Some(r) = crate::testing::renderer() else {
+        return;
+    };
+    let mut t = Threaded::spawn_synced(r);
+    let ram = Ram(RefCell::new(vec![0x55; 0x20_0000]));
+    let addr = 0x0004_0000;
+    let (mut s, copy_v) = copy_state(4, 16, 16, addr, 4 * 32);
+    t.copy(&s, copy_v, &ram);
+
+    // Early-out draw (empty scissor + full cull) sampling `addr` with a mismatched size (32x16).
+    s.bp[0x00] = 3 << 14; // GENMODE cull = all
+    s.bp[0x20] = (100 << 12) | 100;
+    s.bp[0x21] = (50 << 12) | 50;
+    s.bp[0x28] = 1 << 6;
+    s.bp[reg(SETIMAGE0, 0)] = 31 | (15 << 10) | (4 << 20); // mismatched 32x16
+    s.bp[reg(SETIMAGE3, 0)] = addr >> 5;
+    s.track_changes();
+    let culled_draw = melee_gx::Draw {
+        primitive: 0x90,
+        vat: 0,
+        count: 3,
+        layout: &[],
+        data: &[],
+        fetched: false,
+    };
+    t.draw(&s, &culled_draw, &ram);
+    assert_eq!(
+        t.held_count(),
+        0,
+        "early-out mismatched draw must neither demote the GPU copy nor hash/send backing RAM"
+    );
+
+    // Subsequent normal exact-match sample at 16x16 must still hit the GPU copy with zero RAM uploads.
+    s.bp[0x00] = 0;
+    s.bp[0x20] = 0;
+    s.bp[0x21] = (15 << 12) | 15;
+    s.bp[reg(SETIMAGE0, 0)] = 15 | (15 << 10) | (4 << 20); // exact 16x16 RGB565
+    t.send_textures(&s, &ram);
+    assert_eq!(
+        t.held_count(),
+        0,
+        "later exact sample must stay on the GPU copy without hashing backing RAM"
+    );
+
+    t.copy(&s, 1 << 14 | 0x52 << 24, &ram);
+    let r = t.into_renderer();
+    assert!(
+        !r.on_cpu.contains_key(&addr),
+        "early-out mismatched draw must not demote copy to on_cpu"
+    );
+    assert!(
+        r.gpu_copies.get(&addr).is_some(),
+        "GPU copy must stay resident on Renderer"
+    );
+}
