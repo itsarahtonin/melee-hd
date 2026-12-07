@@ -258,18 +258,47 @@ pub(crate) fn match_slot_capacities<T, E>(
     // (the common case when a pool grows by one or a few slots), avoiding the quadratic global
     // matching loop over already-fitting slots.
     let mut still_short = false;
+    let mut max_cap = 0usize;
+    let mut min_short_need = usize::MAX;
+    let mut min_short_cap = usize::MAX;
+    let mut max_short_cap = 0usize;
     for i in 0..shared {
         let need = src_len(&src[i]);
         let buf = vec_mut(&mut dst[i]);
         if buf.capacity() < need {
             swap_only_if_fits(buf, spares, need);
-            if buf.capacity() < need {
-                still_short = true;
-            }
+        }
+        let cap = buf.capacity();
+        max_cap = max_cap.max(cap);
+        if cap < need {
+            still_short = true;
+            min_short_need = min_short_need.min(need);
+            min_short_cap = min_short_cap.min(cap);
+            max_short_cap = max_short_cap.max(cap);
         }
     }
-    if !still_short {
+    if !still_short || max_cap < min_short_need {
         return;
+    }
+    // Check in O(shared) whether any swap (among slots or via spares) can satisfy at least one
+    // still-short slot without un-satisfying an already-fitting slot. If no short slot's buffer
+    // fits another short slot and no fitting slot can accept a buffer <= max(short, spare) while
+    // donating a strictly larger buffer, the global O(shared^2) matching loop cannot help.
+    if max_short_cap < min_short_need {
+        let max_spare_cap = spares.iter().map(Vec::capacity).max().unwrap_or(0);
+        let donor_cap = max_short_cap.max(max_spare_cap);
+        let mut any_donor = false;
+        for i in 0..shared {
+            let need = src_len(&src[i]);
+            let cap = vec_mut(&mut dst[i]).capacity();
+            if cap >= need && need <= donor_cap && cap > min_short_cap {
+                any_donor = true;
+                break;
+            }
+        }
+        if !any_donor {
+            return;
+        }
     }
     // Greedy largest-need-first matching with largest available capacity (Hall's optimal 1D
     // matching) across all `shared` slots with zero heap allocations: `(src_len(&src[j]), j)`
@@ -1893,5 +1922,21 @@ mod tests {
             assert_eq!(live.spare_len, 0);
             assert_eq!(live[s1].as_ptr(), ptr_before);
         }
+    }
+
+    #[test]
+    fn match_slot_capacities_handles_no_donor_growth_without_disturbing_fitting_slots() {
+        let mut dst: Vec<Vec<u32>> = (0..32).map(|_| Vec::with_capacity(4)).collect();
+        dst.push(Vec::new()); // newly appended zero-capacity placeholder
+        let ptrs: Vec<*const u32> = dst[..32].iter().map(Vec::as_ptr).collect();
+        let mut src: Vec<Vec<u32>> = (0..32).map(|_| vec![1u32; 4]).collect();
+        src.push(vec![2u32; 4]);
+        let mut spares: Vec<Vec<u32>> = Vec::new();
+        super::match_slot_capacities(&mut dst, &src, &mut spares, |v| v, Vec::len);
+        // No fitting slot can accept a 0-cap buffer, so existing buffers must stay untouched.
+        for (i, &p) in ptrs.iter().enumerate() {
+            assert_eq!(dst[i].as_ptr(), p);
+        }
+        assert_eq!(dst[32].capacity(), 0);
     }
 }
