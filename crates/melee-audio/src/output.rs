@@ -1993,18 +1993,63 @@ mod tests {
             played > RATE as usize * 4 / 10,
             "{played} samples played in the half second after"
         );
-        // The default device by its name, and a device that isn't there, are the device
-        // playing.
+        // Pinning the default device by its name switches routing mode (System Default -> pinned)
+        // and must reopen once; re-applying the same pinned name must not reopen again.
         let default = cpal::default_host()
             .default_output_device()
-            .map(|d| d.to_string());
-        for device in [default, Some("no such device".to_owned())] {
+            .and_then(|d| device_name(&d));
+        let mut expected_opens = 2u32;
+        if let Some(name) = default
+            && cpal::default_host()
+                .output_devices()
+                .is_ok_and(|mut all| all.any(|d| device_name(&d).as_deref() == Some(name.as_str())))
+        {
+            out.configure(&OutputOptions {
+                device: Some(name.clone()),
+                ..OutputOptions::default()
+            });
+            play_silence(&mut out, 300);
+            expected_opens += 1;
+            assert_eq!(
+                out.opened(),
+                expected_opens,
+                "pinning default device by name must reopen to switch routing mode"
+            );
+            out.configure(&OutputOptions {
+                device: Some(name),
+                ..OutputOptions::default()
+            });
+            play_silence(&mut out, 300);
+            assert_eq!(
+                out.opened(),
+                expected_opens,
+                "re-applying the same pinned device must not reopen"
+            );
+            // Falling back via a missing device name switches back to unpinned System Default.
+            out.configure(&OutputOptions {
+                device: Some("no such device".to_owned()),
+                ..OutputOptions::default()
+            });
+            play_silence(&mut out, 300);
+            expected_opens += 1;
+            assert_eq!(
+                out.opened(),
+                expected_opens,
+                "switching from pinned device back to unpinned default must reopen"
+            );
+        }
+        // Re-applying an unpinned fallback/default configuration when already unpinned must not reopen.
+        for device in [Some("no such device".to_owned()), None] {
             out.configure(&OutputOptions {
                 device,
                 ..OutputOptions::default()
             });
             play_silence(&mut out, 300);
-            assert_eq!(out.opened(), 2, "opened again for the same device");
+            assert_eq!(
+                out.opened(),
+                expected_opens,
+                "opened again for the same unpinned default device"
+            );
         }
     }
 
