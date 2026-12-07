@@ -339,7 +339,8 @@ impl Inner {
                     for p in s.phob.iter_mut().flatten() {
                         p.reset();
                     }
-                    std::mem::take(&mut s.was_open) || s.report.take().is_some()
+                    let had_report = s.report.take().is_some();
+                    std::mem::take(&mut s.was_open) || had_report
                 };
                 if self.stop.load(Ordering::Acquire) {
                     return;
