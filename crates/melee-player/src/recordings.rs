@@ -261,8 +261,9 @@ fn strings_after(meta: &[u8], key: &[u8]) -> Vec<String> {
 }
 
 /// Maximum on-disk byte size accepted when opening a Slippi replay (`.slp` or `.slpz`) for
-/// playback so a sparse or oversized file cannot exhaust memory before the parser's caps apply.
-pub(crate) const MAX_REPLAY_BYTES: u64 = 128 << 20;
+/// playback so a sparse or oversized file cannot exhaust memory before the parser's caps apply,
+/// while still accommodating multi-hour 4-player uncompressed replays written by the player.
+pub(crate) const MAX_REPLAY_BYTES: u64 = 512 << 20;
 
 /// Why [`read_regular_capped`] failed.
 pub(crate) enum ReadCappedError {

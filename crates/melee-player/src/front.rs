@@ -2514,7 +2514,7 @@ impl Panel {
             }
             if ui
                 .add_enabled(
-                    self.unlocked.is_some(),
+                    !self.busy && self.unlocked.is_some(),
                     egui::Button::new(Text::ExportSave.get()),
                 )
                 .clicked()

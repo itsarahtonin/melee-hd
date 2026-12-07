@@ -191,10 +191,21 @@ impl Writer {
             ));
         }
         let old_card = if path_existed && setup.card.is_some() {
-            match std::fs::read(&card_path) {
+            const MAX_CARD_BYTES: u64 = 16 << 20;
+            match crate::recordings::read_regular_capped(&card_path, MAX_CARD_BYTES) {
                 Ok(bytes) => Some(bytes),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e),
+                Err(crate::recordings::ReadCappedError::Io(e))
+                    if e.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    None
+                }
+                Err(crate::recordings::ReadCappedError::Io(e)) => return Err(e),
+                Err(e) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("{}: {e}", card_path.display()),
+                    ));
+                }
             }
         } else {
             None

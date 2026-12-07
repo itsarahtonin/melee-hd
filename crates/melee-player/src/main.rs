@@ -4021,19 +4021,28 @@ impl App {
             }
             Action::Export => {
                 // Land any in-flight scene-exit load and flush both active and set-aside console
-                // sessions so Export reads up-to-date save data from disk.
+                // sessions so Export reads up-to-date save data from disk, refusing to report a
+                // clean export if unsaved in-session changes could not be persisted first.
                 self.finish_loading();
-                if let Some(s) = &mut self.session {
-                    let _ = s.flush_pending_saves();
-                }
-                if let Some(a) = &mut self.aside {
-                    let _ = a.session.flush_pending_saves();
-                }
-                let save_dir = self.save_dir();
-                if let Some(f) = &mut self.front {
-                    // Only its success says anything here (a failure is a message box).
-                    f.panel.message = dialogs::export(&save_dir);
-                    f.panel.message_ok = true;
+                let flushed_active = self
+                    .session
+                    .as_mut()
+                    .is_none_or(Session::flush_pending_saves);
+                let flushed_aside = self
+                    .aside
+                    .as_mut()
+                    .is_none_or(|a| a.session.flush_pending_saves());
+                if !flushed_active || !flushed_aside {
+                    settings::error_box(
+                        "Couldn't flush unsaved in-session save changes to the save folder; Export was cancelled so it doesn't export stale data.",
+                    );
+                } else {
+                    let save_dir = self.save_dir();
+                    if let Some(f) = &mut self.front {
+                        // Only its success says anything here (a failure is a message box).
+                        f.panel.message = dialogs::export(&save_dir);
+                        f.panel.message_ok = true;
+                    }
                 }
             }
             Action::UnlockAll => {

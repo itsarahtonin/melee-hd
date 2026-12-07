@@ -364,14 +364,13 @@ impl Prefetch {
     }
 
     /// Releases every prefetch still marked stale after the incoming scene has finished entering
-    /// (neither consumed nor re-requested during the transition).
+    /// (neither consumed nor re-requested during the transition), retaining `self.stale` capacity.
     pub fn end_scene_transition(&mut self) {
         if self.stale.is_empty() {
             return;
         }
-        let stale = std::mem::take(&mut self.stale);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        for path in stale {
+        for path in self.stale.drain() {
             self.queued.remove(&path);
             st.wanted.remove(&path);
             st.ready.remove(&path);

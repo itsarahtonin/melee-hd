@@ -175,6 +175,9 @@ pub struct Kept {
     /// sharing violations are retried (including after canonical delete) without spinning forever
     /// on permanently undeletable files.
     recovery_cleanup_attempts: BTreeMap<String, u8>,
+    /// Next time to retry pending stale `.unsaved-*` recovery unlinks even when the card's
+    /// `write_gen` has not changed.
+    cleanup_retry_after: Option<Instant>,
     /// Files whose deletion in `writes_disabled` mode was already logged so it is not spammed.
     warned_disabled_delete: BTreeSet<String>,
     /// True when [`Kept::open`] hit `WouldBlock` lock contention on `.import.lock` (another save
@@ -298,6 +301,7 @@ impl Kept {
             saved_recovery: BTreeMap::new(),
             recovery_paths: BTreeMap::new(),
             recovery_cleanup_attempts: BTreeMap::new(),
+            cleanup_retry_after: None,
             warned_disabled_delete: BTreeSet::new(),
             writes_disabled,
             #[cfg(test)]
@@ -310,6 +314,13 @@ impl Kept {
     /// whenever the card has not been written since the last fully-persisted check (and throttles
     /// retries after a transient disk error).
     pub fn update_card(&mut self, card: &Card) -> Vec<String> {
+        if !self.recovery_cleanup_attempts.is_empty()
+            && self
+                .cleanup_retry_after
+                .is_none_or(|until| Instant::now() >= until)
+        {
+            self.retry_pending_recovery_cleanups();
+        }
         let write_gen = card.write_gen();
         if self.last_write_gen == Some(write_gen) {
             return Vec::new();
@@ -351,6 +362,9 @@ impl Kept {
     }
 
     fn flush_on_exit_with_budget(&mut self, card: &Card, budget: Duration) -> Vec<String> {
+        if !self.recovery_cleanup_attempts.is_empty() {
+            self.retry_pending_recovery_cleanups();
+        }
         let write_gen = card.write_gen();
         if self.last_write_gen == Some(write_gen) && self.retry_after.is_none() {
             return Vec::new();
@@ -464,7 +478,21 @@ impl Kept {
                 self.recovery_paths.remove(name);
                 self.saved_recovery.remove(name);
                 self.recovery_cleanup_attempts.remove(name);
+            } else {
+                self.cleanup_retry_after = Some(Instant::now() + RETRY_BACKOFF);
             }
+        }
+        if self.recovery_cleanup_attempts.is_empty() {
+            self.cleanup_retry_after = None;
+        }
+    }
+
+    /// Retries pending stale recovery unlinks scheduled by [`Self::cleanup_stale_recovery_bounded`]
+    /// without re-checking the full card image or affecting canonical save cleanliness.
+    fn retry_pending_recovery_cleanups(&mut self) {
+        let pending: Vec<String> = self.recovery_cleanup_attempts.keys().cloned().collect();
+        for name in pending {
+            self.cleanup_stale_recovery_bounded(&name);
         }
     }
 
@@ -903,7 +931,7 @@ fn verdict_words(v: &Verdict) -> &'static str {
 /// If any read or write fails, aborts or restores the exact previous files and leaves `.bak`
 /// untouched.
 pub fn replace(dir: &Path, import: &Import) -> std::io::Result<()> {
-    let _import_lock = acquire_import_lock(dir)?;
+    let _import_lock = acquire_import_lock_or_unsupported(dir)?;
     let import_lower: std::collections::BTreeSet<String> = import
         .files
         .keys()
@@ -1305,8 +1333,22 @@ pub fn unlocked(dir: &Path) -> Option<bool> {
 /// Unlocks everything in the folder's save (`unlock::unlock_all`), written as the game's save
 /// writes it, at `now` (seconds since 2000-01-01, the clock's); the old save kept in the
 /// backups. Records stay.
+/// Acquires the import lock, falling back to `Ok(None)` only on filesystems that do not support
+/// advisory locks (`ErrorKind::Unsupported`) while still rejecting contention (`WouldBlock`) and
+/// real I/O errors.
+fn acquire_import_lock_or_unsupported(dir: &Path) -> std::io::Result<Option<ImportLock>> {
+    match acquire_import_lock(dir) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            eprintln!("save folder does not support advisory locks ({e}); proceeding unlocked");
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub fn unlock_all(dir: &Path, now: u32) -> Result<(), String> {
-    let _import_lock = acquire_import_lock(dir).map_err(|e| e.to_string())?;
+    let _import_lock = acquire_import_lock_or_unsupported(dir).map_err(|e| e.to_string())?;
     let existing = read_dir(dir);
     judge(&existing).map_err(|why| format!("the save {why}"))?;
     let (mut card, _) = card_of(&existing);
