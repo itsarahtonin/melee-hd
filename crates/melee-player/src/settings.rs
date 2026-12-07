@@ -63,20 +63,44 @@ pub enum ReadFile {
 }
 
 /// Reads a settings file nonblockingly (refusing Unix FIFOs and files over [`MAX_SETTINGS_BYTES`]),
-/// distinguishing a missing file from a real I/O or UTF-8 decode failure.
+/// distinguishing a missing file from a real I/O or UTF-8 decode failure and retrying transient
+/// Windows sharing/lock violations during concurrent atomic rewrites.
 pub fn read_checked(name: &str) -> ReadFile {
     let path = folder().join(name);
-    match crate::recordings::read_regular_capped(&path, MAX_SETTINGS_BYTES) {
-        Ok(bytes) => match String::from_utf8(bytes) {
-            Ok(text) => ReadFile::Found(text),
-            Err(e) => ReadFile::Error(format!("{}: invalid UTF-8 ({e})", path.display())),
-        },
-        Err(crate::recordings::ReadCappedError::Io(e))
-            if e.kind() == std::io::ErrorKind::NotFound =>
-        {
-            ReadFile::Missing
+    for attempt in 0..4 {
+        match crate::recordings::read_regular_capped(&path, MAX_SETTINGS_BYTES) {
+            Ok(bytes) => {
+                return match String::from_utf8(bytes) {
+                    Ok(text) => ReadFile::Found(text),
+                    Err(e) => ReadFile::Error(format!("{}: invalid UTF-8 ({e})", path.display())),
+                };
+            }
+            Err(crate::recordings::ReadCappedError::Io(e))
+                if e.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return ReadFile::Missing;
+            }
+            Err(crate::recordings::ReadCappedError::Io(ref e))
+                if is_transient_win_read_error(e) && attempt < 3 =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20 << attempt));
+            }
+            Err(e) => return ReadFile::Error(format!("{}: {e}", path.display())),
         }
-        Err(e) => ReadFile::Error(format!("{}: {e}", path.display())),
+    }
+    ReadFile::Error(format!("{}: read retries exhausted", path.display()))
+}
+
+fn is_transient_win_read_error(e: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        e.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(e.raw_os_error(), Some(32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
     }
 }
 
@@ -191,7 +215,7 @@ fn welcome(note: &str) -> Welcome {
 /// player said yes to restoring ([`playable`]). None when asked and quit instead.
 pub fn disc() -> Option<(String, Option<Pending>)> {
     let saved = read(DISC)
-        .map(|s| PathBuf::from(s.trim()))
+        .map(|s| PathBuf::from(s.trim_end_matches(['\r', '\n'])))
         .filter(|p| !p.as_os_str().is_empty());
     let mut note = String::new();
     if let Some(p) = &saved {
@@ -233,10 +257,17 @@ pub fn disc() -> Option<(String, Option<Pending>)> {
             }
             continue;
         };
+        let Some(path_utf8) = path.to_str() else {
+            note = Text::CantPlayPicked.with(&[
+                ("file", &file_name(&path)),
+                ("why", &"Its path is not valid UTF-8."),
+            ]);
+            continue;
+        };
         match playable(&path, &file_name(&path)) {
             Ok(restore) => {
-                write(DISC, &path.to_string_lossy());
-                return Some((path.to_string_lossy().into_owned(), restore));
+                write(DISC, path_utf8);
+                return Some((path_utf8.to_owned(), restore));
             }
             Err(None) => note.clear(),
             Err(Some(reason)) => {

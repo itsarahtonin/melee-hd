@@ -349,6 +349,18 @@ impl Platform {
 }
 
 impl Session {
+    /// Flushes any pending save-card changes to disk before an in-place operation (such as
+    /// Export or Unlock All) reads or updates the active save folder.
+    pub(crate) fn flush_pending_saves(&mut self) {
+        if let (Some(p), power::Run::Console(s)) = (&mut self.console, &self.run)
+            && let (Some(k), Some(card)) = (&mut p.kept, s.card.as_ref().and_then(|c| c.card()))
+        {
+            for name in k.flush_on_exit(card) {
+                eprintln!("saved {name}");
+            }
+        }
+    }
+
     /// Drops the save keeper so shutting down or restarting after an external Save Import or
     /// Unlock All cannot flush deferred pre-import card changes over the newly written active save.
     pub(crate) fn discard_pending_saves(&mut self) {

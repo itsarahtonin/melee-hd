@@ -1129,21 +1129,45 @@ impl Settings {
     }
 
     /// The language the settings folder keeps, for what's said before the settings are read
-    /// (the disc's dialogs at start).
+    /// (the disc's dialogs at start). Reads silently so an unreadable `settings.txt` is logged once
+    /// during [`Settings::load`].
     pub fn kept_language() -> crate::text::Choice {
         let mut s = Settings::default();
-        s.load(&Given::default());
+        match crate::settings::read_checked(FILE) {
+            crate::settings::ReadFile::Found(text) => s.restore(&text, &Given::default()),
+            crate::settings::ReadFile::Missing => {
+                if let crate::settings::ReadFile::Found(text) =
+                    crate::settings::read_checked(OLD_FILE)
+                {
+                    s.restore(&text, &Given::default());
+                }
+            }
+            crate::settings::ReadFile::Error(_) => {}
+        }
         s.language
     }
 
-    /// Keeps the settings in the settings folder (unless `settings.txt` failed to read at startup,
-    /// in which case overwriting it with defaults would wipe the player's settings).
-    pub fn keep(&self) {
+    /// Keeps the settings in the settings folder. If startup couldn't read `settings.txt`, re-checks
+    /// whether the file is now readable or absent before writing; if it is still unreadable, leaves
+    /// the existing file untouched and returns a short user-visible warning.
+    pub fn keep(&mut self) -> Option<String> {
         if self.read_only {
-            eprintln!("skipping {FILE} write because startup could not read the existing file");
-            return;
+            match crate::settings::read_checked(FILE) {
+                crate::settings::ReadFile::Found(_) | crate::settings::ReadFile::Missing => {
+                    self.read_only = false;
+                }
+                crate::settings::ReadFile::Error(err) => {
+                    eprintln!(
+                        "skipping {FILE} write because existing file still cannot be read ({err})"
+                    );
+                    return Some(format!(
+                        "Settings were not saved: could not read existing {FILE} ({err})."
+                    ));
+                }
+            }
         }
         crate::settings::write(FILE, &self.save());
+        None
     }
 
     /// The folder the Recordings tab lists: the one picked, else the replays folder, where the
@@ -1426,15 +1450,31 @@ pub struct Panel {
     scan_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Live display & latency telemetry for the CRT latency guide chart.
     pub latency_telemetry: crate::crt_feel::Telemetry,
+    /// Active save folder (`--saves DIR` when supplied, otherwise [`crate::saves::dir`]).
+    saves_dir: std::path::PathBuf,
     /// Measured `(scroll_rect, footer_rect)` from the last [`Panel::show`] call, for layout tests.
     #[cfg(test)]
     last_layout: Option<(egui::Rect, egui::Rect)>,
 }
 
 impl Panel {
+    #[cfg(test)]
     pub fn new(settings: Settings, disc: String) -> Panel {
+        Self::new_with_saves_dir(settings, disc, crate::saves::dir())
+    }
+
+    pub fn new_with_saves_dir(
+        settings: Settings,
+        disc: String,
+        saves_dir: std::path::PathBuf,
+    ) -> Panel {
         let running = settings.ruleset;
         let running_card = settings.ruleset == Ruleset::Vanilla || settings.slippi_save;
+        let initial_message = settings.read_only.then(|| {
+            format!(
+                "Could not read {FILE}; starting with defaults and leaving it untouched until fixed."
+            )
+        });
         let mut p = Panel {
             running,
             running_card,
@@ -1446,7 +1486,7 @@ impl Panel {
             busy: false,
             settings,
             open: false,
-            message: None,
+            message: initial_message,
             message_ok: false,
             halted: false,
             stop: None,
@@ -1469,6 +1509,7 @@ impl Panel {
             presets_timed_out: None,
             scan_done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             latency_telemetry: crate::crt_feel::Telemetry::default(),
+            saves_dir,
             #[cfg(test)]
             last_layout: None,
         };
@@ -1476,11 +1517,10 @@ impl Panel {
         p
     }
 
-    /// Reads what the saves folder holds, for the panel's save line.
-    fn read_save_status() -> (Option<bool>, String) {
-        let dir = crate::saves::dir();
+    /// Reads what `dir` holds, for the panel's save line.
+    fn read_save_status(dir: &std::path::Path) -> (Option<bool>, String) {
         let path = dir.join(crate::saves::SAVE_FILE);
-        let unlocked = crate::saves::unlocked(&dir);
+        let unlocked = crate::saves::unlocked(dir);
         let line = match std::fs::metadata(&path).and_then(|m| m.modified()) {
             Ok(t) => {
                 Text::SaveLine.with(&[("file", &crate::saves::SAVE_FILE), ("when", &written_at(t))])
@@ -1495,7 +1535,7 @@ impl Panel {
     pub fn look_at_save(&mut self) {
         self.save_rx = None;
         self.save_pending = false;
-        let (unlocked, line) = Self::read_save_status();
+        let (unlocked, line) = Self::read_save_status(&self.saves_dir);
         self.unlocked = unlocked;
         self.save_line = line;
     }
@@ -1522,6 +1562,7 @@ impl Panel {
         self.save_pending = false;
         let busy = std::sync::Arc::clone(&self.save_busy);
         let done = std::sync::Arc::clone(&self.scan_done);
+        let saves_dir = self.saves_dir.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         if std::thread::Builder::new()
             .name("save-status".into())
@@ -1533,7 +1574,7 @@ impl Panel {
                     }
                 }
                 let guard = ClearOnDrop(busy);
-                let status = Self::read_save_status();
+                let status = Self::read_save_status(&saves_dir);
                 drop(guard);
                 let _ = tx.send(status);
                 done.store(true, std::sync::atomic::Ordering::Release);

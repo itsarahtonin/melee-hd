@@ -125,7 +125,8 @@ fn is_hard_link_unsupported(e: &std::io::Error) -> bool {
     if matches!(
         e.raw_os_error(),
         Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV)
-    ) {
+    ) || e.raw_os_error() == Some(libc::ENOTSUP)
+    {
         return true;
     }
     #[cfg(windows)]
@@ -218,8 +219,42 @@ fn rename_no_clobber_once(from: &Path, to: &Path) -> std::io::Result<()> {
             return Err(err);
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        const RENAME_EXCL: libc::c_uint = 0x0000_0004;
+        unsafe extern "C" {
+            fn renamex_np(
+                from: *const libc::c_char,
+                to: *const libc::c_char,
+                flags: libc::c_uint,
+            ) -> libc::c_int;
+        }
+        let from_c = CString::new(from.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in path")
+        })?;
+        let to_c = CString::new(to.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in path")
+        })?;
+        // SAFETY: Valid NUL-terminated C strings passed to `renamex_np` with `RENAME_EXCL`
+        // (atomic no-clobber rename on macOS 10.12+).
+        let rc = unsafe { renamex_np(from_c.as_ptr(), to_c.as_ptr(), RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::ENOSYS | libc::ENOTSUP | libc::EINVAL)
+        ) {
+            return Err(err);
+        }
+    }
     #[cfg(not(windows))]
     {
+        // Best-effort fallback only when neither `hard_link` nor the kernel's atomic no-clobber
+        // rename (`renameat2` / `renamex_np`) is supported by the filesystem.
         if to.exists() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -1343,6 +1378,22 @@ mod tests {
         }
         let picked = sessions(&dir, None);
         assert_eq!(picked, vec![s_base, s_col1, s_col2]);
+
+        // Atomic no-clobber rename must refuse to replace an existing target and succeed into an
+        // absent target across Windows (`MoveFileExW`), Linux (`renameat2`), and macOS (`renamex_np`).
+        let src = dir.join("noclobber-src.part");
+        let existing = dir.join("noclobber-existing.zip");
+        let fresh = dir.join("noclobber-fresh.zip");
+        std::fs::write(&src, b"new-body").unwrap();
+        std::fs::write(&existing, b"old-body").unwrap();
+        let err = rename_no_clobber_with_retry(&src, &existing)
+            .expect_err("no-clobber rename must reject existing destination");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"old-body");
+        assert_eq!(std::fs::read(&src).unwrap(), b"new-body");
+        rename_no_clobber_with_retry(&src, &fresh).unwrap();
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"new-body");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -3346,8 +3346,8 @@ impl App {
     }
 
     /// Persists open Settings edits without resuming or issuing GPU work (used on Quit / Close).
-    fn save_open_panel_settings(&self) {
-        if let Some(f) = &self.front
+    fn save_open_panel_settings(&mut self) {
+        if let Some(f) = &mut self.front
             && f.panel.open
         {
             f.panel.settings.keep();
@@ -3363,8 +3363,11 @@ impl App {
         if let Some(w) = &mut f.window {
             w.clear_pad_keys();
         }
+        if let Some(warn) = f.panel.settings.keep() {
+            f.panel.message = Some(warn);
+            f.panel.message_ok = false;
+        }
         let s = f.panel.settings.clone();
-        s.keep();
         self.pending_panel_actions.clear();
         self.panel_settings_dirty = false;
         let prev_ports = self.inputs.config().ports.clone();
@@ -4005,7 +4008,8 @@ impl App {
                 // card) before importing a replacement save onto disk, and discard any deferred
                 // pre-import save flushes on active/aside sessions before restarting.
                 self.finish_loading();
-                if dialogs::import() {
+                let save_dir = self.save_dir();
+                if dialogs::import(&save_dir) {
                     if let Some(s) = &mut self.session {
                         s.discard_pending_saves();
                     }
@@ -4016,17 +4020,29 @@ impl App {
                 }
             }
             Action::Export => {
+                if let Some(s) = &mut self.session {
+                    s.flush_pending_saves();
+                }
+                let save_dir = self.save_dir();
                 if let Some(f) = &mut self.front {
                     // Only its success says anything here (a failure is a message box).
-                    f.panel.message = dialogs::export();
+                    f.panel.message = dialogs::export(&save_dir);
                     f.panel.message_ok = true;
                 }
             }
             Action::UnlockAll => {
-                // Land any in-flight scene-exit load before rewriting the save card on disk, and
-                // discard deferred pre-unlock save flushes before restarting.
+                // Land any in-flight scene-exit load and flush pending in-session card changes
+                // (such as snapshots or other GCI files) before rewriting the save GCI on disk,
+                // then discard deferred pre-unlock save flushes before restarting.
                 self.finish_loading();
-                if dialogs::unlock_all() {
+                if let Some(s) = &mut self.session {
+                    s.flush_pending_saves();
+                }
+                if let Some(a) = &mut self.aside {
+                    a.session.flush_pending_saves();
+                }
+                let save_dir = self.save_dir();
+                if dialogs::unlock_all(&save_dir) {
                     if let Some(s) = &mut self.session {
                         s.discard_pending_saves();
                     }
@@ -4065,13 +4081,19 @@ impl App {
                         dialogs::recordings_folder(&f.panel.settings.recordings_folder())
                 {
                     f.panel.settings.recordings = dir.display().to_string();
-                    f.panel.settings.keep();
+                    if let Some(warn) = f.panel.settings.keep() {
+                        f.panel.message = Some(warn);
+                        f.panel.message_ok = false;
+                    }
                 }
             }
             Action::ReplaysFolder => {
                 if let Some(f) = &mut self.front {
                     f.panel.settings.recordings.clear();
-                    f.panel.settings.keep();
+                    if let Some(warn) = f.panel.settings.keep() {
+                        f.panel.message = Some(warn);
+                        f.panel.message_ok = false;
+                    }
                 }
             }
             Action::ChooseReplaysFolder => {
@@ -4079,7 +4101,10 @@ impl App {
                     && let Some(dir) = dialogs::replays_folder(&f.panel.settings.replays)
                 {
                     f.panel.settings.replays = dir.display().to_string();
-                    f.panel.settings.keep();
+                    if let Some(warn) = f.panel.settings.keep() {
+                        f.panel.message = Some(warn);
+                        f.panel.message_ok = false;
+                    }
                 }
             }
             Action::ChoosePresetFolder => {
@@ -4093,7 +4118,10 @@ impl App {
                         s.preset.clear();
                     }
                     f.panel.look_at_presets();
-                    f.panel.settings.keep();
+                    if let Some(warn) = f.panel.settings.keep() {
+                        f.panel.message = Some(warn);
+                        f.panel.message_ok = false;
+                    }
                 }
             }
         }
@@ -4998,6 +5026,14 @@ impl App {
         self.restart(None);
     }
 
+    /// Active save folder (`--saves DIR` when supplied, otherwise the default saves folder).
+    fn save_dir(&self) -> std::path::PathBuf {
+        self.args
+            .saves
+            .as_deref()
+            .map_or_else(saves::dir, std::path::PathBuf::from)
+    }
+
     /// Powers off and on again, the panel closed (a replay playing ends, and Melee set aside
     /// with it).
     fn restart(&mut self, _said: Option<String>) {
@@ -5011,8 +5047,11 @@ impl App {
             f.panel.stop = None;
             f.panel.look_at_save();
             f.panel.open = false;
+            if let Some(warn) = f.panel.settings.keep() {
+                f.panel.message = Some(warn);
+                f.panel.message_ok = false;
+            }
             let s = f.panel.settings.clone();
-            s.keep();
             self.apply(&s);
         }
         self.power_on();
@@ -5954,7 +5993,12 @@ fn run(
 ) -> ExitCode {
     if let Some(path) = &args.settings_shot {
         let gpu = present::Gpu::new();
-        let mut panel = front::Panel::new(settings_of(&args), args.disc.clone());
+        let save_dir = args
+            .saves
+            .as_deref()
+            .map_or_else(saves::dir, std::path::PathBuf::from);
+        let mut panel =
+            front::Panel::new_with_saves_dir(settings_of(&args), args.disc.clone(), save_dir);
         panel.open = true;
         panel.tab = args.settings_tab;
         // Kept open while the panel is drawn: dropped, it closes the adapter.
@@ -6026,7 +6070,11 @@ fn run(
     // and its power-on in the background once the window is up.
     let front = args.front.then(|| {
         let settings = settings_of(&args);
-        let mut panel = front::Panel::new(settings, args.disc.clone());
+        let save_dir = args
+            .saves
+            .as_deref()
+            .map_or_else(saves::dir, std::path::PathBuf::from);
+        let mut panel = front::Panel::new_with_saves_dir(settings, args.disc.clone(), save_dir);
         // Once a day, in release builds, on a thread of its own (`update`).
         panel.update = update::start(panel.settings.update_check);
         Front {
@@ -6132,7 +6180,10 @@ fn run(
                 }
                 return ExitCode::SUCCESS;
             }
-            (started.gpu, started.window)
+            (
+                started.gpu.expect("GPU initialized before open"),
+                started.window,
+            )
         }
         None => (present::Gpu::new(), None),
     };

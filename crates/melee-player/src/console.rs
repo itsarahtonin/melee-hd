@@ -86,9 +86,17 @@ fn prune_old_logs(folder: &Path, keep: Option<&Path>, now: std::time::SystemTime
         }
         #[cfg(unix)]
         let _guard = {
-            let Ok(f) = std::fs::OpenOptions::new().read(true).open(&p) else {
+            use std::os::unix::fs::OpenOptionsExt;
+            let Ok(f) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&p)
+            else {
                 continue;
             };
+            if !f.metadata().is_ok_and(|m| m.is_file()) {
+                continue;
+            }
             match f.try_lock() {
                 Ok(()) => f,
                 Err(_) => continue,

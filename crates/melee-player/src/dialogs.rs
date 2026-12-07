@@ -68,7 +68,7 @@ fn name(path: &Path) -> String {
 /// "Import a save…": a save or a card image picked, judged, confirmed and brought into the
 /// saves folder, the old files kept in the backups. Whether it was (Melee restarts to load
 /// it).
-pub fn import() -> bool {
+pub fn import(save_dir: &Path) -> bool {
     let Some(path) = FileDialog::new()
         .set_title(Text::ImportTitle.get())
         .add_filter(Text::ImportFilter.get(), &["gci", "raw", "card", "gcp"])
@@ -107,7 +107,7 @@ pub fn import() -> bool {
     if !confirm(&question, Text::ImportAndRestart.get()) {
         return false;
     }
-    match saves::replace(&saves::dir(), &import) {
+    match saves::replace(save_dir, &import) {
         Ok(()) => true,
         Err(e) => {
             crate::settings::error_box(&Text::ImportFailed.with(&[("error", &e)]));
@@ -118,21 +118,20 @@ pub fn import() -> bool {
 
 /// "Export the save…": the save as a `.gci`, or the whole card as a raw image (`.raw`), as the
 /// name picked ends. What happened, for the panel.
-pub fn export() -> Option<String> {
+pub fn export(save_dir: &Path) -> Option<String> {
     let path = FileDialog::new()
         .set_title(Text::ExportTitle.get())
         .set_file_name(saves::SAVE_FILE)
         .add_filter(Text::ExportGci.get(), &["gci"])
         .add_filter(Text::ExportRaw.get(), &["raw"])
         .save_file()?;
-    let dir = saves::dir();
     let raw = path
         .extension()
         .is_some_and(|x| x.eq_ignore_ascii_case("raw") || x.eq_ignore_ascii_case("card"));
     let bytes = if raw {
-        Some(saves::export_raw(&dir))
+        Some(saves::export_raw(save_dir))
     } else {
-        saves::export_gci(&dir)
+        saves::export_gci(save_dir)
     };
     let r = match bytes {
         Some(b) => melee_save::card::write_atomic(&path, &b).map_err(|e| e.to_string()),
@@ -149,12 +148,12 @@ pub fn export() -> Option<String> {
 
 /// "Unlock everything…": confirmed, the save edited (`unlock::unlock_all`), the old kept in
 /// the backups. Whether it was (Melee restarts to load it).
-pub fn unlock_all() -> bool {
+pub fn unlock_all(save_dir: &Path) -> bool {
     if !confirm(Text::UnlockQuestion.get(), Text::UnlockAndRestart.get()) {
         return false;
     }
     let now = (crate::power::power_on_clock() / melee_sim::audio::clock::TB_HZ) as u32;
-    match saves::unlock_all(&saves::dir(), now) {
+    match saves::unlock_all(save_dir, now) {
         Ok(()) => true,
         Err(e) => {
             crate::settings::error_box(&Text::UnlockFailed.with(&[("error", &e)]));
@@ -184,7 +183,12 @@ pub fn change_disc() -> Option<Change> {
         .add_filter(Text::AllFiles.get(), &["*"])
         .pick_file()?;
     let file = name(&path);
-    let p = path.to_string_lossy().into_owned();
+    let Some(p) = path.to_str().map(str::to_owned) else {
+        crate::settings::error_box(
+            &Text::CantPlay.with(&[("file", &file), ("why", &"Its path is not valid UTF-8.")]),
+        );
+        return None;
+    };
     match crate::settings::playable(&path, &file) {
         Ok(None) => {}
         Ok(Some(restore)) => return Some(Change::Restore(p, restore)),

@@ -358,7 +358,9 @@ impl Kept {
         let now = files_of(card.image());
         for (name, bytes) in &now {
             if self.files.get(name) == Some(bytes) {
-                let _ = self.remove_stale_recovery(name);
+                if let Err(e) = self.remove_stale_recovery(name) {
+                    eprintln!("couldn't remove stale recovery copy for {name}: {e}");
+                }
                 continue;
             }
             let pending_hash = fnv1a_64(bytes);
@@ -503,7 +505,10 @@ impl Kept {
         let mut all_ok = true;
         for (name, bytes) in &now {
             if self.files.get(name) == Some(bytes) {
-                let _ = self.remove_stale_recovery(name);
+                if let Err(e) = self.remove_stale_recovery(name) {
+                    all_ok = false;
+                    eprintln!("couldn't remove stale recovery copy for {name}: {e}");
+                }
                 continue;
             }
             // If another process modified or imported `dir/name` since this session last observed
@@ -559,7 +564,10 @@ impl Kept {
                 Ok(()) => {
                     self.skip_backup_once.remove(name);
                     self.preserved_external.remove(name);
-                    let _ = self.remove_stale_recovery(name);
+                    if let Err(e) = self.remove_stale_recovery(name) {
+                        all_ok = false;
+                        eprintln!("couldn't remove stale recovery copy for {name}: {e}");
+                    }
                     self.files.insert(name.clone(), bytes.clone());
                     written.push(name.clone());
                 }
@@ -612,7 +620,10 @@ impl Kept {
             match back_up(&self.dir, &name) {
                 Ok(()) => {
                     self.preserved_external.remove(&name);
-                    let _ = self.remove_stale_recovery(&name);
+                    if let Err(e) = self.remove_stale_recovery(&name) {
+                        all_ok = false;
+                        eprintln!("couldn't remove stale recovery copy for {name}: {e}");
+                    }
                     self.files.remove(&name);
                 }
                 Err(e) => {

@@ -388,10 +388,30 @@ fn recover_interrupted_renames(folder: &std::path::Path) {
     drop(lock_file);
 }
 
+/// Cap for reading Phob profile and `ports.txt` files so a FIFO or oversized file cannot hang
+/// or exhaust memory during startup or profile operations.
+const MAX_PHOB_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Reads a regular UTF-8 Phob text file nonblockingly up to [`MAX_PHOB_FILE_BYTES`], preserving
+/// `ErrorKind::NotFound` for callers that distinguish missing files from read failures.
+fn read_phob_text(path: &std::path::Path) -> std::io::Result<String> {
+    let bytes = match crate::recordings::read_regular_capped(path, MAX_PHOB_FILE_BYTES) {
+        Ok(b) => b,
+        Err(crate::recordings::ReadCappedError::Io(e)) => return Err(e),
+        Err(e) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                e.to_string(),
+            ));
+        }
+    };
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// Parses raw `ports.txt` entries without resolving against in-memory profile names so locked
 /// read-modify-write merges preserve port assignments made by another player instance.
 fn parse_ports_file(path: &std::path::Path) -> Option<[Port; 4]> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = read_phob_text(path).ok()?;
     let mut ports: [Port; 4] = Default::default();
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -438,7 +458,7 @@ impl PhobPanel {
                 {
                     continue;
                 }
-                if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(text) = read_phob_text(&path) {
                     if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
                         disk_files.insert(name.to_owned(), fname.to_owned());
                     }
@@ -447,7 +467,7 @@ impl PhobPanel {
             }
         }
         let mut ports: [Port; 4] = Default::default();
-        if let Ok(text) = std::fs::read_to_string(folder.join("ports.txt")) {
+        if let Ok(text) = read_phob_text(&folder.join("ports.txt")) {
             for line in text.lines() {
                 let Some((key, value)) = line.split_once('=') else {
                     continue;
@@ -722,7 +742,7 @@ impl PhobPanel {
         };
         let disk_file = self.disk_file_for(name);
         let disk_path = self.folder.join(&disk_file);
-        let merged = match std::fs::read_to_string(&disk_path) {
+        let merged = match read_phob_text(&disk_path) {
             Ok(disk_text) => {
                 let mut p = Profile::from_text(&disk_text);
                 if da {
@@ -994,7 +1014,7 @@ impl PhobPanel {
         // a profile that another instance already renamed or deleted). Any unsaved local edits in
         // `pending_saves` are merged field-by-field onto the on-disk profile.
         let pend = self.pending_saves.get(old).copied();
-        let profile_text = match std::fs::read_to_string(&old_path) {
+        let profile_text = match read_phob_text(&old_path) {
             Ok(disk_text) => {
                 if let Some(p) = pend {
                     let mut merged = Profile::from_text(&disk_text);
@@ -1185,7 +1205,7 @@ impl PhobPanel {
         } else {
             let mut found = None;
             for (stem, fname, path) in disk_others {
-                if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(text) = read_phob_text(&path) {
                     loaded_fallback = Some((stem.clone(), fname, Profile::from_text(&text)));
                     found = Some(stem);
                     break;

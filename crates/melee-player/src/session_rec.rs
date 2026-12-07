@@ -294,7 +294,7 @@ impl Writer {
             } else {
                 dir.join(format!("{base}-{n}.inputs"))
             };
-            if setup.card.is_some() && candidate.with_extension("card").exists() {
+            if candidate.with_extension("card").exists() {
                 n += 1;
                 continue;
             }
@@ -544,18 +544,26 @@ fn prune_old(dir: &Path, keep: Option<&Path>, now: std::time::SystemTime) {
         // longer than `ACTIVE_GRACE` in another instance is never pruned out from under it. On
         // Windows, live writers omit `FILE_SHARE_DELETE`, so `remove_file` fails directly.
         #[cfg(unix)]
-        let lock_file = match std::fs::OpenOptions::new().read(true).write(true).open(&p) {
-            Ok(f) => match f.try_lock() {
-                Ok(()) => Some(f),
-                Err(std::fs::TryLockError::WouldBlock) => continue,
-                Err(std::fs::TryLockError::Error(e))
-                    if e.kind() == std::io::ErrorKind::Unsupported =>
-                {
-                    None
-                }
-                Err(std::fs::TryLockError::Error(_)) => continue,
-            },
-            Err(_) => continue,
+        let lock_file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&p)
+            {
+                Ok(f) if f.metadata().is_ok_and(|m| m.is_file()) => match f.try_lock() {
+                    Ok(()) => Some(f),
+                    Err(std::fs::TryLockError::WouldBlock) => continue,
+                    Err(std::fs::TryLockError::Error(e))
+                        if e.kind() == std::io::ErrorKind::Unsupported =>
+                    {
+                        None
+                    }
+                    Err(std::fs::TryLockError::Error(_)) => continue,
+                },
+                _ => continue,
+            }
         };
         if std::fs::remove_file(&p).is_ok() {
             let _ = std::fs::remove_file(p.with_extension("card"));
@@ -828,7 +836,8 @@ mod tests {
         assert_eq!(std::fs::read(&inputs_path).unwrap(), orig_inputs);
         std::fs::remove_dir(&card_path).unwrap();
 
-        // `create_auto` must treat an orphaned `.card` at the same timestamp as a collision.
+        // `create_auto` must treat an orphaned `.card` at the same timestamp as a collision, both
+        // for carded and cardless sessions, so later pruning cannot delete the unowned `.card`.
         let orphan_card = dir.join("Session_20261205T120000.card");
         std::fs::write(&orphan_card, b"orphan-card").unwrap();
         let (auto_path, _auto_w) =
@@ -838,6 +847,18 @@ mod tests {
             Some("Session_20261205T120000-1.inputs")
         );
         assert_eq!(std::fs::read(&orphan_card).unwrap(), b"orphan-card");
+
+        let mut setup_cardless = setup_a.clone();
+        setup_cardless.card = None;
+        let orphan_card2 = dir.join("Session_20261205T130000.card");
+        std::fs::write(&orphan_card2, b"orphan-card-2").unwrap();
+        let (cardless_path, _cardless_w) =
+            Writer::create_auto(&dir, [2026, 12, 5, 13, 0, 0], &setup_cardless).unwrap();
+        assert_eq!(
+            cardless_path.file_name().and_then(|n| n.to_str()),
+            Some("Session_20261205T130000-1.inputs")
+        );
+        assert_eq!(std::fs::read(&orphan_card2).unwrap(), b"orphan-card-2");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

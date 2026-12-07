@@ -684,7 +684,7 @@ pub fn step_predicted(s: &mut Session, pads: PadData, disc: Option<&Directory>) 
             draws: Vec::new(),
         };
     }
-    const STACK_READ: usize = 32;
+    const STACK_READ: usize = 64;
     let count = s.game.audio.devcom.files.len();
     if count <= STACK_READ {
         let mut read = [0i32; STACK_READ];

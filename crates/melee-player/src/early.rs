@@ -16,9 +16,9 @@ use winit::window::{Window, WindowId};
 
 use crate::present::Gpu;
 
-/// The window opened before the GPU was up, and the GPU once it is.
+/// The window opened before the GPU was up, and the GPU once it is (`None` when closed early).
 pub struct Started {
-    pub gpu: Gpu,
+    pub gpu: Option<Gpu>,
     pub window: Option<Arc<Window>>,
     /// The window was closed meanwhile: the player quits.
     pub closed: bool,
@@ -41,14 +41,18 @@ pub fn wait_for_gpu(
     if let Err(e) = event_loop.run_app_on_demand(&mut early) {
         eprintln!("the window before the GPU: {e}");
     }
-    let gpu = match early.made.take() {
-        Some(g) => g,
-        None => early
-            .gpu
-            .take()
-            .expect("the GPU's start")
-            .join()
-            .unwrap_or_else(|p| std::panic::resume_unwind(p)),
+    let gpu = if early.closed {
+        None
+    } else {
+        Some(match early.made.take() {
+            Some(g) => g,
+            None => early
+                .gpu
+                .take()
+                .expect("the GPU's start")
+                .join()
+                .unwrap_or_else(|p| std::panic::resume_unwind(p)),
+        })
     };
     Started {
         gpu,
@@ -94,8 +98,11 @@ impl ApplicationHandler for Early {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
+                // Dismiss the startup window immediately without blocking the window thread on a
+                // slow or stalled GPU driver initialization; the process exits right after.
                 self.closed = true;
-                self.done(event_loop);
+                self.window = None;
+                event_loop.exit();
             }
             WindowEvent::RedrawRequested => {
                 if let Some(w) = &self.window {
