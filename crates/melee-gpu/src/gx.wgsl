@@ -333,10 +333,12 @@ fn sample_anisotropic(map: u32, c: vec2<i32>, dx: vec2<f32>, dy: vec2<f32>, most
     let short = min(lx, ly);
     let size = footprint(map, dx, dy);
     var n = 1u;
-    if size > 1.0 && long > short {
+    // Guard against 1-ULP derivative jitter on square footprints (e.g. AMD RADV) where
+    // `long / short = 1.0000001` would otherwise round `ceil` up to 2 and halve the LOD.
+    if size > 1.0 && long > short * 1.001 {
         n = most;
         if long < short * f32(most) {
-            n = u32(ceil(long / short));
+            n = u32(ceil(long / short - 1e-4));
         }
     }
     let lod = lod_at(map, size / f32(n));

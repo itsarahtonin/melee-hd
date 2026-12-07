@@ -374,10 +374,10 @@ fn emit_map_helpers(s: &mut String, cfg: MapCfg) {
         s.push_str("    let short = min(lx, ly);\n");
         let _ = writeln!(s, "    let size = footprint_{m}(dx, dy);");
         s.push_str("    var n = 1u;\n");
-        s.push_str("    if size > 1.0 && long > short {\n");
+        s.push_str("    if size > 1.0 && long > short * 1.001 {\n");
         s.push_str("        n = most;\n");
         s.push_str("        if long < short * f32(most) {\n");
-        s.push_str("            n = u32(ceil(long / short));\n");
+        s.push_str("            n = u32(ceil(long / short - 1e-4));\n");
         s.push_str("        }\n");
         s.push_str("    }\n");
         if cfg.needs_lod() {
