@@ -45,7 +45,7 @@ const LIVE_CHUNK_BYTES: usize = 1 << 20;
 /// Maximum trailing UBJSON metadata suffix accepted by [`LiveParser::extend_file`].
 const MAX_LIVE_METADATA_BYTES: u64 = 16 << 20;
 /// Maximum bytes staged in memory for a single atomic live append call.
-const MAX_LIVE_STAGE_BYTES: usize = 256 << 20;
+const MAX_LIVE_STAGE_BYTES: usize = 512 << 20;
 /// Minimum mandatory `GAME_START` payload bytes (4-byte version + 78 u32 game info header words).
 const MIN_GAME_START_BYTES: usize = 4 + GAME_INFO_HEADER_WORDS * 4;
 /// Minimum mandatory `PRE_FRAME` payload bytes (frame, port, follower, seed, anim, pos/facing,

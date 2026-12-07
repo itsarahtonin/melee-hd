@@ -212,13 +212,23 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
             Err(e) if is_hard_link_unsupported(&e) => {
-                // Filesystems or mounts without hard links (e.g. FAT32/exFAT/SMB/FUSE):
-                // `create_new` prevents overwrites; temp guard cleans up the staged file.
-                let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
-                if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-                    drop(f);
-                    let _ = std::fs::remove_file(path);
-                    return Err(err);
+                // Filesystems or mounts without hard links (e.g. FAT32/exFAT/SMB/FUSE): publish
+                // the already-synced temp file atomically via a no-clobber rename first, falling
+                // back to `create_new` only when the kernel/filesystem also rejects exclusive rename.
+                match rename_no_clobber_with_retry(&guard.path, path) {
+                    Ok(()) => {
+                        guard.disarm();
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err(err),
+                    Err(err) if is_no_clobber_rename_unsupported(&err) => {
+                        let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
+                        if let Err(werr) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+                            drop(f);
+                            let _ = std::fs::remove_file(path);
+                            return Err(werr);
+                        }
+                    }
+                    Err(err) => return Err(err),
                 }
             }
             Err(e) => return Err(e),
@@ -243,11 +253,152 @@ fn is_hard_link_unsupported(e: &io::Error) -> bool {
     ) {
         return true;
     }
+    #[cfg(target_os = "macos")]
+    if matches!(e.raw_os_error(), Some(1 | 18 | 45 | 78 | 102)) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(e.raw_os_error(), Some(1 | 18 | 38 | 95)) {
+        return true;
+    }
     #[cfg(windows)]
     if matches!(e.raw_os_error(), Some(1 | 50)) {
         return true;
     }
     false
+}
+
+fn is_no_clobber_rename_unsupported(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(e.raw_os_error(), Some(22 | 38 | 95)) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(e.raw_os_error(), Some(22 | 45 | 78 | 102)) {
+        return true;
+    }
+    false
+}
+
+fn rename_no_clobber_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        let retryable = |e: &io::Error| {
+            e.kind() == io::ErrorKind::PermissionDenied
+                || matches!(
+                    e.raw_os_error(),
+                    Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                )
+        };
+        let mut last_err = None;
+        for delay_ms in [0u64, 20, 40, 80, 160] {
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            match rename_no_clobber_once(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e) if retryable(&e) => last_err = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.expect("loop ran at least once"))
+    }
+    #[cfg(not(windows))]
+    {
+        rename_no_clobber_once(from, to)
+    }
+}
+
+fn rename_no_clobber_once(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+        }
+        let from_w: Vec<u16> = from.as_os_str().encode_wide().chain([0]).collect();
+        let to_w: Vec<u16> = to.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: Both pointers are valid NUL-terminated UTF-16 strings; flags = 0 forbids
+        // replacing an existing destination (failing with ERROR_ALREADY_EXISTS / ERROR_FILE_EXISTS).
+        let ok = unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), 0) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(80 | 183)) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, err));
+        }
+        Err(err)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::{CString, c_char, c_int, c_uint};
+        use std::os::unix::ffi::OsStrExt;
+        const AT_FDCWD: c_int = -100;
+        const RENAME_NOREPLACE: c_uint = 1;
+        unsafe extern "C" {
+            fn renameat2(
+                olddirfd: c_int,
+                oldpath: *const c_char,
+                newdirfd: c_int,
+                newpath: *const c_char,
+                flags: c_uint,
+            ) -> c_int;
+        }
+        let from_c = CString::new(from.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
+        let to_c = CString::new(to.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
+        // SAFETY: Valid NUL-terminated C strings passed to `renameat2(..., RENAME_NOREPLACE)`.
+        let rc = unsafe {
+            renameat2(
+                AT_FDCWD,
+                from_c.as_ptr(),
+                AT_FDCWD,
+                to_c.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{CString, c_char, c_int, c_uint};
+        use std::os::unix::ffi::OsStrExt;
+        const RENAME_EXCL: c_uint = 0x0000_0004;
+        unsafe extern "C" {
+            fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+        }
+        let from_c = CString::new(from.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
+        let to_c = CString::new(to.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
+        // SAFETY: Valid NUL-terminated C strings passed to `renamex_np(..., RENAME_EXCL)`.
+        let rc = unsafe { renamex_np(from_c.as_ptr(), to_c.as_ptr(), RENAME_EXCL) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (from, to);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "exclusive rename unavailable",
+        ))
+    }
 }
 
 fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
@@ -553,5 +704,41 @@ mod tests {
             check_raw_len(MAX_RAW_LEN + 1).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn rename_no_clobber_moves_or_rejects_existing() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "melee-slippi-nocl-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("src.tmp");
+        let dst = dir.join("dst.slp");
+        std::fs::write(&src, b"fresh").unwrap();
+        match rename_no_clobber_with_retry(&src, &dst) {
+            Ok(()) => {
+                assert!(!src.exists());
+                assert_eq!(std::fs::read(&dst).unwrap(), b"fresh");
+            }
+            Err(e) if is_no_clobber_rename_unsupported(&e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(e) => panic!("unexpected exclusive rename error: {e}"),
+        }
+
+        let src2 = dir.join("src2.tmp");
+        std::fs::write(&src2, b"clobber").unwrap();
+        let err = rename_no_clobber_with_retry(&src2, &dst).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"fresh");
+        assert!(src2.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
