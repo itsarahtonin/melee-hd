@@ -19,6 +19,8 @@ while i < len(sys.argv):
     else:
         folders.append(sys.argv[i])
         i += 1
+if not folders:
+    sys.exit("merge-pipelines.py: at least one input cache folder is required")
 
 def read_entries(folder, name, head, size):
     b = open(os.path.join(folder, name), 'rb').read()

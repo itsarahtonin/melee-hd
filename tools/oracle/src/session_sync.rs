@@ -329,7 +329,14 @@ pub fn session_sync(args: &[&str]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
-            None => println!("no memory card to write"),
+            None => {
+                eprintln!(
+                    "{}: no memory card in slot {} to write",
+                    p.display(),
+                    if chan == 0 { 'A' } else { 'B' }
+                );
+                return ExitCode::FAILURE;
+            }
         }
     }
     ExitCode::SUCCESS

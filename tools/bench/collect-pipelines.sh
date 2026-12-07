@@ -25,6 +25,12 @@ player=${MELEE_HD:-$root/target/release/melee-hd}
 disc=${SSBM_DISC:?SSBM_DISC=the disc image}
 ticks=${TICKS:-30000}
 jobs=${JOBS:-1}
+case $jobs in
+    ''|*[!0-9]*|0)
+        echo "JOBS must be a positive integer (got '$jobs')" >&2
+        exit 2
+        ;;
+esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 # The lists gather in cache folders of their own, without the shipped list's.
@@ -71,9 +77,13 @@ replays=()
 for f in "$@"; do
     case $f in *.slp) replays+=("$f") ;; esac
 done
-pids=()
+# Pre-create per-worker cache copies before spawning background players so a copy failure never
+# triggers the EXIT trap while child players are still running.
 for ((j = 0; j < jobs; j++)); do
     cp -r "$work/cache" "$work/cache-$j" || exit 1
+done
+pids=()
+for ((j = 0; j < jobs; j++)); do
     (
         for ((i = j; i < ${#replays[@]}; i += jobs)); do
             f=${replays[$i]}

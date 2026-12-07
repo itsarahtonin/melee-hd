@@ -82,11 +82,16 @@ def main():
         data = iso.read(size)
         if low.endswith('.thp'):
             recs = [(data, 0)]
+        elif len(data) < 64:
+            recs = [(b'', 0)]
         else:
             w = struct.unpack('>16I', data[:64])
             at, count, frame_size = w[8], w[7], w[10]
             recs = []
             for _ in range(count):
+                if frame_size < 4 or at + frame_size > len(data):
+                    recs.append((b'', 0))
+                    break
                 recs.append((data[at:at + frame_size], 4))
                 next_size = struct.unpack('>I', data[at:at + 4])[0]
                 at += frame_size

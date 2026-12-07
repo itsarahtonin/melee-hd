@@ -2127,17 +2127,31 @@ impl Run<'_> {
                 rb_stop = rollback_on(rb, &mut s, &mut render_due, &mut pending, &mut console);
             }
             let line = match &step_stop {
-                Some((t, why)) if rb_stop.is_none() => Some(format!(
-                    "{} ticks checked in {} matches, no difference; the session stopped in tick {t}: {why}",
-                    rb.checked, rb.matches
-                )),
+                Some((t, why)) if rb_stop.is_none() => {
+                    let (summary_line, ok) = rb.summary(None, rb.played());
+                    if ok {
+                        Some((
+                            format!(
+                                "{} ticks checked in {} matches, no difference; the session stopped in tick {t}: {why}",
+                                rb.checked, rb.matches
+                            ),
+                            true,
+                        ))
+                    } else {
+                        Some((
+                            format!("{summary_line}; the session stopped in tick {t}: {why}"),
+                            false,
+                        ))
+                    }
+                }
                 _ => None,
             };
             crate::session_sync::report_matches(&rb.match_ticks);
             if rb.shortcut_failed() {
                 self.rollback_failed.set(true);
-            } else if let Some(line) = line {
+            } else if let Some((line, ok)) = line {
                 println!("{line}");
+                self.rollback_failed.set(!ok);
             } else {
                 let (line, ok) = rb.summary(rb_stop.as_deref(), rb.played());
                 println!("{line}");

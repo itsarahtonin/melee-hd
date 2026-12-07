@@ -21,7 +21,7 @@ pub fn current() -> Option<(usize, usize)> {
 fn parse(v: &str) -> Option<(usize, usize)> {
     let (k, n) = v.trim().split_once('/')?;
     let (k, n): (usize, usize) = (k.trim().parse().ok()?, n.trim().parse().ok()?);
-    (1..=n).contains(&k).then_some((k - 1, n))
+    (1..=n).contains(&k).then(|| (k - 1, n))
 }
 
 /// The shard (from 0, of `n`) that runs unit `unit` of `test`.

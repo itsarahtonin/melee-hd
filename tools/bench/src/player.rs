@@ -224,9 +224,14 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                         let stem = Path::new(m)
                             .file_stem()
                             .map_or(m.clone(), |s| s.to_string_lossy().into_owned());
+                        let mut path_hash = 0xcbf2_9ce4_8422_2325u64;
+                        for b in m.bytes() {
+                            path_hash = (path_hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+                        }
                         let name = format!("{stem} {size} {scale}x {mode}");
-                        let report =
-                            out_dir.join(format!("{stem}-{size}-{scale}x-{mode}-{run}.txt"));
+                        let report = out_dir.join(format!(
+                            "{stem}-{path_hash:08x}-{size}-{scale}x-{mode}-{run}.txt"
+                        ));
                         let _ = std::fs::remove_file(&report);
                         let window = if size == "fullscreen" {
                             "--fullscreen".to_owned()

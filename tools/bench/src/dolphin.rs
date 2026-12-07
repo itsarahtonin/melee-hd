@@ -850,25 +850,44 @@ impl Env {
             && end.frame > last
             && let Some(want) = expected.get(&last)
         {
-            let differ: Vec<String> = end
+            let mut compared = 0usize;
+            let mut differ: Vec<String> = end
                 .fighters
                 .iter()
                 .zip(want)
                 .enumerate()
-                .filter_map(|(port, (got, want))| {
-                    let (got, want) = (got.as_ref()?, want.as_ref()?);
-                    (got.stocks != want.stocks || got.percent != want.percent).then(|| {
-                        format!(
-                            "port {}: Dolphin {} stocks {:.2}%, replay {} stocks {:.2}%",
-                            port + 1,
-                            got.stocks,
-                            f32::from_bits(got.percent),
-                            want.stocks,
-                            f32::from_bits(want.percent)
-                        )
-                    })
+                .filter_map(|(port, (got, want))| match (got.as_ref(), want.as_ref()) {
+                    (Some(got), Some(want)) => {
+                        compared += 1;
+                        (got.stocks != want.stocks || got.percent != want.percent).then(|| {
+                            format!(
+                                "port {}: Dolphin {} stocks {:.2}%, replay {} stocks {:.2}%",
+                                port + 1,
+                                got.stocks,
+                                f32::from_bits(got.percent),
+                                want.stocks,
+                                f32::from_bits(want.percent)
+                            )
+                        })
+                    }
+                    (None, Some(want)) => Some(format!(
+                        "port {}: Dolphin missing fighter, replay {} stocks {:.2}%",
+                        port + 1,
+                        want.stocks,
+                        f32::from_bits(want.percent)
+                    )),
+                    (Some(got), None) => Some(format!(
+                        "port {}: Dolphin unexpected fighter ({} stocks {:.2}%), replay empty",
+                        port + 1,
+                        got.stocks,
+                        f32::from_bits(got.percent)
+                    )),
+                    (None, None) => None,
                 })
                 .collect();
+            if compared == 0 && differ.is_empty() {
+                differ.push("no fighters present in end snapshot".to_owned());
+            }
             result.end_check = Some(if differ.is_empty() {
                 Ok(())
             } else {

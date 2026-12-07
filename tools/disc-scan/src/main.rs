@@ -1191,9 +1191,16 @@ fn main() -> ExitCode {
                 eprintln!("usage: melee-disc-scan colanims FILE ROOT [FIELD]");
                 return ExitCode::from(2);
             };
-            let field = args
-                .get(3)
-                .map(|f| u32::from_str_radix(f.trim_start_matches("0x"), 16).expect("a field"));
+            let field = match args.get(3) {
+                Some(f) => match u32::from_str_radix(f.trim_start_matches("0x"), 16) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        eprintln!("invalid field hex offset {f:?}: {e}");
+                        return ExitCode::from(2);
+                    }
+                },
+                None => None,
+            };
             colanims(&disc, &files, file, root, field);
         }
         "publics" => {
@@ -1251,12 +1258,33 @@ fn main() -> ExitCode {
                 eprintln!("usage: melee-disc-scan words FILE OFFSET COUNT");
                 return ExitCode::from(2);
             };
-            let bytes = disc.read_file(file).expect("the file");
-            let a = Archive::parse(&bytes).expect("a DAT archive");
-            let at = u32::from_str_radix(offset.trim_start_matches("0x"), 16).expect("an offset");
-            let n: u32 = count.parse().expect("a count");
+            let bytes = match disc.read_file(file) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("{file}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let a = match Archive::parse(&bytes) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("{file}: invalid DAT archive ({e})");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let Ok(at) = u32::from_str_radix(offset.trim_start_matches("0x"), 16) else {
+                eprintln!("invalid hex offset {offset:?}");
+                return ExitCode::from(2);
+            };
+            let Ok(n) = count.parse::<u32>() else {
+                eprintln!("invalid word count {count:?}");
+                return ExitCode::from(2);
+            };
             for i in 0..n {
-                let o = at + 4 * i;
+                let Some(o) = i.checked_mul(4).and_then(|d| at.checked_add(d)) else {
+                    eprintln!("offset overflow at word {i}");
+                    return ExitCode::from(2);
+                };
                 let p = if a.is_pointer(o) { " (pointer)" } else { "" };
                 println!("{o:#07x}: {:#010x}{p}", a.u32(o));
             }

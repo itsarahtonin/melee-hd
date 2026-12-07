@@ -253,7 +253,7 @@ fn play(o: &Options, files: &mut Files, path: &Path) -> Outcome {
         same_rules: false,
         secs: t.elapsed().as_secs_f64(),
     };
-    let bytes = match std::fs::read(path) {
+    let bytes = match melee_data::disc::read_regular_file(path) {
         Ok(b) => b,
         Err(e) => return fail("-".into(), format!("reading it: {e}")),
     };

@@ -127,7 +127,50 @@ fn write_wav(path: &str, s: &[Sample]) -> std::io::Result<()> {
         b.extend_from_slice(&x[0].to_le_bytes());
         b.extend_from_slice(&x[1].to_le_bytes());
     }
-    std::fs::write(path, b)
+    write_atomic(std::path::Path::new(path), &b)
+}
+
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
+    let pid = std::process::id();
+    for seq in 0u32..1024 {
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(".{pid}.{seq}.tmp"));
+        let tmp = parent.join(tmp_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut f) => {
+                let res = f.write_all(bytes).and_then(|()| f.sync_all());
+                drop(f);
+                if let Err(e) = res {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                if let Err(e) = std::fs::rename(&tmp, path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate temp file",
+    ))
 }
 
 /// Where `ours[0]` falls in `theirs`: the first stretch of ours that isn't silent, found

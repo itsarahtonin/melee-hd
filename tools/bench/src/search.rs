@@ -253,7 +253,8 @@ fn play(
         && let (Some(path), Some(rec)) = (record, sim.game.recorder.as_ref())
     {
         let file = melee_slippi::write::recording(rec, started_at);
-        std::fs::write(path, file).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        melee_slippi::write::write_atomic(path, &file)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     }
     Outcome {
         seed: m.seed,

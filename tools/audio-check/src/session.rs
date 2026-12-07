@@ -35,7 +35,10 @@ impl melee_sim::game::session::Console for Console<'_> {
     }
 
     fn unread(&mut self, n: usize) {
-        self.next -= n;
+        self.next = self
+            .next
+            .checked_sub(n)
+            .expect("Console::unread exceeds reads taken");
     }
 
     fn entrynum(&mut self, path: &str) -> Option<i32> {
@@ -102,7 +105,9 @@ pub fn run(args: &[String]) -> Result<bool, String> {
         return Err(format!("{inputs}: no reads"));
     }
     let card = match card_path.map(Into::into).or(rec.card.clone()) {
-        Some(p) => Some(std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?),
+        Some(p) => Some(
+            melee_data::disc::read_regular_file(&p).map_err(|e| format!("{}: {e}", p.display()))?,
+        ),
         None => None,
     };
     let setup = Setup {
