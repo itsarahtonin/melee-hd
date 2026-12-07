@@ -352,11 +352,12 @@ fn live_check(trace_path: &str, replay_path: &str) -> ExitCode {
     type Fighter = (u8, bool, u32, u32, u32, bool);
     // Each tick's items: kind and position bits.
     type Item = (u32, u32, u32);
-    // Decode the trace once and extract fighters and items in a single pass.
-    let raw_ticks = trace::read(trace_path);
-    let mut ticks: Vec<Vec<Fighter>> = Vec::with_capacity(raw_ticks.len());
-    let mut items: Vec<Vec<Item>> = Vec::with_capacity(raw_ticks.len());
-    for t in &raw_ticks {
+    // Stream the trace a tick at a time so decoded fighter/item regions drop immediately instead
+    // of remaining resident across replay parsing and placement indexing.
+    let mut reader = trace::Reader::open(trace_path);
+    let mut ticks: Vec<Vec<Fighter>> = Vec::new();
+    let mut items: Vec<Vec<Item>> = Vec::new();
+    while let Some(t) = reader.tick() {
         let mut fv = Vec::new();
         for f in t.of(Kind::Fighter) {
             if f.bytes.len() < MIN_FIGHTER_LEN {

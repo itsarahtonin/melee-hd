@@ -408,9 +408,12 @@ fn pack_dir(o: &Options, dir: &Path) -> Result<String, String> {
         .as_ref()
         .filter(|_| o.verify_only || (new_files == 0 && !o.force))
     {
-        // Every loose file must read back identically; pack-only calls must also decode cleanly so
-        // `--verify` detects corrupt compressed blocks even after loose files are removed.
+        // Every loose file must read back identically; under `--verify`, pack-only calls must also
+        // decode cleanly to detect corrupt compressed blocks even after loose files are removed.
         for (name, source) in &calls {
+            if !o.verify_only && !matches!(source, Source::File(_)) {
+                continue;
+            }
             let call = p
                 .call(name)
                 .ok_or_else(|| format!("{}/{name}: not in the pack or corrupt", dir.display()))?;
