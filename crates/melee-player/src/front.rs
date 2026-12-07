@@ -1148,13 +1148,22 @@ impl Settings {
     }
 
     /// Keeps the settings in the settings folder. If startup couldn't read `settings.txt`, re-checks
-    /// whether the file is now readable or absent before writing; if it is still unreadable, leaves
-    /// the existing file untouched and returns a short user-visible warning.
+    /// whether the file has been removed (`Missing`) before writing; if the file is still unreadable
+    /// or has since become readable again (`Found`), leaves it untouched so in-memory defaults
+    /// never overwrite a user's existing settings and returns a short user-visible warning.
     pub fn keep(&mut self) -> Option<String> {
         if self.read_only {
             match crate::settings::read_checked(FILE) {
-                crate::settings::ReadFile::Found(_) | crate::settings::ReadFile::Missing => {
+                crate::settings::ReadFile::Missing => {
                     self.read_only = false;
+                }
+                crate::settings::ReadFile::Found(_) => {
+                    eprintln!(
+                        "skipping {FILE} write because startup ran with defaults while {FILE} was temporarily unreadable"
+                    );
+                    return Some(format!(
+                        "Settings were not saved: {FILE} was unreadable at startup and is readable again; restart melee-hd to load it."
+                    ));
                 }
                 crate::settings::ReadFile::Error(err) => {
                     eprintln!(

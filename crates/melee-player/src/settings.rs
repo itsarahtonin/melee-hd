@@ -94,8 +94,9 @@ pub fn read_checked(name: &str) -> ReadFile {
 fn is_transient_win_read_error(e: &std::io::Error) -> bool {
     #[cfg(windows)]
     {
-        e.kind() == std::io::ErrorKind::PermissionDenied
-            || matches!(e.raw_os_error(), Some(32 | 33))
+        // Only retry Windows sharing/lock violations (ERROR_SHARING_VIOLATION=32,
+        // ERROR_LOCK_VIOLATION=33), not permanent ACCESS_DENIED permission errors.
+        matches!(e.raw_os_error(), Some(32 | 33))
     }
     #[cfg(not(windows))]
     {

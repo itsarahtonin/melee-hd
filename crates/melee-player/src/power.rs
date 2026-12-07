@@ -124,7 +124,9 @@ impl Ahead for Run {
                 if c.in_live_match() != r.in_live_match() {
                     c.aside.clone_from(&r.aside);
                 }
-                c.live_files.clone_from(&r.live_files);
+                if c.live_files != r.live_files {
+                    c.live_files.clone_from(&r.live_files);
+                }
                 c.live_model = r.live_model;
                 c.follow_playback_camera = r.follow_playback_camera;
                 c.song_read = r.song_read;
@@ -684,7 +686,7 @@ pub fn step_predicted(s: &mut Session, pads: PadData, disc: Option<&Directory>) 
             draws: Vec::new(),
         };
     }
-    const STACK_READ: usize = 64;
+    const STACK_READ: usize = 128;
     let count = s.game.audio.devcom.files.len();
     if count <= STACK_READ {
         let mut read = [0i32; STACK_READ];

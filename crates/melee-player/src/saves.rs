@@ -171,6 +171,10 @@ pub struct Kept {
     /// Stable per-session sibling `.unsaved-*` path per filename so repeated saves in a contended
     /// read-only session atomically update one recovery file instead of creating unbounded files.
     recovery_paths: BTreeMap<String, PathBuf>,
+    /// Bounded retry counter for unlinking stale `.unsaved-*` files in writable mode so transient
+    /// sharing violations are retried (including after canonical delete) without spinning forever
+    /// on permanently undeletable files.
+    recovery_cleanup_attempts: BTreeMap<String, u8>,
     /// Files whose deletion in `writes_disabled` mode was already logged so it is not spammed.
     warned_disabled_delete: BTreeSet<String>,
     /// True when [`Kept::open`] hit `WouldBlock` lock contention on `.import.lock` (another save
@@ -293,6 +297,7 @@ impl Kept {
             preserved_external: BTreeMap::new(),
             saved_recovery: BTreeMap::new(),
             recovery_paths: BTreeMap::new(),
+            recovery_cleanup_attempts: BTreeMap::new(),
             warned_disabled_delete: BTreeSet::new(),
             writes_disabled,
             #[cfg(test)]
@@ -330,6 +335,19 @@ impl Kept {
     /// sibling `.unsaved-*` recovery files if the canonical save still cannot be updated.
     pub fn flush_on_exit(&mut self, card: &Card) -> Vec<String> {
         self.flush_on_exit_with_budget(card, Duration::from_millis(500))
+    }
+
+    /// Flushes pending changes to disk and returns whether the canonical save folder now matches
+    /// every file on `card` (false if `writes_disabled` holds unpersisted edits or canonical flush
+    /// failed, so destructive actions like Unlock All will not discard unsaved in-session changes).
+    pub fn flush_canonical_clean(&mut self, card: &Card) -> (Vec<String>, bool) {
+        let written = self.flush_on_exit(card);
+        let clean = if self.writes_disabled {
+            files_of(card.image()) == self.files
+        } else {
+            self.last_write_gen == Some(card.write_gen()) && self.retry_after.is_none()
+        };
+        (written, clean)
     }
 
     fn flush_on_exit_with_budget(&mut self, card: &Card, budget: Duration) -> Vec<String> {
@@ -422,7 +440,32 @@ impl Kept {
         }
         self.recovery_paths.remove(name);
         self.saved_recovery.remove(name);
+        self.recovery_cleanup_attempts.remove(name);
         Ok(())
+    }
+
+    /// Best-effort bounded cleanup of a stale `.unsaved-*` recovery file after the canonical save
+    /// is already clean: retries up to 3 times without marking canonical save state dirty, then
+    /// forgets the entry so permanently undeletable files do not stall ticks or exit flushes.
+    fn cleanup_stale_recovery_bounded(&mut self, name: &str) {
+        if !self.recovery_paths.contains_key(name) {
+            return;
+        }
+        if let Err(e) = self.remove_stale_recovery(name) {
+            let attempts = self
+                .recovery_cleanup_attempts
+                .entry(name.to_owned())
+                .or_insert(0);
+            *attempts = attempts.saturating_add(1);
+            if *attempts == 1 {
+                eprintln!("couldn't remove stale recovery copy for {name}: {e}");
+            }
+            if *attempts >= 3 {
+                self.recovery_paths.remove(name);
+                self.saved_recovery.remove(name);
+                self.recovery_cleanup_attempts.remove(name);
+            }
+        }
     }
 
     fn update_inner(&mut self, image: &[u8]) -> (Vec<String>, bool) {
@@ -505,10 +548,7 @@ impl Kept {
         let mut all_ok = true;
         for (name, bytes) in &now {
             if self.files.get(name) == Some(bytes) {
-                if let Err(e) = self.remove_stale_recovery(name) {
-                    all_ok = false;
-                    eprintln!("couldn't remove stale recovery copy for {name}: {e}");
-                }
+                self.cleanup_stale_recovery_bounded(name);
                 continue;
             }
             // If another process modified or imported `dir/name` since this session last observed
@@ -564,10 +604,7 @@ impl Kept {
                 Ok(()) => {
                     self.skip_backup_once.remove(name);
                     self.preserved_external.remove(name);
-                    if let Err(e) = self.remove_stale_recovery(name) {
-                        all_ok = false;
-                        eprintln!("couldn't remove stale recovery copy for {name}: {e}");
-                    }
+                    self.cleanup_stale_recovery_bounded(name);
                     self.files.insert(name.clone(), bytes.clone());
                     written.push(name.clone());
                 }
@@ -620,10 +657,7 @@ impl Kept {
             match back_up(&self.dir, &name) {
                 Ok(()) => {
                     self.preserved_external.remove(&name);
-                    if let Err(e) = self.remove_stale_recovery(&name) {
-                        all_ok = false;
-                        eprintln!("couldn't remove stale recovery copy for {name}: {e}");
-                    }
+                    self.cleanup_stale_recovery_bounded(&name);
                     self.files.remove(&name);
                 }
                 Err(e) => {
@@ -631,6 +665,17 @@ impl Kept {
                     eprintln!("couldn't move {name} to the backups: {e}");
                 }
             }
+        }
+        // Retry any orphaned recovery paths whose canonical entry was already deleted in an
+        // earlier tick where unlinking the `.unsaved-*` copy transiently failed.
+        let orphaned_recovery: Vec<String> = self
+            .recovery_paths
+            .keys()
+            .filter(|n| !now.contains_key(*n) && !self.files.contains_key(*n))
+            .cloned()
+            .collect();
+        for name in orphaned_recovery {
+            self.cleanup_stale_recovery_bounded(&name);
         }
         if all_ok {
             self.image.clear();

@@ -4020,8 +4020,14 @@ impl App {
                 }
             }
             Action::Export => {
+                // Land any in-flight scene-exit load and flush both active and set-aside console
+                // sessions so Export reads up-to-date save data from disk.
+                self.finish_loading();
                 if let Some(s) = &mut self.session {
-                    s.flush_pending_saves();
+                    let _ = s.flush_pending_saves();
+                }
+                if let Some(a) = &mut self.aside {
+                    let _ = a.session.flush_pending_saves();
                 }
                 let save_dir = self.save_dir();
                 if let Some(f) = &mut self.front {
@@ -4033,23 +4039,32 @@ impl App {
             Action::UnlockAll => {
                 // Land any in-flight scene-exit load and flush pending in-session card changes
                 // (such as snapshots or other GCI files) before rewriting the save GCI on disk,
-                // then discard deferred pre-unlock save flushes before restarting.
+                // refusing to proceed if unsaved in-session changes could not be persisted to the
+                // canonical save folder.
                 self.finish_loading();
-                if let Some(s) = &mut self.session {
-                    s.flush_pending_saves();
-                }
-                if let Some(a) = &mut self.aside {
-                    a.session.flush_pending_saves();
-                }
-                let save_dir = self.save_dir();
-                if dialogs::unlock_all(&save_dir) {
-                    if let Some(s) = &mut self.session {
-                        s.discard_pending_saves();
+                let flushed_active = self
+                    .session
+                    .as_mut()
+                    .is_none_or(Session::flush_pending_saves);
+                let flushed_aside = self
+                    .aside
+                    .as_mut()
+                    .is_none_or(|a| a.session.flush_pending_saves());
+                if !flushed_active || !flushed_aside {
+                    settings::error_box(
+                        "Couldn't flush unsaved in-session save changes to the save folder; Unlock All was cancelled so those changes aren't lost.",
+                    );
+                } else {
+                    let save_dir = self.save_dir();
+                    if dialogs::unlock_all(&save_dir) {
+                        if let Some(s) = &mut self.session {
+                            s.discard_pending_saves();
+                        }
+                        if let Some(a) = &mut self.aside {
+                            a.session.discard_pending_saves();
+                        }
+                        self.restart(None);
                     }
-                    if let Some(a) = &mut self.aside {
-                        a.session.discard_pending_saves();
-                    }
-                    self.restart(None);
                 }
             }
             Action::ReportBug => {
