@@ -313,20 +313,29 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
         }
     } else if magic == NFS_MAGIC {
         validate_nfs_header(&mut file, file_len, Some(magic))?;
-        // Also preflight NFS companion files (`../code/htk.bin`, `htk.bin`, and `hif_*.nfs`
-        // members) in the canonical image directory nonblockingly so a Unix FIFO at any companion
-        // path never hangs `nod::DiscReader::new`, and validate canonical `hif_000000.nfs`'s
-        // header when a different member was selected.
+        // Also preflight NFS companion files (`../code/htk.bin`, fallback `htk.bin`, and numbered
+        // `hif_XXXXXX.nfs` members) in the canonical image directory nonblockingly so a Unix FIFO
+        // at any companion path `nod` will open never hangs `nod::DiscReader::new`, and validate
+        // canonical `hif_000000.nfs`'s header when a different member was selected.
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if let Some(dir) = canon.parent() {
-            let mut key_paths = Vec::new();
+            let mut key_found = false;
             if let Some(parent) = dir.parent() {
-                key_paths.push(parent.join("code").join("htk.bin"));
+                let primary_key = parent.join("code").join("htk.bin");
+                if primary_key == canon || primary_key == path {
+                    key_found = true;
+                } else {
+                    match open_regular_disc_file(&primary_key) {
+                        Ok(_) => key_found = true,
+                        Err(DiscError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                }
             }
-            key_paths.push(dir.join("htk.bin"));
-            for p in key_paths {
-                if p != canon && p != path {
-                    match open_regular_disc_file(&p) {
+            if !key_found {
+                let fallback_key = dir.join("htk.bin");
+                if fallback_key != canon && fallback_key != path {
+                    match open_regular_disc_file(&fallback_key) {
                         Ok(_) => {}
                         Err(DiscError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(e) => return Err(e),
@@ -341,24 +350,15 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
                     Err(e) => return Err(e),
                 }
             }
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for e in entries
-                    .flatten()
-                    .filter(|e| {
-                        let name = e.file_name();
-                        let s = name.to_string_lossy();
-                        s.starts_with("hif_") && s.ends_with(".nfs") && s != "hif_000000.nfs"
-                    })
-                    .take(64)
-                {
-                    let p = e.path();
-                    if p != canon && p != path {
-                        match open_regular_disc_file(&p) {
-                            Ok(_) => {}
-                            Err(DiscError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(e) => return Err(e),
-                        }
-                    }
+            for idx in 1..64u32 {
+                let p = dir.join(format!("hif_{idx:06}.nfs"));
+                if p == canon || p == path {
+                    continue;
+                }
+                match open_regular_disc_file(&p) {
+                    Ok(_) => {}
+                    Err(DiscError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(e),
                 }
             }
         }
