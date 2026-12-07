@@ -33,6 +33,9 @@ pub struct Painter {
     fonts: u32,
     /// Whether this painter registers system CJK fallback fonts (false for ASCII-only overlays).
     system_fonts: bool,
+    /// Set when [`Painter::run`] installs or removes CJK fonts after a frame, so [`Window`]
+    /// schedules an immediate redraw to apply the updated [`egui::FontDefinitions`].
+    fonts_dirty: bool,
     /// Texture deltas carried over from frames whose swapchain acquisition returned `None`
     /// (`Outdated` / `Timeout` / `Occluded`), so font-atlas uploads are never lost.
     pending_deltas: egui::TexturesDelta,
@@ -161,9 +164,6 @@ impl Painter {
         let ctx = context();
         let mut fonts = 0;
         if system_fonts {
-            // Load a Japanese font asynchronously for player names and folders in replays without
-            // stalling startup.
-            crate::fonts::want_async(crate::fonts::Script::Japanese);
             crate::fonts::sync(&ctx, &mut fonts);
         }
         let renderer = egui_wgpu::Renderer::new(
@@ -185,6 +185,7 @@ impl Painter {
             cancel: false,
             fonts,
             system_fonts,
+            fonts_dirty: false,
             pending_deltas: egui::TexturesDelta::default(),
         }
     }
@@ -210,6 +211,14 @@ impl Painter {
         let (action, cancel, out) =
             run_panel(&self.ctx, panel, input, self.clear, self.focus_ring, wait);
         self.cancel = cancel;
+        if self.system_fonts {
+            if !egui::Popup::is_any_open(&self.ctx) {
+                crate::fonts::retain_active();
+            }
+            if crate::fonts::sync(&self.ctx, &mut self.fonts) {
+                self.fonts_dirty = true;
+            }
+        }
         (action, out)
     }
 
@@ -532,8 +541,9 @@ impl Window {
         input.events.append(&mut self.keys.pending);
         let (action, mut out) = self.painter.run(panel, input);
         self.keys.after(&self.painter.ctx);
-        if padded {
-            // The frame after a move scrolls the newly focused widget into view.
+        if padded || std::mem::take(&mut self.painter.fonts_dirty) {
+            // The frame after a move scrolls the newly focused widget into view; a font change
+            // after `run_panel` (e.g. picking a language) needs a fresh frame to apply it.
             shown.window.request_redraw();
         }
         let platform = std::mem::take(&mut out.platform_output);
@@ -656,8 +666,10 @@ pub fn shot(
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
-    // Ensure the Japanese font is loaded before taking a panel screenshot.
-    crate::fonts::want(crate::fonts::Script::Japanese);
+    // Ensure the active language's CJK font (if any) is loaded before taking a panel screenshot.
+    if let Some(script) = crate::text::script() {
+        crate::fonts::want(script);
+    }
     let mut painter = Painter::new(gpu, format);
     painter.wait = wait;
     let under = under.and_then(|f| f.texture.as_ref());

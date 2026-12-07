@@ -959,14 +959,28 @@ static SHOWN: AtomicUsize = AtomicUsize::new(0);
 const PSEUDO: usize = usize::MAX;
 
 /// Shows `choice`'s language from now on: English instead when its script has no system font
-/// (said in the log), and the made-up one when `MELEE_HD_PSEUDO_LANGUAGE` is set.
+/// (said in the log), and the made-up one when `MELEE_HD_PSEUDO_LANGUAGE` is set. Any CJK fonts
+/// not needed by the chosen language are released so their memory is freed.
 pub fn choose(choice: Choice) {
     let shown = if std::env::var_os("MELEE_HD_PSEUDO_LANGUAGE").is_some_and(|v| v != "0") {
+        crate::fonts::retain_only(None);
         PSEUDO
     } else {
-        drawable(choice.language(), crate::fonts::want)
+        apply_choice(choice, crate::fonts::want, crate::fonts::retain_only)
     };
     SHOWN.store(shown, Ordering::Relaxed);
+}
+
+/// Resolves `choice` against `want` and notifies `retain` of the resulting active script.
+pub(crate) fn apply_choice(
+    choice: Choice,
+    want: impl Fn(Script) -> bool,
+    retain: impl FnOnce(Option<Script>),
+) -> usize {
+    let shown = drawable(choice.language(), want);
+    let active = LANGUAGES.get(shown).and_then(|l| l.script);
+    retain(active);
+    shown
 }
 
 /// `l`'s index in [`LANGUAGES`] when `has_font` finds a font for its script (or it needs none),

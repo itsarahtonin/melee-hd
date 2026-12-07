@@ -2,17 +2,18 @@
 //! Chinese (milestone 7's task 25; Sarah, 2026-11-29: "system font sounds good to me"). Nothing
 //! is shipped: each script's font is the first of its candidates the system has (Windows' Yu
 //! Gothic, Malgun Gothic and Microsoft YaHei, macOS's Hiragino, Apple SD Gothic Neo and
-//! PingFang, Linux's Noto Sans CJK or whatever fontconfig has for the language), read once when
-//! first wanted and added to every egui context after egui's own fonts, so Latin text draws as
-//! before. Japanese is wanted as each [`crate::ui::Painter`] starts, for the player names and
-//! folders a Japanese player's replays have; the language shown wants its own
-//! ([`crate::text::choose`], which shows English instead when there's none); the Language
-//! setting's list wants them all, to draw each language's name.
+//! PingFang, Linux's Noto Sans CJK or whatever fontconfig has for the language), loaded lazily
+//! only when needed and added to every egui context after egui's own fonts, so Latin text draws
+//! as before. The active language wants its own script ([`crate::text::choose`], which shows
+//! English instead when there's none), and the Language setting's dropdown wants them all while
+//! open to draw each language's name. Font bytes are reference-counted (`Arc<egui::FontData>`)
+//! rather than leaked, so switching back to a Latin language or closing the Language dropdown
+//! drops unused CJK fonts and frees their memory.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// A script egui's default fonts don't draw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,177 +149,418 @@ fn fontconfig_list(text: &str) -> Vec<(PathBuf, u32)> {
     out
 }
 
-/// A script's font, read.
-struct Font {
-    bytes: &'static [u8],
-    index: u32,
-}
-
-/// Reads a font file once per canonical path and shares the leaked slice across scripts/faces
-/// (e.g., Linux `NotoSansCJK-Regular.ttc` shared by Japanese, Korean, and Simplified Chinese).
-fn read_font_cached(path: &Path) -> Option<&'static [u8]> {
-    static FILES: OnceLock<Mutex<HashMap<PathBuf, &'static [u8]>>> = OnceLock::new();
+/// Reads a font file once per canonical path while any caller still holds the bytes, sharing the
+/// allocation via [`Weak`] so unused font files are freed rather than leaked.
+fn read_font_cached(path: &Path) -> Option<Arc<Vec<u8>>> {
+    static FILES: OnceLock<Mutex<HashMap<PathBuf, Weak<Vec<u8>>>>> = OnceLock::new();
     let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let cache = FILES.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(&bytes) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return Some(bytes);
+    {
+        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            return Some(existing);
+        }
+        map.retain(|_, v| v.strong_count() > 0);
     }
     let bytes = std::fs::read(path).ok()?;
     let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&existing) = map.get(&key) {
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
         return Some(existing);
     }
-    let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-    map.insert(key, leaked);
-    Some(leaked)
+    let shared = Arc::new(bytes);
+    map.insert(key, Arc::downgrade(&shared));
+    Some(shared)
 }
 
-/// Each script's font, looked for once: none when the system has none.
-fn font(s: Script) -> Option<&'static Font> {
-    static FONTS: [OnceLock<Option<Font>>; 3] = [const { OnceLock::new() }; 3];
-    FONTS[s.index()]
-        .get_or_init(|| {
-            let since = std::time::Instant::now();
-            let mut tried = s.candidates();
-            let try_read = |list: &[(PathBuf, u32)]| -> Option<Font> {
-                for (path, index) in list {
-                    if let Some(bytes) = read_font_cached(path)
-                        && Vertical::of(bytes, *index).is_some()
-                    {
-                        eprintln!(
-                            "fonts: {} from {} ({} MB) in {:.0} ms",
-                            s.name(),
-                            path.display(),
-                            bytes.len() >> 20,
-                            since.elapsed().as_secs_f64() * 1000.0
-                        );
-                        return Some(Font {
-                            bytes,
-                            index: *index,
-                        });
-                    }
-                }
-                None
-            };
-            if let Some(found) = try_read(&tried) {
-                return Some(found);
-            }
-            let fallback = fallback_candidates(s);
-            if let Some(found) = try_read(&fallback) {
-                return Some(found);
-            }
-            tried.extend(fallback);
-            eprintln!(
-                "fonts: no {} font found (looked for {})",
-                s.name(),
-                tried
-                    .iter()
-                    .map(|(p, _)| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            None
-        })
-        .as_ref()
+/// Vertical metrics of egui's primary font (`Ubuntu-Light`), computed once when a CJK fallback
+/// font is first loaded.
+fn primary_vertical() -> Option<Vertical> {
+    static PRIMARY: OnceLock<Option<Vertical>> = OnceLock::new();
+    *PRIMARY.get_or_init(|| {
+        let defs = egui::FontDefinitions::default();
+        let ubuntu = defs.font_data.get("Ubuntu-Light")?;
+        Vertical::of(&ubuntu.font, ubuntu.index)
+    })
 }
 
-/// Which scripts' fonts the contexts get, whether an async load has started, how many async
-/// loads are currently in flight, and a count that changes when the wanted set changes.
-static WANTED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
-static STARTED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
-static IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
-static CHANGES: AtomicU32 = AtomicU32::new(1);
-
-/// The script's font from now on, in every context ([`sync`]): whether the system has one.
-pub fn want(s: Script) -> bool {
-    STARTED[s.index()].store(true, Ordering::Relaxed);
-    let found = font(s).is_some();
-    if found && !WANTED[s.index()].swap(true, Ordering::Release) {
-        CHANGES.fetch_add(1, Ordering::Release);
+/// Builds an owned, baseline-aligned [`egui::FontData`] from `bytes` and `index` without leaking.
+fn make_font_data(bytes: Arc<Vec<u8>>, index: u32) -> Option<Arc<egui::FontData>> {
+    let vertical = Vertical::of(&bytes, index)?;
+    // Move the `Vec<u8>` directly when unshared (zero extra copy); clone only when another thread
+    // currently holds a handle to the same `.ttc` file.
+    let owned = Arc::try_unwrap(bytes).unwrap_or_else(|shared| (*shared).clone());
+    let mut data = egui::FontData::from_owned(owned);
+    data.index = index;
+    if let Some(primary) = primary_vertical() {
+        data.tweak.y_offset_factor = vertical.shift_onto(&primary);
     }
-    found
+    Some(Arc::new(data))
 }
 
-struct InFlightGuard(bool);
+/// Loads `s`'s system font from disk on demand: none when the system has none.
+fn load_font(s: Script) -> Option<Arc<egui::FontData>> {
+    let since = std::time::Instant::now();
+    let mut tried = s.candidates();
+    let try_read = |list: &[(PathBuf, u32)]| -> Option<Arc<egui::FontData>> {
+        for (path, index) in list {
+            let Some(bytes) = read_font_cached(path) else {
+                continue;
+            };
+            let len = bytes.len();
+            if let Some(data) = make_font_data(bytes, *index) {
+                eprintln!(
+                    "fonts: {} from {} ({} MB) in {:.0} ms",
+                    s.name(),
+                    path.display(),
+                    len >> 20,
+                    since.elapsed().as_secs_f64() * 1000.0
+                );
+                return Some(data);
+            }
+        }
+        None
+    };
+    if let Some(found) = try_read(&tried) {
+        return Some(found);
+    }
+    let fallback = fallback_candidates(s);
+    if let Some(found) = try_read(&fallback) {
+        return Some(found);
+    }
+    tried.extend(fallback);
+    eprintln!(
+        "fonts: no {} font found (looked for {})",
+        s.name(),
+        tried
+            .iter()
+            .map(|(p, _)| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    None
+}
 
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+struct Slot {
+    data: Option<Arc<egui::FontData>>,
+    wanted: bool,
+    missing: bool,
+    generation: u64,
+    loading_gen: Option<u64>,
+}
+
+impl Slot {
+    const fn new() -> Self {
+        Self {
+            data: None,
+            wanted: false,
+            missing: false,
+            generation: 0,
+            loading_gen: None,
         }
     }
 }
 
-/// Loads the script's font asynchronously on a background thread (at most once per script),
-/// bumping [`CHANGES`] once ready so [`sync`] picks it up on the next frame without blocking
+struct State {
+    slots: Mutex<[Slot; 3]>,
+    /// Bitmask of scripts that currently hold data, are wanted, or have a load in flight.
+    active_mask: AtomicU8,
+    /// Bitmask of scripts that currently have an async load in flight.
+    loading_mask: AtomicU8,
+    /// Nonzero revision bumped whenever the wanted set changes.
+    changes: AtomicU32,
+}
+
+impl State {
+    const fn new() -> Self {
+        Self {
+            slots: Mutex::new([const { Slot::new() }; 3]),
+            active_mask: AtomicU8::new(0),
+            loading_mask: AtomicU8::new(0),
+            changes: AtomicU32::new(1),
+        }
+    }
+
+    fn refresh_masks(&self, slots: &[Slot; 3]) {
+        let mut active = 0u8;
+        let mut loading = 0u8;
+        for (i, slot) in slots.iter().enumerate() {
+            if slot.wanted || slot.data.is_some() || slot.loading_gen.is_some() {
+                active |= 1u8 << i;
+            }
+            if slot.loading_gen.is_some() {
+                loading |= 1u8 << i;
+            }
+        }
+        self.active_mask.store(active, Ordering::Release);
+        self.loading_mask.store(loading, Ordering::Release);
+    }
+
+    /// Bumps the revision counter while holding `self.slots`, keeping it in `1..=0x3FFF_FFFF`
+    /// so `(changes << 2) | script_tag` never collides with `seen == 0`.
+    fn bump_changes(&self) {
+        let next = self.changes.load(Ordering::Relaxed).wrapping_add(1) & 0x3FFF_FFFF;
+        self.changes
+            .store(if next == 0 { 1 } else { next }, Ordering::Release);
+    }
+
+    fn want_with(
+        &self,
+        s: Script,
+        loader: impl FnOnce(Script) -> Option<Arc<egui::FontData>>,
+    ) -> bool {
+        {
+            let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = &slots[s.index()];
+            if slot.wanted && slot.data.is_some() {
+                return true;
+            }
+            if slot.missing {
+                return false;
+            }
+        }
+        let loaded = loader(s);
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = &mut slots[s.index()];
+        if slot.wanted && slot.data.is_some() {
+            return true;
+        }
+        slot.loading_gen = None;
+        let found = match loaded {
+            Some(data) => {
+                slot.data = Some(data);
+                slot.wanted = true;
+                slot.missing = false;
+                self.bump_changes();
+                true
+            }
+            None => {
+                slot.missing = true;
+                false
+            }
+        };
+        self.refresh_masks(&slots);
+        found
+    }
+
+    fn finish_async(&self, s: Script, generation: u64, loaded: Option<Arc<egui::FontData>>) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = &mut slots[s.index()];
+        if slot.generation != generation {
+            // Released before the background load finished; drop `loaded` without attaching it.
+            if slot.loading_gen == Some(generation) {
+                slot.loading_gen = None;
+                self.refresh_masks(&slots);
+            }
+            return;
+        }
+        slot.loading_gen = None;
+        if !slot.wanted {
+            match loaded {
+                Some(data) => {
+                    slot.data = Some(data);
+                    slot.wanted = true;
+                    slot.missing = false;
+                    self.bump_changes();
+                }
+                None => {
+                    slot.missing = true;
+                }
+            }
+        }
+        self.refresh_masks(&slots);
+    }
+
+    fn want_async(&'static self, s: Script) {
+        let generation = {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = &mut slots[s.index()];
+            if slot.wanted || slot.missing || slot.loading_gen == Some(slot.generation) {
+                return;
+            }
+            let generation = slot.generation;
+            slot.loading_gen = Some(generation);
+            self.refresh_masks(&slots);
+            generation
+        };
+        struct FinishGuard {
+            state: &'static State,
+            script: Script,
+            generation: u64,
+            done: bool,
+        }
+        impl Drop for FinishGuard {
+            fn drop(&mut self) {
+                if !self.done {
+                    let mut slots = self.state.slots.lock().unwrap_or_else(|e| e.into_inner());
+                    let slot = &mut slots[self.script.index()];
+                    if slot.loading_gen == Some(self.generation) {
+                        slot.loading_gen = None;
+                        self.state.refresh_masks(&slots);
+                    }
+                }
+            }
+        }
+        let mut fallback = FinishGuard {
+            state: self,
+            script: s,
+            generation,
+            done: false,
+        };
+        if std::thread::Builder::new()
+            .name(format!("font {}", s.name()))
+            .spawn(move || {
+                let mut guard = FinishGuard {
+                    state: self,
+                    script: s,
+                    generation,
+                    done: false,
+                };
+                let loaded = load_font(s);
+                self.finish_async(s, generation, loaded);
+                guard.done = true;
+            })
+            .is_ok()
+        {
+            fallback.done = true;
+        } else {
+            let loaded = load_font(s);
+            self.finish_async(s, generation, loaded);
+            fallback.done = true;
+        }
+    }
+
+    fn retain_only(&self, keep: Option<Script>) {
+        let keep_mask = keep.map_or(0u8, |s| 1u8 << s.index());
+        if (self.active_mask.load(Ordering::Acquire) & !keep_mask) == 0 {
+            return;
+        }
+        let mut dropped = Vec::new();
+        {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let mut changed = false;
+            for s in Script::ALL {
+                if Some(s) == keep {
+                    continue;
+                }
+                let slot = &mut slots[s.index()];
+                if slot.wanted || slot.data.is_some() || slot.loading_gen.is_some() {
+                    slot.generation = slot.generation.wrapping_add(1);
+                    slot.loading_gen = None;
+                    if let Some(data) = slot.data.take() {
+                        dropped.push(data);
+                    }
+                    if slot.wanted {
+                        slot.wanted = false;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.bump_changes();
+            }
+            self.refresh_masks(&slots);
+        }
+        // Drop freed font buffers outside the mutex.
+        drop(dropped);
+    }
+
+    fn loading(&self) -> bool {
+        self.loading_mask.load(Ordering::Acquire) != 0
+    }
+
+    fn sync_for(&self, ctx: &egui::Context, seen: &mut u32, first: Option<Script>) -> bool {
+        let script_tag = first.map_or(0u32, |s| s.index() as u32 + 1);
+        let now = (self.changes.load(Ordering::Acquire) << 2) | script_tag;
+        if *seen == now {
+            return false;
+        }
+        let had_synced = *seen != 0;
+        let (wanted, actual_changes): ([Option<Arc<egui::FontData>>; 3], u32) = {
+            let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let fonts = std::array::from_fn(|i| {
+                let slot = &slots[i];
+                slot.wanted.then(|| slot.data.clone()).flatten()
+            });
+            (fonts, self.changes.load(Ordering::Acquire))
+        };
+        *seen = (actual_changes << 2) | script_tag;
+        let any_wanted = wanted.iter().any(Option::is_some);
+        if !any_wanted && !had_synced {
+            // Fresh context and no system CJK fonts wanted: egui's default fonts already apply.
+            return false;
+        }
+        let mut defs = egui::FontDefinitions::default();
+        if any_wanted {
+            let order = first
+                .into_iter()
+                .chain(Script::ALL.into_iter().filter(|s| Some(*s) != first));
+            for s in order {
+                let Some(data) = wanted[s.index()].clone() else {
+                    continue;
+                };
+                let name = format!("system {}", s.name());
+                defs.font_data.insert(name.clone(), data);
+                for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                    defs.families.entry(family).or_default().push(name.clone());
+                }
+            }
+        }
+        ctx.set_fonts(defs);
+        ctx.request_repaint();
+        true
+    }
+
+    #[cfg(test)]
+    fn loaded_bytes(&self) -> usize {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots
+            .iter()
+            .filter_map(|slot| slot.data.as_ref().map(|d| d.font.len()))
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn font_weak(&self, s: Script) -> Option<Weak<egui::FontData>> {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots[s.index()].data.as_ref().map(Arc::downgrade)
+    }
+}
+
+static STATE: State = State::new();
+
+/// The script's font from now on, in every context ([`sync`]): whether the system has one.
+pub fn want(s: Script) -> bool {
+    STATE.want_with(s, load_font)
+}
+
+/// Loads the script's font asynchronously on a background thread (at most once while active),
+/// bumping the revision once ready so [`sync`] picks it up on the next frame without blocking
 /// startup or UI interaction.
 pub fn want_async(s: Script) {
-    if WANTED[s.index()].load(Ordering::Acquire) || STARTED[s.index()].swap(true, Ordering::AcqRel)
-    {
-        return;
-    }
-    IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
-    let mut fallback = InFlightGuard(true);
-    if std::thread::Builder::new()
-        .name(format!("font {}", s.name()))
-        .spawn(move || {
-            let _guard = InFlightGuard(true);
-            let _ = want(s);
-        })
-        .is_ok()
-    {
-        fallback.0 = false;
-    } else {
-        let _ = want(s);
-    }
+    STATE.want_async(s);
+}
+
+/// Releases every CJK script font other than `keep`, so switching back to a Latin language (or
+/// closing the Language dropdown) drops unused font memory on the next [`sync`].
+pub fn retain_only(keep: Option<Script>) {
+    STATE.retain_only(keep);
+}
+
+/// Releases any temporary CJK fonts not needed by the active UI language (`crate::text::script`).
+pub fn retain_active() {
+    STATE.retain_only(crate::text::script());
 }
 
 /// Whether any asynchronous system font load is still in flight.
 pub fn loading() -> bool {
-    IN_FLIGHT.load(Ordering::Acquire) > 0
+    STATE.loading()
 }
 
 /// Gives `ctx` the fonts wanted when they or the active script changed since `seen` (0 for a new
 /// context): egui's own first, then the scripts', the language shown's script before the others.
-pub fn sync(ctx: &egui::Context, seen: &mut u32) {
-    let first = crate::text::script();
-    let script_tag = first.map_or(0u32, |s| s.index() as u32 + 1);
-    let now = (CHANGES.load(Ordering::Acquire) << 2) | script_tag;
-    if *seen == now {
-        return;
-    }
-    *seen = now;
-    let mut defs = egui::FontDefinitions::default();
-    let order = first
-        .into_iter()
-        .chain(Script::ALL.into_iter().filter(|s| Some(*s) != first));
-    for s in order {
-        // Only what's wanted (and therefore already loaded into `FONTS`) is attached.
-        if !WANTED[s.index()].load(Ordering::Acquire) {
-            continue;
-        }
-        let Some(f) = font(s) else { continue };
-        let name = format!("system {}", s.name());
-        let mut data = egui::FontData::from_static(f.bytes);
-        data.index = f.index;
-        // On egui's own font's baseline.
-        let primary = defs
-            .font_data
-            .get("Ubuntu-Light")
-            .map(|d| (&*d.font, d.index));
-        if let (Some(p), Some(c)) = (
-            primary.and_then(|(b, i)| Vertical::of(b, i)),
-            Vertical::of(f.bytes, f.index),
-        ) {
-            data.tweak.y_offset_factor = c.shift_onto(&p);
-        }
-        defs.font_data
-            .insert(name.clone(), std::sync::Arc::new(data));
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            defs.families.entry(family).or_default().push(name.clone());
-        }
-    }
-    ctx.set_fonts(defs);
+/// Returns `true` when `ctx.set_fonts` was called.
+pub fn sync(ctx: &egui::Context, seen: &mut u32) -> bool {
+    STATE.sync_for(ctx, seen, crate::text::script())
 }
 
 /// A face's vertical metrics as egui lays it out, in ems: the ascent, the descent (negative)
@@ -447,7 +689,7 @@ mod tests {
     }
 
     /// Each script has fonts to try, and wanting one the system has adds it to a context's
-    /// fonts after egui's own, once.
+    /// fonts after egui's own, once, and releasing it removes it again.
     #[test]
     fn a_wanted_font_joins_the_contexts() {
         for s in Script::ALL {
@@ -459,16 +701,30 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let mut seen = 0;
-        sync(&ctx, &mut seen);
+        assert!(sync(&ctx, &mut seen));
         let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
-        let fonts = ctx.fonts(|f| f.definitions().clone());
-        let proportional = &fonts.families[&egui::FontFamily::Proportional];
         let name = format!("system {}", s.name());
-        let at = proportional.iter().position(|n| *n == name).expect("added");
-        assert!(at > 0, "after egui's own fonts");
+        ctx.fonts(|f| {
+            let proportional = &f.definitions().families[&egui::FontFamily::Proportional];
+            let at = proportional.iter().position(|n| *n == name).expect("added");
+            assert!(at > 0, "after egui's own fonts");
+        });
         let again = seen;
-        sync(&ctx, &mut seen);
+        assert!(!sync(&ctx, &mut seen));
         assert_eq!(seen, again, "nothing new: unchanged");
+        // Releasing all CJK fonts resets the context back to egui's default fonts cleanly.
+        let weak = STATE.font_weak(s).expect("live font Arc");
+        retain_only(None);
+        assert_eq!(STATE.loaded_bytes(), 0);
+        assert!(sync(&ctx, &mut seen));
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        ctx.fonts(|f| {
+            assert!(!f.definitions().font_data.contains_key(&name));
+        });
+        assert!(
+            weak.upgrade().is_none(),
+            "system font allocation must be freed once dropped from both State and egui::Context"
+        );
     }
 
     #[test]
@@ -482,9 +738,178 @@ mod tests {
 
         let a = read_font_cached(&file).expect("first read");
         let b = read_font_cached(&alt).expect("cached read");
+        let weak = Arc::downgrade(&a);
         assert!(std::ptr::eq(a.as_ptr(), b.as_ptr()));
-        assert_eq!(a, b"ttcf-fake-font-bytes");
+        assert_eq!(a.as_slice(), b"ttcf-fake-font-bytes");
+        drop(a);
+        drop(b);
+        assert!(
+            weak.upgrade().is_none(),
+            "cached font bytes must be freed once all callers drop them"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Valid TrueType font bytes copied from egui's built-in font for deterministic tests even on
+    /// hosts without CJK system fonts installed.
+    fn synthetic_font_bytes() -> Vec<u8> {
+        let defs = egui::FontDefinitions::default();
+        defs.font_data["Ubuntu-Light"].font.as_ref().to_vec()
+    }
+
+    /// English and every European language start up with 0 CJK font bytes loaded and never probe
+    /// any CJK font files.
+    #[test]
+    fn english_and_european_startup_loads_zero_cjk_bytes() {
+        let state = State::new();
+        let ctx = egui::Context::default();
+        let mut seen = 0;
+        let probes = std::cell::Cell::new(0usize);
+
+        for lang in crate::text::LANGUAGES.iter().filter(|l| l.script.is_none()) {
+            let shown = crate::text::apply_choice(
+                crate::text::Choice::Is(lang.key),
+                |_| {
+                    probes.set(probes.get() + 1);
+                    true
+                },
+                |keep| state.retain_only(keep),
+            );
+            assert_eq!(crate::text::LANGUAGES[shown].key, lang.key);
+            assert!(!state.sync_for(&ctx, &mut seen, None));
+            let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+            assert_eq!(
+                state.loaded_bytes(),
+                0,
+                "{} must load 0 CJK bytes",
+                lang.key
+            );
+            let has_system = ctx.fonts(|f| {
+                f.definitions()
+                    .font_data
+                    .keys()
+                    .any(|k| k.starts_with("system "))
+            });
+            assert!(!has_system, "{} must not attach system CJK fonts", lang.key);
+        }
+        assert_eq!(
+            probes.get(),
+            0,
+            "English and European languages must never probe CJK fonts"
+        );
+    }
+
+    /// Switching live to `ja`, `ko`, and `zh-Hans` loads each font lazily via `Arc` without
+    /// leaking, and switching to another language or back to English drops and frees the previous
+    /// font's bytes completely.
+    #[test]
+    fn switching_to_cjk_loads_lazily_and_switching_back_frees_without_leak() {
+        let state = State::new();
+        let ctx = egui::Context::default();
+        let mut seen = 0;
+        let sample = synthetic_font_bytes();
+        assert_eq!(state.loaded_bytes(), 0);
+        assert!(!state.sync_for(&ctx, &mut seen, None));
+
+        let cjk = [
+            ("ja", Script::Japanese),
+            ("ko", Script::Korean),
+            ("zh-Hans", Script::Chinese),
+        ];
+        let mut prev_weak: Option<(Script, Weak<egui::FontData>)> = None;
+
+        for (key, script) in cjk {
+            let shown = crate::text::apply_choice(
+                crate::text::Choice::Is(key),
+                |s| state.want_with(s, |_| make_font_data(Arc::new(sample.clone()), 0)),
+                |keep| state.retain_only(keep),
+            );
+            assert_eq!(crate::text::LANGUAGES[shown].key, key);
+            assert_eq!(state.loaded_bytes(), sample.len());
+            assert!(state.sync_for(&ctx, &mut seen, Some(script)));
+            let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+
+            let name = format!("system {}", script.name());
+            ctx.fonts(|f| {
+                let defs = f.definitions();
+                assert!(defs.font_data.contains_key(&name), "missing {name}");
+                assert!(
+                    defs.families[&egui::FontFamily::Proportional].contains(&name),
+                    "{name} in Proportional"
+                );
+                assert!(
+                    defs.families[&egui::FontFamily::Monospace].contains(&name),
+                    "{name} in Monospace"
+                );
+            });
+
+            if let Some((old_script, old_weak)) = prev_weak.take() {
+                assert!(
+                    old_weak.upgrade().is_none(),
+                    "{} font data must be freed after switching to {}",
+                    old_script.name(),
+                    script.name()
+                );
+            }
+            prev_weak = Some((script, state.font_weak(script).expect("loaded weak")));
+        }
+
+        // Switching back to English drops the last CJK font from both `State` and `egui::Context`.
+        let shown = crate::text::apply_choice(
+            crate::text::Choice::Is("en"),
+            |_| panic!("English must not load a CJK font"),
+            |keep| state.retain_only(keep),
+        );
+        assert_eq!(crate::text::LANGUAGES[shown].key, "en");
+        assert_eq!(state.loaded_bytes(), 0);
+        assert!(state.sync_for(&ctx, &mut seen, None));
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+
+        let has_system = ctx.fonts(|f| {
+            f.definitions()
+                .font_data
+                .keys()
+                .any(|k| k.starts_with("system "))
+        });
+        assert!(!has_system, "English must clear all system CJK fonts");
+        let (last_script, last_weak) = prev_weak.expect("last CJK weak");
+        assert!(
+            last_weak.upgrade().is_none(),
+            "{} font data must be freed when switching back to English",
+            last_script.name()
+        );
+    }
+
+    /// An in-flight async font load cancelled by `retain_only` before completion must discard its
+    /// bytes without attaching or leaking them.
+    #[test]
+    fn cancelled_async_load_drops_font_without_attaching() {
+        let state = State::new();
+        let sample = synthetic_font_bytes();
+        let generation = {
+            let mut slots = state.slots.lock().unwrap();
+            let slot = &mut slots[Script::Korean.index()];
+            let g = slot.generation;
+            slot.loading_gen = Some(g);
+            state.refresh_masks(&slots);
+            g
+        };
+        assert!(state.loading());
+
+        // User closes the Language dropdown / switches to English before the background read ends.
+        state.retain_only(None);
+        assert!(!state.loading());
+
+        let loaded = make_font_data(Arc::new(sample), 0).expect("valid font");
+        let weak = Arc::downgrade(&loaded);
+        state.finish_async(Script::Korean, generation, Some(loaded));
+
+        assert_eq!(state.loaded_bytes(), 0);
+        assert!(!state.loading());
+        assert!(
+            weak.upgrade().is_none(),
+            "stale async font load must be dropped immediately"
+        );
     }
 }
