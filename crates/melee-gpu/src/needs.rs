@@ -23,6 +23,148 @@ pub const REQUIRED: wgpu::Features = wgpu::Features::DUAL_SOURCE_BLENDING;
 pub const OPTIONAL: wgpu::Features =
     wgpu::Features::SHADER_EARLY_DEPTH_TEST.union(wgpu::Features::PASSTHROUGH_SHADERS);
 
+/// Suballocation policy for GPU memory: favor compact memory blocks (`MemoryUsage`) over large
+/// 128–256 MiB slabs (`Performance`), cutting Vulkan/DX12 VRAM and host-mapped driver RAM without
+/// affecting per-frame GPU execution speed.
+pub const MEMORY_HINTS: wgpu::MemoryHints = wgpu::MemoryHints::MemoryUsage;
+
+/// Vulkan loader environment variables that already select or filter ICDs explicitly.
+#[cfg(any(target_os = "linux", test))]
+const VULKAN_ICD_OVERRIDE_VARS: [&str; 4] = [
+    "VK_ICD_FILENAMES",
+    "VK_DRIVER_FILES",
+    "VK_LOADER_DRIVERS_SELECT",
+    "VK_LOADER_DRIVERS_DISABLE",
+];
+
+/// Standard Linux Vulkan ICD manifest directories searched by the Khronos Vulkan loader.
+#[cfg(target_os = "linux")]
+const LINUX_VULKAN_ICD_DIRS: [&str; 3] = [
+    "/usr/share/vulkan/icd.d",
+    "/etc/vulkan/icd.d",
+    "/run/opengl-driver/share/vulkan/icd.d",
+];
+
+/// Glob filter passed to `VK_LOADER_DRIVERS_DISABLE` to skip Mesa's Lavapipe CPU rasterizer while
+/// hardware Vulkan ICDs are probed, avoiding permanently mapping `libLLVM.so` + `libvulkan_lvp.so`.
+#[cfg(target_os = "linux")]
+const LAVAPIPE_DISABLE_FILTER: &str = "*lvp*,*lavapipe*";
+
+#[cfg(target_os = "linux")]
+static LAVAPIPE_SUPPRESSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a Vulkan ICD manifest filename names a hardware (non-software) driver for the current
+/// pointer width.
+#[cfg(any(target_os = "linux", test))]
+fn is_hardware_vulkan_icd_name(name: &str, is_64bit: bool) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if !lower.ends_with(".json") {
+        return false;
+    }
+    if lower.contains("lvp") || lower.contains("lavapipe") || lower.contains("swiftshader") {
+        return false;
+    }
+    if is_64bit && (lower.contains(".i686.") || lower.contains(".i386.")) {
+        return false;
+    }
+    true
+}
+
+/// Whether any directory in `dirs` contains at least one hardware Vulkan ICD manifest file.
+#[cfg(any(target_os = "linux", test))]
+fn has_hardware_vulkan_icd_in(dirs: &[&std::path::Path], is_64bit: bool) -> bool {
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if is_hardware_vulkan_icd_name(&name, is_64bit) && entry.path().is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether Lavapipe should be suppressed during hardware Vulkan discovery: no explicit Vulkan ICD
+/// env override is set and at least one hardware Vulkan ICD JSON exists in `dirs`.
+#[cfg(any(target_os = "linux", test))]
+fn should_suppress_lavapipe(
+    env_set: impl Fn(&str) -> bool,
+    dirs: &[&std::path::Path],
+    is_64bit: bool,
+) -> bool {
+    if VULKAN_ICD_OVERRIDE_VARS.iter().any(|var| env_set(var)) {
+        return false;
+    }
+    has_hardware_vulkan_icd_in(dirs, is_64bit)
+}
+
+/// Parses the `Threads:` count from Linux `/proc/self/status` content.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_status_threads(status: &str) -> Option<u32> {
+    status.lines().find_map(|line| {
+        line.strip_prefix("Threads:")
+            .and_then(|rest| rest.trim().parse::<u32>().ok())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn is_single_threaded() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| parse_proc_status_threads(&s))
+        == Some(1)
+}
+
+/// On Linux, suppresses Mesa's Lavapipe ICD (`VK_LOADER_DRIVERS_DISABLE=*lvp*,*lavapipe*`) before
+/// creating a `wgpu::Instance` whenever the user hasn't configured Vulkan ICD env vars and a
+/// hardware Vulkan ICD manifest exists in standard directories. Call once at startup before
+/// spawning threads; [`choose`] automatically clears this override and retries Lavapipe if
+/// hardware Vulkan and GL discovery both fail.
+pub fn prefer_hardware_vulkan() {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::atomic::Ordering;
+        if LAVAPIPE_SUPPRESSED.load(Ordering::Acquire) {
+            return;
+        }
+        let dirs: [&std::path::Path; 3] = LINUX_VULKAN_ICD_DIRS.map(std::path::Path::new);
+        let is_64bit = cfg!(target_pointer_width = "64");
+        if should_suppress_lavapipe(|var| std::env::var_os(var).is_some(), &dirs, is_64bit) {
+            // SAFETY: Called before spawning threads (or verified single-threaded in `choose`),
+            // and only sets `VK_LOADER_DRIVERS_DISABLE` when none of the Vulkan ICD override env
+            // vars are present.
+            unsafe {
+                std::env::set_var("VK_LOADER_DRIVERS_DISABLE", LAVAPIPE_DISABLE_FILTER);
+            }
+            LAVAPIPE_SUPPRESSED.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn restore_lavapipe_if_suppressed() -> bool {
+    use std::sync::atomic::Ordering;
+    if !LAVAPIPE_SUPPRESSED.swap(false, Ordering::AcqRel) {
+        return false;
+    }
+    if std::env::var_os("VK_LOADER_DRIVERS_DISABLE").as_deref()
+        == Some(std::ffi::OsStr::new(LAVAPIPE_DISABLE_FILTER))
+    {
+        // SAFETY: Only reached on fallback when hardware Vulkan (and GL, in the default path)
+        // failed to find a GPU after we set `VK_LOADER_DRIVERS_DISABLE` ourselves.
+        unsafe {
+            std::env::remove_var("VK_LOADER_DRIVERS_DISABLE");
+        }
+    }
+    true
+}
+
 /// The limits the renderers use: wgpu's downlevel defaults (what every backend wgpu runs on has),
 /// raised where they use more.
 pub fn used_limits() -> wgpu::Limits {
@@ -81,6 +223,7 @@ pub fn descriptor(
         label: Some(label),
         required_features: REQUIRED | (adapter.features() & (OPTIONAL | optional)),
         required_limits: limits(adapter)?,
+        memory_hints: MEMORY_HINTS,
         ..Default::default()
     })
 }
@@ -146,20 +289,42 @@ pub enum Chosen {
 pub fn choose(
     display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
 ) -> Result<(wgpu::Instance, wgpu::Adapter, Chosen), String> {
+    #[cfg(target_os = "linux")]
+    if is_single_threaded() {
+        prefer_hardware_vulkan();
+    }
     let base = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    if wgpu::Backends::from_env().is_some() {
+    if let Some(backends) = wgpu::Backends::from_env() {
         let desc = match display {
             Some(d) => base.with_display_handle(d),
             None => base,
         };
         let instance = wgpu::Instance::new(desc);
-        let adapter = suitable(&instance)?;
-        return Ok((instance, adapter, Chosen::FromEnv));
+        match suitable(&instance) {
+            Ok(adapter) => return Ok((instance, adapter, Chosen::FromEnv)),
+            Err(err) => {
+                #[cfg(target_os = "linux")]
+                if backends.contains(wgpu::Backends::VULKAN) && restore_lavapipe_if_suppressed() {
+                    let retry = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                        backends: wgpu::Backends::VULKAN,
+                        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+                    });
+                    if let Ok(adapter) = suitable(&retry) {
+                        return Ok((retry, adapter, Chosen::FromEnv));
+                    }
+                }
+                let _ = backends;
+                return Err(err);
+            }
+        }
     }
-    let primary = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY,
-        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
-    });
+    let make_primary = || {
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        })
+    };
+    let primary = make_primary();
     let first = suitable(&primary);
     // A GPU there is taken without asking GL (its instance costs a context).
     if let Ok(a) = &first
@@ -177,6 +342,17 @@ pub fn choose(
     };
     let gl = wgpu::Instance::new(desc);
     let second = suitable(&gl);
+    #[cfg(target_os = "linux")]
+    let (primary, first) = {
+        let gl_is_gpu = second.as_ref().is_ok_and(|a| !software(&a.get_info()));
+        if !gl_is_gpu && restore_lavapipe_if_suppressed() {
+            let retry = make_primary();
+            let adapter = suitable(&retry);
+            (retry, adapter)
+        } else {
+            (primary, first)
+        }
+    };
     let class = |r: &Result<wgpu::Adapter, String>| r.as_ref().ok().map(|a| kind(&a.get_info()));
     match (pick(class(&first), class(&second)), first, second) {
         (Some(Chosen::Primary), Ok(a), _) => Ok((primary, a, Chosen::Primary)),
@@ -525,5 +701,116 @@ mod tests {
             ..wgpu::Limits::default()
         };
         assert_eq!(limits_of(&wide).unwrap().max_texture_dimension_2d, 16384);
+    }
+
+    #[test]
+    fn device_memory_hints_favor_memory_usage() {
+        assert!(matches!(MEMORY_HINTS, wgpu::MemoryHints::MemoryUsage));
+        if let Some(adapter) = crate::testing::adapter()
+            && let Ok(desc) = descriptor(&adapter, "check", wgpu::Features::empty())
+        {
+            assert!(matches!(desc.memory_hints, wgpu::MemoryHints::MemoryUsage));
+        }
+    }
+
+    #[test]
+    fn vulkan_icd_filename_classification() {
+        let hw = [
+            "nvidia_icd.json",
+            "nvidia_icd.x86_64.json",
+            "radeon_icd.x86_64.json",
+            "intel_icd.x86_64.json",
+            "intel_hasvk_icd.x86_64.json",
+            "nouveau_icd.x86_64.json",
+            "virtio_icd.x86_64.json",
+            "asahi_icd.aarch64.json",
+            "broadcom_icd.aarch64.json",
+            "AMD_ICD64.JSON",
+        ];
+        for name in hw {
+            assert!(is_hardware_vulkan_icd_name(name, true), "{name}");
+            assert!(is_hardware_vulkan_icd_name(name, false), "{name}");
+        }
+        let non_hw = [
+            "lvp_icd.x86_64.json",
+            "lvp_icd.aarch64.json",
+            "LVP_ICD.JSON",
+            "lavapipe_icd.json",
+            "vk_swiftshader_icd.json",
+            "README.txt",
+            "nvidia_icd.json.bak",
+        ];
+        for name in non_hw {
+            assert!(!is_hardware_vulkan_icd_name(name, true), "{name}");
+            assert!(!is_hardware_vulkan_icd_name(name, false), "{name}");
+        }
+        // 32-bit x86 manifests do not count as a 64-bit hardware driver.
+        assert!(!is_hardware_vulkan_icd_name("radeon_icd.i686.json", true));
+        assert!(!is_hardware_vulkan_icd_name("intel_icd.i386.json", true));
+        assert!(is_hardware_vulkan_icd_name("radeon_icd.i686.json", false));
+    }
+
+    #[test]
+    fn lavapipe_suppression_respects_icd_dirs_and_env_overrides() {
+        let root = std::env::temp_dir().join(format!(
+            "melee-gpu-icd-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        let missing = root.join("missing");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        // Empty + missing directories: do not suppress Lavapipe.
+        assert!(!should_suppress_lavapipe(
+            |_| false,
+            &[missing.as_path(), dir_a.as_path()],
+            true
+        ));
+
+        // Software-only ICDs (plus a bogus directory ending in .json): do not suppress Lavapipe.
+        std::fs::write(dir_a.join("lvp_icd.x86_64.json"), "{}").unwrap();
+        std::fs::write(dir_a.join("vk_swiftshader_icd.json"), "{}").unwrap();
+        std::fs::create_dir_all(dir_a.join("fake_hw_dir.json")).unwrap();
+        assert!(!should_suppress_lavapipe(
+            |_| false,
+            &[missing.as_path(), dir_a.as_path(), dir_b.as_path()],
+            true
+        ));
+
+        // Hardware ICD in a later directory enables suppression when no env var is set.
+        std::fs::write(dir_b.join("nvidia_icd.json"), "{}").unwrap();
+        assert!(should_suppress_lavapipe(
+            |_| false,
+            &[missing.as_path(), dir_a.as_path(), dir_b.as_path()],
+            true
+        ));
+
+        // Any explicit Vulkan ICD/loader env var disables our suppression.
+        for var in VULKAN_ICD_OVERRIDE_VARS {
+            assert!(
+                !should_suppress_lavapipe(
+                    |name| name == var,
+                    &[dir_a.as_path(), dir_b.as_path()],
+                    true
+                ),
+                "expected {var} to disable suppression"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proc_status_thread_count_parsing() {
+        let sample = "Name:\tmelee-hd\nState:\tR (running)\nThreads:\t1\nSigQ:\t0/1234\n";
+        assert_eq!(parse_proc_status_threads(sample), Some(1));
+        assert_eq!(parse_proc_status_threads("Threads:\t24\n"), Some(24));
+        assert_eq!(parse_proc_status_threads("Name:\tfoo\n"), None);
     }
 }

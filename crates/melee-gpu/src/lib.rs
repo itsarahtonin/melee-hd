@@ -1097,10 +1097,7 @@ impl Renderer {
                 (Frame::from_rgba(0, 0, Vec::new()), t1)
             } else if self.xfb_on_gpu {
                 self.make_xfb();
-                let xfb_times = [
-                    self.pass_time(gpu_time::Stage::Xfb),
-                    self.pass_time(gpu_time::Stage::Xfb),
-                ];
+                let xfb_time = self.pass_time(gpu_time::Stage::Xfb);
                 let gpu = self.gpu_xfb.as_mut().expect("the XFB copy");
                 let (texture, lease, width, height) = gpu.copy(
                     &self.device,
@@ -1109,7 +1106,7 @@ impl Renderer {
                     value,
                     rect,
                     (self.scale, self.width),
-                    xfb_times,
+                    xfb_time,
                 );
                 let t2 = std::time::Instant::now();
                 let rgba = if self.xfb_readback {

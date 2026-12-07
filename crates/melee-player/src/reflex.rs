@@ -1239,7 +1239,7 @@ mod tests {
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::default(),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
+            memory_hints: melee_gpu::needs::MEMORY_HINTS,
             trace: wgpu::Trace::Off,
         };
         let (device, queue, vk_ll2) =
@@ -1362,7 +1362,7 @@ mod tests {
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::default(),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
+            memory_hints: melee_gpu::needs::MEMORY_HINTS,
             trace: wgpu::Trace::Off,
         };
         let (device, queue, vk_ll2) =

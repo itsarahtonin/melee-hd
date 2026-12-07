@@ -6800,6 +6800,9 @@ static FIRST_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 
 fn main() -> ExitCode {
     progress::launched();
+    // On Linux, suppress Mesa Lavapipe before any threads or `wgpu::Instance` start when a
+    // hardware Vulkan ICD is present (falls back to Lavapipe automatically if hardware fails).
+    melee_gpu::needs::prefer_hardware_vulkan();
     console::attach();
     // Each panic's place, kept for the bug report.
     report::install_hook();

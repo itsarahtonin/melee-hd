@@ -86,6 +86,7 @@ fn shared() -> Option<&'static Shared> {
                 label: Some("melee-gpu tests"),
                 required_features: set.features(&adapter),
                 required_limits: limits.clone(),
+                memory_hints: crate::needs::MEMORY_HINTS,
                 ..Default::default()
             }))
             .map_err(|e| format!("no GPU device with {set:?}'s features ({e})"))

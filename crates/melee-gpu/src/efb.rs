@@ -527,7 +527,7 @@ impl Renderer {
             c.set_efb(&self.device, &t.efb_view);
         }
         if let Some(x) = &mut self.gpu_xfb {
-            x.set_efb(&self.device, &t.efb_view);
+            x.set_efb(&t.efb_view);
         }
         (self.efb, self.efb_view, self.efb_msaa, self.depth_view) =
             (t.efb, t.efb_view, t.efb_msaa, t.depth_view);

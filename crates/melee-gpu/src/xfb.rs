@@ -190,7 +190,8 @@ struct EncodeParams {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct DecodeParams {
     width: u32,
-    pad: [u32; 3],
+    out_height: u32,
+    pad: [u32; 2],
     y: [[f32; 4]; 64],
     rv: [[f32; 4]; 64],
     gv: [[f32; 4]; 64],
@@ -199,7 +200,7 @@ struct DecodeParams {
 
 impl DecodeParams {
     /// The products `decode` in `copy` makes, by luma (biased by 16) or chroma (by 128).
-    fn new(width: u32) -> Self {
+    fn new(width: u32, out_height: u32) -> Self {
         let table = |k: f32, bias: i32| {
             let mut t = [[0f32; 4]; 64];
             for i in 0..256 {
@@ -209,7 +210,8 @@ impl DecodeParams {
         };
         Self {
             width,
-            pad: [0; 3],
+            out_height,
+            pad: [0; 2],
             y: table(1.164, 16),
             rv: table(1.596, 128),
             gv: table(0.813, 128),
@@ -218,14 +220,13 @@ impl DecodeParams {
     }
 }
 
-/// The copy to the XFB's pipelines and their layouts: made ahead of the first copy
+/// The copy to the XFB's fused compute pipeline and its layouts: made ahead of the first copy
 /// ([`crate::Renderer::make_ahead`]), as with nothing cached the worker's driver took 3.6 s.
 #[derive(Clone)]
 pub(crate) struct Pipelines {
-    encode: wgpu::RenderPipeline,
-    decode: wgpu::RenderPipeline,
-    decode_layout: wgpu::BindGroupLayout,
-    encode_layout: wgpu::BindGroupLayout,
+    copy: wgpu::ComputePipeline,
+    inputs_layout: wgpu::BindGroupLayout,
+    output_layout: wgpu::BindGroupLayout,
 }
 
 impl Pipelines {
@@ -235,46 +236,53 @@ impl Pipelines {
             label: Some("xfb"),
             source: wgpu::ShaderSource::Wgsl(include_str!("xfb.wgsl").into()),
         });
-        let encode_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("xfb encode"),
+        let inputs_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("xfb inputs"),
             entries: &[
-                texture_entry(wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(0, wgpu::TextureSampleType::Float { filterable: false }),
                 uniform_entry(1),
+                uniform_entry(2),
+                storage_entry(3),
+                storage_entry(4),
             ],
         });
-        let decode_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("xfb decode"),
-            entries: &[
-                texture_entry(wgpu::TextureSampleType::Uint),
-                uniform_entry(1),
-                storage_entry(2),
-                storage_entry(3),
-            ],
+        let output_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("xfb output"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                },
+                count: None,
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("xfb"),
+            bind_group_layouts: &[Some(&inputs_layout), Some(&output_layout)],
+            immediate_size: 0,
+        });
+        let copy = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("xfb"),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("copy"),
+            compilation_options: Default::default(),
+            cache,
         });
         Pipelines {
-            encode: pipeline(
-                device,
-                &module,
-                &encode_layout,
-                ("encode", wgpu::TextureFormat::Rgba8Uint),
-                cache,
-            ),
-            decode: pipeline(
-                device,
-                &module,
-                &decode_layout,
-                ("decode", wgpu::TextureFormat::Rgba8Unorm),
-                cache,
-            ),
-            decode_layout,
-            encode_layout,
+            copy,
+            inputs_layout,
+            output_layout,
         }
     }
 
     /// Whether `other` is these (tests).
     #[cfg(test)]
     pub(crate) fn same(&self, other: &Pipelines) -> bool {
-        self.encode == other.encode && self.decode == other.decode
+        self.copy == other.copy
     }
 }
 
@@ -307,39 +315,42 @@ fn gamma_lut(gamma: f32) -> [[u32; 4]; 64] {
     lut
 }
 
-/// Copies to the XFB on the GPU (xfb.wgsl), leaving the frame in a texture, as `copy` makes it.
+/// Copies to the XFB on the GPU in a single fused compute pass (xfb.wgsl), leaving the frame in a
+/// texture, as `copy` makes it.
 pub(crate) struct GpuXfb {
     pub(crate) pipelines: Pipelines,
+    efb_view: wgpu::TextureView,
     encode_params: wgpu::Buffer,
     decode_params: wgpu::Buffer,
-    encode_group: wgpu::BindGroup,
     /// Green's luma term less its U term, as `copy` rounds them, by luma * 256 + U.
     g_yu: wgpu::Buffer,
-    /// The encoded frame and its view, kept for the next copy of its size.
-    yuyv: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// Row-mapping storage buffer (`out_height` entries) and the key it currently holds.
     rows_buffer: Option<wgpu::Buffer>,
     rows_key: Option<(u32, u32, u32)>,
-    /// Cached decode bind group; rebuilt only when `yuyv` or `rows_buffer` is recreated.
-    decode_group: Option<wgpu::BindGroup>,
+    /// Cached inputs bind group (`@group(0)`); rebuilt only when `efb_view` or `rows_buffer`
+    /// changes.
+    inputs_group: Option<wgpu::BindGroup>,
     encode_key: Option<EncodeKey>,
-    decode_width: Option<u32>,
-    /// The frames shown and their views, reused in turn by copies of their size once no live
-    /// [`Frame`] still holds a lease on the slot: a frame stays as copied until at least [`SHOWN`]
-    /// copies later (and never overwrites a frame still held by a consumer). Made new for each
-    /// copy, a 5x frame and its encoding were 60 MB of textures a frame, gigabytes a second at a
-    /// high refresh rate.
-    shown: Vec<(wgpu::Texture, wgpu::TextureView, std::sync::Arc<()>)>,
+    decode_size: Option<(u32, u32)>,
+    /// The frames shown and their cached output bind groups (`@group(1)`), allocated lazily on
+    /// demand and reused once no live [`Frame`] still holds a lease on the slot: steady-state
+    /// `spawn_synced` uses 2 slots (`last_image` + the next frame), single-frame callers use 1,
+    /// and bursty async callers grow as needed then reclaim back to [`SHOWN`].
+    shown: Vec<(wgpu::Texture, wgpu::BindGroup, std::sync::Arc<()>)>,
     next_shown: usize,
 }
 
-/// How many frames shown are kept for reuse.
-const SHOWN: usize = 3;
+/// Steady-state cap on idle `shown` textures retained for reuse once burst leases drop.
+const SHOWN: usize = 2;
+
+/// Compute workgroup dimensions matching `xfb.wgsl` (`@workgroup_size(16, 8, 1)`).
+const WORKGROUP_X: u32 = 16;
+const WORKGROUP_Y: u32 = 8;
 
 fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
+        visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
             has_dynamic_offset: false,
@@ -352,7 +363,7 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
+        visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Storage { read_only: true },
             has_dynamic_offset: false,
@@ -362,10 +373,10 @@ fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn texture_entry(sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
+fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
-        binding: 0,
-        visibility: wgpu::ShaderStages::FRAGMENT,
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::Texture {
             sample_type,
             view_dimension: wgpu::TextureViewDimension::D2,
@@ -373,67 +384,6 @@ fn texture_entry(sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutE
         },
         count: None,
     }
-}
-
-fn encode_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    efb: &wgpu::TextureView,
-    params: &wgpu::Buffer,
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("xfb encode"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(efb),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: params.as_entire_binding(),
-            },
-        ],
-    })
-}
-
-fn pipeline(
-    device: &wgpu::Device,
-    module: &wgpu::ShaderModule,
-    layout: &wgpu::BindGroupLayout,
-    (entry, format): (&str, wgpu::TextureFormat),
-    cache: Option<&wgpu::PipelineCache>,
-) -> wgpu::RenderPipeline {
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("xfb"),
-        bind_group_layouts: &[Some(layout)],
-        immediate_size: 0,
-    });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("xfb"),
-        layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState {
-            module,
-            entry_point: Some("vs"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some(entry),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        multiview_mask: None,
-        cache,
-    })
 }
 
 impl GpuXfb {
@@ -463,32 +413,26 @@ impl GpuXfb {
         };
         let encode_params = buffer(std::mem::size_of::<EncodeParams>());
         let decode_params = buffer(std::mem::size_of::<DecodeParams>());
-        let encode_group = encode_group(device, &pipelines.encode_layout, efb, &encode_params);
         Self {
             pipelines,
+            efb_view: efb.clone(),
             encode_params,
             decode_params,
-            encode_group,
             g_yu: g_yu_buffer,
-            yuyv: None,
             rows_buffer: None,
             rows_key: None,
-            decode_group: None,
+            inputs_group: None,
             encode_key: None,
-            decode_width: None,
+            decode_size: None,
             shown: Vec::new(),
             next_shown: 0,
         }
     }
 
     /// Copies from `efb` from now on (the EFB made again at another size).
-    pub fn set_efb(&mut self, device: &wgpu::Device, efb: &wgpu::TextureView) {
-        self.encode_group = encode_group(
-            device,
-            &self.pipelines.encode_layout,
-            efb,
-            &self.encode_params,
-        );
+    pub fn set_efb(&mut self, efb: &wgpu::TextureView) {
+        self.efb_view = efb.clone();
+        self.inputs_group = None;
     }
 
     /// Copies `rect` (left, top, right, bottom) of the EFB to the XFB as BP 0x52 value `value`
@@ -502,7 +446,7 @@ impl GpuXfb {
         value: u32,
         rect: [u32; 4],
         (scale, efb_width): (u32, u32),
-        times: [Option<crate::gpu_time::PassTime>; 2],
+        time: Option<crate::gpu_time::PassTime>,
     ) -> (wgpu::Texture, std::sync::Arc<()>, u32, u32) {
         // A scaled EFB copies out a scaled frame: the copy's rectangle in scaled pixels, the
         // EFB `scale` times the console's tall and `efb_width` wide for its 640.
@@ -555,17 +499,17 @@ impl GpuXfb {
             queue.write_buffer(&self.encode_params, 0, bytemuck::bytes_of(&encode));
             self.encode_key = Some(encode_key);
         }
-        if self.decode_width != Some(width) {
-            queue.write_buffer(
-                &self.decode_params,
-                0,
-                bytemuck::bytes_of(&DecodeParams::new(width)),
-            );
-            self.decode_width = Some(width);
-        }
         let y_scale = y_scale_of(state.bp[0x4E], value);
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
         let out_height = (((height as f32) * y_scale) as u32).clamp(1, max_dim);
+        if self.decode_size != Some((width, out_height)) {
+            queue.write_buffer(
+                &self.decode_params,
+                0,
+                bytemuck::bytes_of(&DecodeParams::new(width, out_height)),
+            );
+            self.decode_size = Some((width, out_height));
+        }
         let rows_key = (height, out_height, y_scale.to_bits());
         if self.rows_key != Some(rows_key) {
             let rows: Vec<u32> = (0..out_height)
@@ -579,7 +523,7 @@ impl GpuXfb {
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }));
-                self.decode_group = None;
+                self.inputs_group = None;
             }
             if !rows.is_empty() {
                 queue.write_buffer(
@@ -590,40 +534,7 @@ impl GpuXfb {
             }
             self.rows_key = Some(rows_key);
         }
-        let texture = |label, w: u32, h: u32, format, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-            })
-        };
         let sized = |t: &wgpu::Texture, w: u32, h: u32| t.width() == w && t.height() == h;
-        let yuyv_width = width.div_ceil(2);
-        if !self
-            .yuyv
-            .as_ref()
-            .is_some_and(|(t, _)| sized(t, yuyv_width, height))
-        {
-            let t = texture(
-                "xfb yuyv",
-                yuyv_width,
-                height,
-                wgpu::TextureFormat::Rgba8Uint,
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            );
-            let v = t.create_view(&Default::default());
-            self.yuyv = Some((t, v));
-            self.decode_group = None;
-        }
         if !self
             .shown
             .first()
@@ -632,39 +543,50 @@ impl GpuXfb {
             self.shown.clear();
             self.next_shown = 0;
         }
+        let output_layout = &self.pipelines.output_layout;
         let make_shown = || {
-            let t = texture(
-                "xfb",
-                width,
-                out_height,
-                wgpu::TextureFormat::Rgba8Unorm,
-                wgpu::TextureUsages::RENDER_ATTACHMENT
+            let t = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("xfb"),
+                size: wgpu::Extent3d {
+                    width,
+                    height: out_height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
-            );
+                view_formats: &[],
+            });
             let v = t.create_view(&Default::default());
-            (t, v, std::sync::Arc::new(()))
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("xfb output"),
+                layout: output_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&v),
+                }],
+            });
+            (t, group, std::sync::Arc::new(()))
         };
-        let mut slot = if self.shown.len() < SHOWN {
+        // Always probe existing slots for an unleased slot FIRST before allocating, so single-slot
+        // callers allocate 1 texture and `spawn_synced` (`last_image` + next frame) allocates 2
+        // instead of eagerly allocating 3.
+        let mut slot = if !self.shown.is_empty()
+            && let Some(found) = {
+                let len = self.shown.len();
+                let start = self.next_shown % len;
+                (0..len)
+                    .map(|off| (start + off) % len)
+                    .find(|&idx| std::sync::Arc::strong_count(&self.shown[idx].2) == 1)
+            } {
+            found
+        } else {
             self.shown.push(make_shown());
             self.shown.len() - 1
-        } else {
-            // Probe for an unleased slot FIRST before shrinking excess slots, so a steady rolling
-            // window of 3 live frames (e.g. `AHEAD = 2` + `last_image`) reuses the 4th slot
-            // instead of freeing and reallocating a full-size XFB texture on every frame.
-            let len = self.shown.len();
-            let start = self.next_shown % len;
-            if let Some(found) = (0..len)
-                .map(|off| (start + off) % len)
-                .find(|&idx| std::sync::Arc::strong_count(&self.shown[idx].2) == 1)
-            {
-                found
-            } else {
-                // Every existing slot is still leased by a live `Frame`: allocate a fresh slot so
-                // an in-use frame's pixels are never overwritten.
-                self.shown.push(make_shown());
-                self.shown.len() - 1
-            }
         };
         // Reclaim OTHER unleased excess slots beyond `SHOWN` once consumers drop burst-retained
         // frames, keeping steady-state VRAM bounded without disturbing the slot we just selected.
@@ -686,60 +608,50 @@ impl GpuXfb {
             }
         }
         self.next_shown = (slot + 1) % self.shown.len();
-        let (shown, shown_view, lease) = &self.shown[slot];
+        let (shown, output_group, lease) = &self.shown[slot];
         let shown = shown.clone();
         let lease = std::sync::Arc::clone(lease);
-        let (_, yuyv_view) = self.yuyv.as_ref().expect("the encoded frame's texture");
         let rows_buffer = self.rows_buffer.as_ref().expect("the rows buffer");
-        let decode_group = self.decode_group.get_or_insert_with(|| {
+        let inputs_group = self.inputs_group.get_or_insert_with(|| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("xfb decode"),
-                layout: &self.pipelines.decode_layout,
+                label: Some("xfb inputs"),
+                layout: &self.pipelines.inputs_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(yuyv_view),
+                        resource: wgpu::BindingResource::TextureView(&self.efb_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: self.decode_params.as_entire_binding(),
+                        resource: self.encode_params.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: rows_buffer.as_entire_binding(),
+                        resource: self.decode_params.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
+                        resource: rows_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
                         resource: self.g_yu.as_entire_binding(),
                     },
                 ],
             })
         });
         let mut encoder = device.create_command_encoder(&Default::default());
-        for ((view, pipeline, group), time) in [
-            (yuyv_view, &self.pipelines.encode, &self.encode_group),
-            (shown_view, &self.pipelines.decode, &*decode_group),
-        ]
-        .into_iter()
-        .zip(times)
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("xfb"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                timestamp_writes: crate::gpu_time::writes(&time),
-                ..Default::default()
+                timestamp_writes: crate::gpu_time::compute_writes(&time),
             });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group, &[]);
-            pass.draw(0..3, 0..1);
+            pass.set_pipeline(&self.pipelines.copy);
+            pass.set_bind_group(0, &*inputs_group, &[]);
+            pass.set_bind_group(1, output_group, &[]);
+            let groups_x = width.div_ceil(2).div_ceil(WORKGROUP_X);
+            let groups_y = out_height.div_ceil(WORKGROUP_Y);
+            pass.dispatch_workgroups(groups_x, groups_y, 1);
         }
         queue.submit(encoder);
         (shown, lease, width, out_height)
@@ -809,51 +721,66 @@ mod tests {
         let s1 = make_state(256); // y_scale = 1.0
         let v1 = copy_val(0, false); // gamma = 1.0
         let rect1 = [0, 0, 64, 48];
-        let (t1, _, w1, h1) = r.gpu_xfb.as_mut().unwrap().copy(
-            &r.device,
-            &r.queue,
-            &s1,
-            v1,
-            rect1,
-            (1, ew),
-            [None, None],
-        );
+        let (t1, _, w1, h1) =
+            r.gpu_xfb
+                .as_mut()
+                .unwrap()
+                .copy(&r.device, &r.queue, &s1, v1, rect1, (1, ew), None);
         let p1 = r.read_texture(&t1, w1, h1);
         let cpu1 = copy(&s1, v1, &efb, rect1);
         assert_eq!(p1, cpu1.rgba, "first copy must match CPU reference");
+        assert_eq!(
+            r.gpu_xfb.as_ref().unwrap().shown.len(),
+            1,
+            "first copy must lazily allocate only 1 shown slot"
+        );
 
         let rows_buf_1 = r.gpu_xfb.as_ref().unwrap().rows_buffer.clone().unwrap();
-        let decode_grp_1 = r.gpu_xfb.as_ref().unwrap().decode_group.clone().unwrap();
-        let yuyv_tex_1 = r.gpu_xfb.as_ref().unwrap().yuyv.as_ref().unwrap().0.clone();
+        let inputs_grp_1 = r.gpu_xfb.as_ref().unwrap().inputs_group.clone().unwrap();
 
-        // Second copy with identical parameters must reuse rows_buffer, decode_group, yuyv and
-        // produce bit-identical pixels.
-        let (t2, _, w2, h2) = r.gpu_xfb.as_mut().unwrap().copy(
-            &r.device,
-            &r.queue,
-            &s1,
-            v1,
-            rect1,
-            (1, ew),
-            [None, None],
-        );
+        // Second copy with identical parameters (and prior lease dropped) must reuse rows_buffer,
+        // inputs_group, and the single shown slot, and produce bit-identical pixels.
+        let (t2, _, w2, h2) =
+            r.gpu_xfb
+                .as_mut()
+                .unwrap()
+                .copy(&r.device, &r.queue, &s1, v1, rect1, (1, ew), None);
         let p2 = r.read_texture(&t2, w2, h2);
         assert_eq!(p2, p1, "steady-state copy must be bit-identical");
+        assert_eq!(
+            r.gpu_xfb.as_ref().unwrap().shown.len(),
+            1,
+            "unleased single-frame copy must reuse slot 0 without allocating slot 1"
+        );
+        assert_eq!(t2, t1, "unleased single-frame copy must reuse texture 0");
         assert_eq!(
             r.gpu_xfb.as_ref().unwrap().rows_buffer.as_ref().unwrap(),
             &rows_buf_1,
             "steady-state copy must reuse rows_buffer"
         );
         assert_eq!(
-            r.gpu_xfb.as_ref().unwrap().decode_group.as_ref().unwrap(),
-            &decode_grp_1,
-            "steady-state copy must reuse decode_group"
+            r.gpu_xfb.as_ref().unwrap().inputs_group.as_ref().unwrap(),
+            &inputs_grp_1,
+            "steady-state copy must reuse inputs_group"
         );
-        assert_eq!(
-            &r.gpu_xfb.as_ref().unwrap().yuyv.as_ref().unwrap().0,
-            &yuyv_tex_1,
-            "steady-state copy must reuse yuyv texture"
+
+        // Non-zero vertical deflicker filter weights (`w_prev` and `w_next`) must match CPU bit-for-bit.
+        let mut s_deflicker = make_state(256);
+        s_deflicker.bp[0x53] = 8 | (8 << 6) | (10 << 12) | (12 << 18);
+        s_deflicker.bp[0x54] = 10 | (8 << 6) | (8 << 12);
+        let (td, _, wd, hd) = r.gpu_xfb.as_mut().unwrap().copy(
+            &r.device,
+            &r.queue,
+            &s_deflicker,
+            v1,
+            rect1,
+            (1, ew),
+            None,
         );
+        let pd = r.read_texture(&td, wd, hd);
+        let cpud = copy(&s_deflicker, v1, &efb, rect1);
+        assert_eq!(pd, cpud.rgba, "deflicker filter must match CPU reference");
+        assert_ne!(pd, p1, "deflicker filter must differ from identity filter");
 
         // Changing gamma must update encode_params and match CPU reference.
         let v_gamma = copy_val(2, false); // gamma = 2.2
@@ -864,14 +791,14 @@ mod tests {
             v_gamma,
             rect1,
             (1, ew),
-            [None, None],
+            None,
         );
         let pg = r.read_texture(&tg, wg, hg);
         let cpug = copy(&s1, v_gamma, &efb, rect1);
         assert_eq!(pg, cpug.rgba, "gamma change must match CPU reference");
         assert_ne!(pg, p1, "gamma 2.2 must differ from gamma 1.0");
 
-        // Changing y_scale (2x vertical stretch) must grow rows_buffer, rebuild decode_group, and
+        // Changing y_scale (2x vertical stretch) must grow rows_buffer, rebuild inputs_group, and
         // match CPU reference.
         let s_stretch = make_state(128); // 256 / 128 = 2.0
         let v_stretch = copy_val(0, true);
@@ -882,7 +809,7 @@ mod tests {
             v_stretch,
             rect1,
             (1, ew),
-            [None, None],
+            None,
         );
         assert_eq!((ws, hs), (64, 96));
         let ps = r.read_texture(&ts, ws, hs);
@@ -894,64 +821,42 @@ mod tests {
             "larger out_height must allocate larger rows_buffer"
         );
         assert_ne!(
-            r.gpu_xfb.as_ref().unwrap().decode_group.as_ref().unwrap(),
-            &decode_grp_1,
-            "reallocated rows_buffer must rebuild decode_group"
+            r.gpu_xfb.as_ref().unwrap().inputs_group.as_ref().unwrap(),
+            &inputs_grp_1,
+            "reallocated rows_buffer must rebuild inputs_group"
         );
 
-        // Changing width & height must recreate yuyv, update decode_params, and match CPU reference.
+        // Changing width & height must update decode_params, reallocate shown, and match CPU reference.
         let rect2 = [8, 4, 88, 68]; // 80x64
-        let (t3, _, w3, h3) = r.gpu_xfb.as_mut().unwrap().copy(
-            &r.device,
-            &r.queue,
-            &s1,
-            v1,
-            rect2,
-            (1, ew),
-            [None, None],
-        );
+        let (t3, _, w3, h3) =
+            r.gpu_xfb
+                .as_mut()
+                .unwrap()
+                .copy(&r.device, &r.queue, &s1, v1, rect2, (1, ew), None);
         assert_eq!((w3, h3), (80, 64));
         let p3 = r.read_texture(&t3, w3, h3);
         let cpu3 = copy(&s1, v1, &efb, rect2);
         assert_eq!(p3, cpu3.rgba, "size change must match CPU reference");
-        assert_ne!(
-            &r.gpu_xfb.as_ref().unwrap().yuyv.as_ref().unwrap().0,
-            &yuyv_tex_1,
-            "size change must recreate yuyv"
-        );
 
         // Odd-width crop with nonzero left must agree between CPU and GPU at the right edge.
         let rect_odd = [9, 4, 72, 52]; // 63x48
-        let (to, _, wo, ho) = r.gpu_xfb.as_mut().unwrap().copy(
-            &r.device,
-            &r.queue,
-            &s1,
-            v1,
-            rect_odd,
-            (1, ew),
-            [None, None],
-        );
+        let (to, _, wo, ho) =
+            r.gpu_xfb
+                .as_mut()
+                .unwrap()
+                .copy(&r.device, &r.queue, &s1, v1, rect_odd, (1, ew), None);
         assert_eq!((wo, ho), (63, 48));
-        assert_eq!(
-            r.gpu_xfb.as_ref().unwrap().yuyv.as_ref().unwrap().0.width(),
-            32,
-            "packed YUYV texture must be width.div_ceil(2) texels wide"
-        );
         let po = r.read_texture(&to, wo, ho);
         let cpuo = copy(&s1, v1, &efb, rect_odd);
         assert_eq!(po, cpuo.rgba, "odd-width nonzero-left crop must match CPU");
 
         // 1-pixel-wide edge case must also agree bit-for-bit with CPU reference.
         let rect_one = [7, 4, 8, 20]; // 1x16
-        let (t_one, _, w_one, h_one) = r.gpu_xfb.as_mut().unwrap().copy(
-            &r.device,
-            &r.queue,
-            &s1,
-            v1,
-            rect_one,
-            (1, ew),
-            [None, None],
-        );
+        let (t_one, _, w_one, h_one) =
+            r.gpu_xfb
+                .as_mut()
+                .unwrap()
+                .copy(&r.device, &r.queue, &s1, v1, rect_one, (1, ew), None);
         assert_eq!((w_one, h_one), (1, 16));
         let p_one = r.read_texture(&t_one, w_one, h_one);
         let cpu_one = copy(&s1, v1, &efb, rect_one);
@@ -967,7 +872,7 @@ mod tests {
             v_inv,
             rect1,
             (1, ew),
-            [None, None],
+            None,
         );
         assert_eq!((wz, hz), (64, 48));
         let pz = r.read_texture(&tz, wz, hz);
@@ -1083,15 +988,11 @@ mod tests {
                     depth_or_array_layers: 1,
                 },
             );
-            let (tex, lease, w, h) = r.gpu_xfb.as_mut().unwrap().copy(
-                &r.device,
-                &r.queue,
-                &s,
-                v,
-                rect,
-                (1, ew),
-                [None, None],
-            );
+            let (tex, lease, w, h) =
+                r.gpu_xfb
+                    .as_mut()
+                    .unwrap()
+                    .copy(&r.device, &r.queue, &s, v, rect, (1, ew), None);
             held.push((tex, lease, w, h, c));
         }
         r.queue.drain();
@@ -1111,34 +1012,53 @@ mod tests {
             }
         }
         drop(held);
-        let _ = r.gpu_xfb.as_mut().unwrap().copy(
-            &r.device,
-            &r.queue,
-            &s,
-            v,
-            rect,
-            (1, ew),
-            [None, None],
-        );
+        let _ = r
+            .gpu_xfb
+            .as_mut()
+            .unwrap()
+            .copy(&r.device, &r.queue, &s, v, rect, (1, ew), None);
         assert_eq!(
             r.gpu_xfb.as_ref().unwrap().shown.len(),
             SHOWN,
             "excess XFB slots should shrink back to SHOWN once leases drop"
         );
 
+        // Steady-state `spawn_synced` ping-pong (1 retained `last_image` while rendering the next
+        // frame) must stay at exactly 2 slots with zero reallocations.
+        let mut last_image = None;
+        let synced_textures: Vec<_> = r
+            .gpu_xfb
+            .as_ref()
+            .unwrap()
+            .shown
+            .iter()
+            .map(|(t, _, _)| t.clone())
+            .collect();
+        assert_eq!(synced_textures.len(), 2);
+        for _ in 0..8 {
+            let (tex, lease, _, _) =
+                r.gpu_xfb
+                    .as_mut()
+                    .unwrap()
+                    .copy(&r.device, &r.queue, &s, v, rect, (1, ew), None);
+            assert!(
+                synced_textures.contains(&tex),
+                "spawn_synced ping-pong reallocated instead of reusing 2 slots"
+            );
+            last_image = Some((tex, lease));
+        }
+        assert_eq!(r.gpu_xfb.as_ref().unwrap().shown.len(), 2);
+        drop(last_image);
+
         // A rolling window of 3 live frames (e.g. AHEAD=2 + last_image) must settle at 4 slots
         // and reuse those exact 4 textures across subsequent copies without reallocating.
         let mut rolling = std::collections::VecDeque::new();
         for _ in 0..4 {
-            let (tex, lease, _, _) = r.gpu_xfb.as_mut().unwrap().copy(
-                &r.device,
-                &r.queue,
-                &s,
-                v,
-                rect,
-                (1, ew),
-                [None, None],
-            );
+            let (tex, lease, _, _) =
+                r.gpu_xfb
+                    .as_mut()
+                    .unwrap()
+                    .copy(&r.device, &r.queue, &s, v, rect, (1, ew), None);
             rolling.push_back((tex, lease));
             if rolling.len() > 3 {
                 rolling.pop_front();
@@ -1154,15 +1074,11 @@ mod tests {
             .map(|(t, _, _)| t.clone())
             .collect();
         for _ in 0..10 {
-            let (tex, lease, _, _) = r.gpu_xfb.as_mut().unwrap().copy(
-                &r.device,
-                &r.queue,
-                &s,
-                v,
-                rect,
-                (1, ew),
-                [None, None],
-            );
+            let (tex, lease, _, _) =
+                r.gpu_xfb
+                    .as_mut()
+                    .unwrap()
+                    .copy(&r.device, &r.queue, &s, v, rect, (1, ew), None);
             assert!(
                 initial_textures.contains(&tex),
                 "rolling 3-frame hold reallocated an XFB texture instead of reusing the 4th slot"

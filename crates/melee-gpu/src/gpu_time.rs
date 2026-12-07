@@ -253,6 +253,15 @@ impl PassTime {
             end_of_pass_write_index: Some(self.index + 1),
         }
     }
+
+    /// The compute pass descriptor's `timestamp_writes`.
+    pub fn compute_writes(&self) -> wgpu::ComputePassTimestampWrites<'_> {
+        wgpu::ComputePassTimestampWrites {
+            query_set: &self.set,
+            beginning_of_pass_write_index: Some(self.index),
+            end_of_pass_write_index: Some(self.index + 1),
+        }
+    }
 }
 
 impl PassTime {
@@ -276,6 +285,11 @@ impl PassTime {
 /// `timestamp_writes` for a pass with or without its queries.
 pub fn writes(t: &Option<PassTime>) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
     t.as_ref().map(PassTime::writes)
+}
+
+/// `timestamp_writes` for a compute pass with or without its queries.
+pub fn compute_writes(t: &Option<PassTime>) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+    t.as_ref().map(PassTime::compute_writes)
 }
 
 /// Queries recorded into a caller's [`wgpu::CommandEncoder`] by [`GpuTimer::end_frame_into`].
