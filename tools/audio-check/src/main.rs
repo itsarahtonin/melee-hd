@@ -579,7 +579,11 @@ fn compare(ours: &[Sample], theirs: &[Sample], window: f64) -> Result<bool, Stri
         all.max,
         all.share()
     );
-    let truncated = n < ours.len();
+    // Only treat `n < ours.len()` as a failing truncation when `theirs` was at least as long as
+    // `ours` (meaning alignment shifted past the end of `theirs` to drop trailing samples); a
+    // genuinely shorter reference recording (e.g. a 40 s WAV checked against a 2500-tick run)
+    // still passes when it covers >= 90% of `ours` with zero sample differences.
+    let truncated = theirs.len() >= ours.len() && n < ours.len();
     match (first_diff, truncated) {
         (Some(i), _) => println!(
             "first difference at our sample {i} (frame {}, +{}): ours {:?}, theirs {:?}",
@@ -827,19 +831,23 @@ mod tests {
         let mut ours_100: Vec<Sample> = (1..=100).map(|i| [i * 100, -i * 100]).collect();
         let theirs_95 = ours_100[..95].to_vec();
         assert_eq!(align(&ours_100, &theirs_95), Some((0, "exactly")));
+        assert_eq!(compare(&ours_100, &theirs_95, 1.0), Ok(true));
 
         let mut theirs_95_shifted = vec![[777, -777]; 4];
         theirs_95_shifted.extend_from_slice(&ours_100[..91]);
         assert_eq!(align(&ours_100, &theirs_95_shifted), Some((4, "exactly")));
+        assert_eq!(compare(&ours_100, &theirs_95_shifted, 1.0), Ok(true));
 
         ours_100[40][0] = ours_100[40][0].wrapping_add(200);
         assert_eq!(
             align(&ours_100, &theirs_95),
             Some((0, "by cross-correlation"))
         );
+        assert_eq!(compare(&ours_100, &theirs_95, 1.0), Ok(false));
         assert_eq!(
             align(&ours_100, &theirs_95_shifted),
             Some((4, "by cross-correlation"))
         );
+        assert_eq!(compare(&ours_100, &theirs_95_shifted, 1.0), Ok(false));
     }
 }

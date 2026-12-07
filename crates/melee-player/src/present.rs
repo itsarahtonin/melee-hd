@@ -1343,6 +1343,35 @@ fn clamp_surface_size(gpu: &Gpu, width: u32, height: u32) -> (u32, u32) {
     (width.clamp(1, max_dim), height.clamp(1, max_dim))
 }
 
+/// Configures `surface` on `gpu` under the watchdog and a validation error scope, returning
+/// `false` if wgpu hit a transient `GpuWaitTimeout` while the GPU was busy compiling or drawing.
+fn configure_surface(
+    gpu: &Gpu,
+    surface: &wgpu::Surface<'_>,
+    config: &wgpu::SurfaceConfiguration,
+) -> bool {
+    let _scope_lock = melee_gpu::preset::lock_error_scope();
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    {
+        let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::SurfaceConfigure);
+        surface.configure(&gpu.device, config);
+    }
+    let Some(err) = pollster::block_on(scope.pop()) else {
+        return true;
+    };
+    if gpu.lost.lost() {
+        return true;
+    }
+    if matches!(
+        &err,
+        wgpu::Error::Validation { description, .. }
+            if description.contains("Failed to wait for GPU to come idle")
+    ) {
+        return false;
+    }
+    panic!("wgpu error: {err}\n");
+}
+
 impl Shown {
     /// The window, borderless fullscreen on its monitor when `fullscreen`.
     pub fn new(gpu: &Gpu, event_loop: &ActiveEventLoop, fullscreen: bool) -> Shown {
@@ -1400,10 +1429,7 @@ impl Shown {
             view_formats: vec![],
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        {
-            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::SurfaceConfigure);
-            surface.configure(&gpu.device, &config);
-        }
+        let configured = configure_surface(gpu, &surface, &config);
         let blit = Blit::new(gpu, format);
         eprintln!(
             "window: {}x{}, {present_mode:?}, {}",
@@ -1420,7 +1446,7 @@ impl Shown {
             notice: None,
             modes: caps.present_modes,
             requested_present,
-            reconfigure_needed: false,
+            reconfigure_needed: !configured,
             timeout_retries: 0,
             copyable,
             feedback,
@@ -1507,15 +1533,19 @@ impl Shown {
     }
 
     /// Reconfigures the swap chain under the GPU watchdog, skipped once the device is lost.
-    fn configure(&self, gpu: &Gpu) {
+    /// Captures transient `GpuWaitTimeout` validation errors while the GPU is busy compiling
+    /// pipelines or drawing ahead and retries on the next redraw instead of aborting.
+    fn configure(&mut self, gpu: &Gpu) {
         if gpu.lost.lost() {
             return;
         }
         let Some(surface) = &self.surface else {
             return;
         };
-        let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::SurfaceConfigure);
-        surface.configure(&gpu.device, &self.config);
+        if !configure_surface(gpu, surface, &self.config) {
+            self.reconfigure_needed = true;
+            self.window.request_redraw();
+        }
     }
 
     fn record_surface_retry(&mut self, why: &str) {
@@ -1581,10 +1611,7 @@ impl Shown {
             .unwrap_or(wgpu::CompositeAlphaMode::Auto);
         self.modes = caps.present_modes;
         self.copyable = copyable;
-        {
-            let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::SurfaceConfigure);
-            surface.configure(&gpu.device, &self.config);
-        }
+        let configured = configure_surface(gpu, &surface, &self.config);
         if self.blit.format != format {
             self.blit = Blit::new(gpu, format);
             self.notice = None;
@@ -1594,7 +1621,7 @@ impl Shown {
             .rebind_surface(&gpu.adapter, &surface, &self.window);
         self.displayed.clear();
         self.surface = Some(surface);
-        self.reconfigure_needed = false;
+        self.reconfigure_needed = !configured;
         self.timeout_retries = 0;
         self.surface_retry_at = None;
         self.surface_backoff = Duration::from_millis(50);
@@ -1725,6 +1752,13 @@ impl Shown {
             return;
         }
         let (w, h) = clamp_surface_size(gpu, w, h);
+        if !self.reconfigure_needed
+            && self.surface.is_some()
+            && self.config.width == w
+            && self.config.height == h
+        {
+            return;
+        }
         self.config.width = w;
         self.config.height = h;
         self.reconfigure_needed = false;

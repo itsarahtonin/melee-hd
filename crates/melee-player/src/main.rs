@@ -3085,7 +3085,9 @@ impl App {
         if let Some(g) = self.renderer.take() {
             let raw = g.into_renderer();
             self.specialized = pipelines::save_lists_with_prune(&raw, !self.gpu_is_lost());
-            let _teardown = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
+            let _teardown = self
+                .gpu_is_lost()
+                .then(|| melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop));
             drop(raw);
         }
     }
@@ -5954,8 +5956,9 @@ fn start_gpu() -> GpuStart {
 fn save_menus(handoff: handoff::Handoff<Option<Gpu>>, is_lost: impl Fn() -> bool) {
     if let Some(Some(g)) = handoff.into_menus() {
         let raw = g.into_renderer();
-        pipelines::save_lists_with_prune(&raw, !is_lost());
-        let _teardown = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
+        let lost = is_lost();
+        pipelines::save_lists_with_prune(&raw, !lost);
+        let _teardown = lost.then(|| melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop));
         drop(raw);
     }
 }
@@ -6591,12 +6594,15 @@ fn run(
         if let Some((renderer, console_view, last_image, handoff)) = aside_gpu {
             if let Some(g) = renderer {
                 let raw = g.into_renderer();
-                app.specialized = pipelines::save_lists_with_prune(&raw, !app.gpu_is_lost());
-                let _drop = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
+                let lost = app.gpu_is_lost();
+                app.specialized = pipelines::save_lists_with_prune(&raw, !lost);
+                let _drop = lost.then(|| melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop));
                 drop(raw);
             }
             save_menus(handoff, || app.gpu_is_lost());
-            let _drop = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
+            let _drop = app
+                .gpu_is_lost()
+                .then(|| melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop));
             drop(console_view);
             drop(last_image);
         }
@@ -6604,7 +6610,9 @@ fn run(
             pipelines::save_driver_cache(&app.gpu);
         }
         {
-            let _drop = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
+            let _drop = app
+                .gpu_is_lost()
+                .then(|| melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop));
             app.console_view = None;
             app.last_image = None;
             app.scan = None;
@@ -6665,13 +6673,13 @@ fn run(
     if let (Some(p), Some(log)) = (&app.probe, &app.args.latency_log) {
         p.write(log);
     }
-    let gpu_lost = app.gpu_lost;
+    let gpu_lost = app.gpu_is_lost();
     let failed = app.failed;
-    // Drop every remaining GPU-owning field — including `app.gpu` itself — inside `GpuDrop`
-    // before stopping the watchdog so a driver hang during device/swapchain teardown cannot
-    // wedge exit on either normal quit or GPU-lost exit.
+    // Only guard final GPU/device teardown as `GpuDrop` when the device is already lost; on a
+    // normal quit, Vulkan/DX12 device teardown legitimately drains deferred shader/pipeline
+    // destruction without being a hang.
     {
-        let _teardown = melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop);
+        let _teardown = gpu_lost.then(|| melee_gpu::lost::guard(melee_gpu::lost::Op::GpuDrop));
         app.front = None;
         app.meter = None;
         app.probe = None;

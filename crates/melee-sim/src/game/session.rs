@@ -2048,8 +2048,10 @@ impl Session {
             }
             Some(GameScene::TrophyGallery) => {
                 let g = &self.game.toys.gallery;
+                let list_open = self.game.toys.list.state.gobj.is_some();
                 let editor_barrier = g.editor_step != 0;
-                let neighbor_barrier = g.cooldown <= 1 || g.debug_z != 0 || g.debug_l != 0;
+                let neighbor_barrier =
+                    g.cooldown <= 1 || g.debug_z != 0 || g.debug_l != 0 || list_open;
                 let scope = trophy_gallery_scope_digest(&self.game);
                 let key = self.trophy_prefetch_key(scope);
                 if !editor_barrier
@@ -2110,6 +2112,29 @@ impl Session {
                                     && !ring_models.iter().any(|m| m == name.as_ref())
                                 {
                                     ring_models.push(name.into_owned());
+                                }
+                            }
+                        }
+                        if list_open {
+                            let list_sel = i32::from(self.game.toys.list.state.selected);
+                            for delta in [-1i32, 0, 1] {
+                                let idx =
+                                    (list_sel + delta).rem_euclid(total_usize as i32) as usize;
+                                let trophy = i32::from(g.order[idx]);
+                                if let Some(raw) =
+                                    trophy_model_name_bytes(&self.game, &self.data, trophy)
+                                {
+                                    if let Ok(s) = std::str::from_utf8(raw)
+                                        && self.has_archive(s)
+                                    {
+                                        continue;
+                                    }
+                                    let name = String::from_utf8_lossy(raw);
+                                    if !self.has_archive(&name)
+                                        && !ring_models.iter().any(|m| m == name.as_ref())
+                                    {
+                                        ring_models.push(name.into_owned());
+                                    }
                                 }
                             }
                         }
@@ -4959,6 +4984,21 @@ mod tests {
             .filter(|n| s.game.ft.data.files.archive_id(n).is_none())
             .count();
         assert!(still_deferred >= 9, "non-neighbor trophies remain deferred");
+
+        // Opening the Trophy List and scrolling to a non-adjacent trophy must ensure its model
+        // (and immediate list neighbors) before A can immediately reopen the 3D view on it.
+        let list_gobj = s.game.world.create(0, 0, 0);
+        s.game.toys.list.state.gobj = Some(list_gobj);
+        s.game.toys.list.state.selected = 7;
+        s.game.toys.gallery.cooldown = 10;
+        s.load_post_tick_files(&mut console);
+        for trophy in [6, 7, 8] {
+            let name = trophy_model_name(&s.game, &s.data, trophy).expect("model");
+            assert!(
+                s.game.ft.data.files.archive_id(&name).is_some(),
+                "open Trophy List must load list-selected trophy {trophy} ({name})"
+            );
+        }
     }
 
     #[test]

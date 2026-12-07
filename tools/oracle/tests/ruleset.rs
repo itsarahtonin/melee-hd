@@ -325,14 +325,14 @@ fn the_live_match_sessions_run_on() {
             "2105 ticks compared, no difference, through the live match that starts in tick 1014 to its handback before tick 2105",
             24187,
             5,
-            22082,
+            22083,
         ),
         (
             "matches-b",
             "2821 ticks compared, no difference, through the live match that starts in tick 1230 to its handback before tick 2821",
             18925,
             5,
-            16104,
+            16105,
         ),
     ] {
         if !shard::runs(&format!("the_live_match_sessions_run_on/{name}")) {
@@ -672,7 +672,7 @@ fn the_slow_mo_live_match_plays_back_as_ssbm_rs_does() {
     );
     assert!(
         out.contains(
-            "the run on's reads: 1376 of the trace's ticks end on a read the trace's can have taken, 0 on another"
+            "the run on's reads: 1377 of the trace's ticks end on a read the trace's can have taken, 0 on another"
         ),
         "{out}"
     );
@@ -746,7 +746,7 @@ fn the_players_own_session_compares_clean() {
     );
     assert!(
         out.contains(
-            "the run on's reads: 1519 of the trace's ticks end on a read the trace's can have taken, 0 on another"
+            "the run on's reads: 1520 of the trace's ticks end on a read the trace's can have taken, 0 on another"
         ),
         "{out}"
     );

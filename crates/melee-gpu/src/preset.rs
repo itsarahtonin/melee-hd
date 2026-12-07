@@ -34,6 +34,12 @@ pub(crate) fn try_lock_error_scope() -> Option<MutexGuard<'static, ()>> {
     }
 }
 
+/// Acquires the validation error-scope lock, serializing `wgpu::Device::push_error_scope`
+/// across surface configuration, preset loads, and `Post::draw`.
+pub fn lock_error_scope() -> MutexGuard<'static, ()> {
+    ERROR_SCOPE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// A preset to draw through.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {

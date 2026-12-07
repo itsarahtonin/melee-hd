@@ -8704,57 +8704,83 @@ fn cn_slot_of(c: &Call) -> u32 {
     peek_u32(c, vars(c) + 4)
 }
 
+fn check_calls_in_sets(
+    sets: &[&str],
+    func: &str,
+    min: usize,
+    prepare: &Prepare,
+    ours: &leaf_check::calls::Ours,
+) {
+    let dirs: Vec<String> = sets.iter().map(|s| dir(s)).collect();
+    let mut existing = 0usize;
+    let mut matched = 0usize;
+    for d in &dirs {
+        if !std::path::Path::new(d).is_dir() {
+            melee_local_data::skip!("capture folder {d:?} is missing for {func}");
+            continue;
+        }
+        existing += 1;
+        if leaf_check::calls::saved_calls(d, func).is_empty() {
+            continue;
+        }
+        matched += 1;
+        check_calls_with(d, func, min, prepare, ours);
+    }
+    assert!(
+        min == 0 || existing == 0 || matched > 0,
+        "{func}: no saved calls across {existing} stage capture dirs ({sets:?})"
+    );
+}
+
 #[test]
 fn corneria_paths() {
     use melee_sim::game::gr::corneria;
-    for set in [CN, CN_TALK_END] {
-        let d = dir(set);
-        check_calls_with(&d, "grCorneria_801DE024", 1, &as_saved, &by_address);
-        // Its first tick, each sound state, each type, and its slot taken by another.
-        let first = |c: &mut Call, _: usize| poke_u32(c, vars(c) + 0x10, 1);
-        check_calls_with(&d, "grCorneria_801DE024", 1, &first, &by_address);
-        for sound in 0..4u32 {
-            for ty in [2i32, 7, 10, 13] {
-                let p = move |c: &mut Call, _: usize| {
-                    let v = vars(c);
-                    poke_u32(c, v + 0x10, 0);
-                    poke_u32(c, v + 0x14, sound);
-                    let slot = cn_slot_of(c);
-                    poke_u32(c, CN_TYPES + 4 * slot, ty as u32);
-                };
-                check_calls_with(&d, "grCorneria_801DE024", 1, &p, &by_address);
-            }
-        }
-        let taken = |c: &mut Call, _: usize| {
-            let slot = cn_slot_of(c);
-            poke_u32(c, CN_ARWINGS + 4 * slot, 0);
-        };
-        check_calls_with(&d, "grCorneria_801DE024", 1, &taken, &by_address);
-        let near = of_ground(|r, g| corneria::path_sound_near(r, g, &corneria::ARWINGS));
-        for sound in [None, Some(0u32), Some(1), Some(2), Some(3)] {
+    let sets = [CN, CN_TALK_END];
+    check_calls_in_sets(&sets, "grCorneria_801DE024", 1, &as_saved, &by_address);
+    // Its first tick, each sound state, each type, and its slot taken by another.
+    let first = |c: &mut Call, _: usize| poke_u32(c, vars(c) + 0x10, 1);
+    check_calls_in_sets(&sets, "grCorneria_801DE024", 1, &first, &by_address);
+    for sound in 0..4u32 {
+        for ty in [2i32, 7, 10, 13] {
             let p = move |c: &mut Call, _: usize| {
-                if let Some(s) = sound {
-                    poke_u32(c, vars(c) + 0x14, s);
-                }
+                let v = vars(c);
+                poke_u32(c, v + 0x10, 0);
+                poke_u32(c, v + 0x14, sound);
+                let slot = cn_slot_of(c);
+                poke_u32(c, CN_TYPES + 4 * slot, ty as u32);
             };
-            check_calls_with(&d, "grCorneria_801DDE88", 1, &p, &near);
+            check_calls_in_sets(&sets, "grCorneria_801DE024", 1, &p, &by_address);
         }
-        let pos = |r: &mut Running, maps: &Maps, call: &Call| {
-            let _ = corneria::path_pos(r, maps.gobjs.get(&call.regs.gpr[3]).copied());
-            Ret::Nothing
-        };
-        check_calls_with(&d, "grCorneria_801DDDA8", 1, &as_saved, &pos);
-        let step = |r: &mut Running, _: &Maps, _: &Call| {
-            let _ = corneria::ship_step(r.game);
-            Ret::Nothing
-        };
-        check_calls_with(&dir(CN_TALK), "grCorneria_801DDCF0", 1, &as_saved, &step);
-        let at = |r: &mut Running, _: &Maps, _: &Call| {
-            let _ = corneria::ship_pos(r.game);
-            Ret::Nothing
-        };
-        check_calls_with(&d, "grCorneria_801DDD4C", 1, &as_saved, &at);
     }
+    let taken = |c: &mut Call, _: usize| {
+        let slot = cn_slot_of(c);
+        poke_u32(c, CN_ARWINGS + 4 * slot, 0);
+    };
+    check_calls_in_sets(&sets, "grCorneria_801DE024", 1, &taken, &by_address);
+    let near = of_ground(|r, g| corneria::path_sound_near(r, g, &corneria::ARWINGS));
+    for sound in [None, Some(0u32), Some(1), Some(2), Some(3)] {
+        let p = move |c: &mut Call, _: usize| {
+            if let Some(s) = sound {
+                poke_u32(c, vars(c) + 0x14, s);
+            }
+        };
+        check_calls_in_sets(&sets, "grCorneria_801DDE88", 1, &p, &near);
+    }
+    let pos = |r: &mut Running, maps: &Maps, call: &Call| {
+        let _ = corneria::path_pos(r, maps.gobjs.get(&call.regs.gpr[3]).copied());
+        Ret::Nothing
+    };
+    check_calls_in_sets(&sets, "grCorneria_801DDDA8", 1, &as_saved, &pos);
+    let step = |r: &mut Running, _: &Maps, _: &Call| {
+        let _ = corneria::ship_step(r.game);
+        Ret::Nothing
+    };
+    check_calls_with(&dir(CN_TALK), "grCorneria_801DDCF0", 1, &as_saved, &step);
+    let at = |r: &mut Running, _: &Maps, _: &Call| {
+        let _ = corneria::ship_pos(r.game);
+        Ret::Nothing
+    };
+    check_calls_in_sets(&sets, "grCorneria_801DDD4C", 1, &as_saved, &at);
 }
 
 #[test]
@@ -9280,63 +9306,61 @@ fn starfox_lasers() {
         let _ = greatfoxlaser::spawn(r, gobj_arg(maps, call), off, call.regs.gpr[5] as i32);
         Ret::Nothing
     };
-    for set in [CN, CN_TALK, CN_TALK_END] {
-        let d = dir(set);
-        for ty in [None, Some(0u32), Some(2)] {
-            let p = move |c: &mut Call, _: usize| {
-                if let Some(t) = ty {
-                    c.regs.gpr[5] = t;
-                }
-            };
-            check_calls_with(&d, "it_802E72E0", 1, &p, &straight);
-        }
-        for ty in [None, Some(1u32), Some(3)] {
-            let p = move |c: &mut Call, _: usize| {
-                if let Some(t) = ty {
-                    c.regs.gpr[6] = t;
-                }
-            };
-            check_calls_with(&d, "it_802E7654", 1, &p, &aimed);
-        }
-        for ty in [None, Some(0u32), Some(1)] {
-            let p = move |c: &mut Call, _: usize| {
-                if let Some(t) = ty {
-                    c.regs.gpr[5] = t;
-                }
-            };
-            check_calls_with(&d, "it_802EAF34", 1, &p, &great);
-        }
-        for f in [
-            "it_802E79C8",
-            "it_802E838C",
-            "itArwinglaser_UnkMotion2_Anim",
-            "itArwinglaser_UnkMotion2_Phys",
-            "itArwinglaser_UnkMotion2_Coll",
-            "itArwinglaser_UnkMotion3_Anim",
-            "itArwinglaser_UnkMotion3_Phys",
-            "itArwinglaser_UnkMotion3_Coll",
-            "itArwinglaser_UnkMotion5_Coll",
-            "it_802EB1EC",
-            "itGreatfoxlaser_UnkMotion1_Anim",
-            "itGreatfoxlaser_UnkMotion1_Phys",
-        ] {
-            check_calls_with(&d, f, 1, &as_saved, &item_cb);
-        }
-        let meets = |r: &mut Running, maps: &Maps, call: &Call| {
-            Ret::Int(u32::from(arwinglaser::meets_stage(r, gobj_arg(maps, call))))
+    let sets = [CN, CN_TALK, CN_TALK_END];
+    for ty in [None, Some(0u32), Some(2)] {
+        let p = move |c: &mut Call, _: usize| {
+            if let Some(t) = ty {
+                c.regs.gpr[5] = t;
+            }
         };
-        check_calls_with(&d, "it_802E70BC", 1, &as_saved, &meets);
-        let enter = |r: &mut Running, maps: &Maps, call: &Call| {
-            arwinglaser::enter(r, gobj_arg(maps, call));
-            Ret::Nothing
-        };
-        check_calls_with(&d, "it_802E7A4C", 1, &as_saved, &enter);
-        let great_enter = |r: &mut Running, maps: &Maps, call: &Call| {
-            greatfoxlaser::enter(r, gobj_arg(maps, call));
-            Ret::Nothing
-        };
-        check_calls_with(&d, "it_802EB268", 1, &as_saved, &great_enter);
+        check_calls_in_sets(&sets, "it_802E72E0", 1, &p, &straight);
     }
+    for ty in [None, Some(1u32), Some(3)] {
+        let p = move |c: &mut Call, _: usize| {
+            if let Some(t) = ty {
+                c.regs.gpr[6] = t;
+            }
+        };
+        check_calls_in_sets(&sets, "it_802E7654", 1, &p, &aimed);
+    }
+    for ty in [None, Some(0u32), Some(1)] {
+        let p = move |c: &mut Call, _: usize| {
+            if let Some(t) = ty {
+                c.regs.gpr[5] = t;
+            }
+        };
+        check_calls_in_sets(&sets, "it_802EAF34", 1, &p, &great);
+    }
+    for f in [
+        "it_802E79C8",
+        "it_802E838C",
+        "itArwinglaser_UnkMotion2_Anim",
+        "itArwinglaser_UnkMotion2_Phys",
+        "itArwinglaser_UnkMotion2_Coll",
+        "itArwinglaser_UnkMotion3_Anim",
+        "itArwinglaser_UnkMotion3_Phys",
+        "itArwinglaser_UnkMotion3_Coll",
+        "itArwinglaser_UnkMotion5_Coll",
+        "it_802EB1EC",
+        "itGreatfoxlaser_UnkMotion1_Anim",
+        "itGreatfoxlaser_UnkMotion1_Phys",
+    ] {
+        check_calls_in_sets(&sets, f, 1, &as_saved, &item_cb);
+    }
+    let meets = |r: &mut Running, maps: &Maps, call: &Call| {
+        Ret::Int(u32::from(arwinglaser::meets_stage(r, gobj_arg(maps, call))))
+    };
+    check_calls_in_sets(&sets, "it_802E70BC", 1, &as_saved, &meets);
+    let enter = |r: &mut Running, maps: &Maps, call: &Call| {
+        arwinglaser::enter(r, gobj_arg(maps, call));
+        Ret::Nothing
+    };
+    check_calls_in_sets(&sets, "it_802E7A4C", 1, &as_saved, &enter);
+    let great_enter = |r: &mut Running, maps: &Maps, call: &Call| {
+        greatfoxlaser::enter(r, gobj_arg(maps, call));
+        Ret::Nothing
+    };
+    check_calls_in_sets(&sets, "it_802EB268", 1, &as_saved, &great_enter);
     // The lasers' lifetimes running out, from their animation callbacks.
     let d = dir(CN);
     for f in [
@@ -10463,16 +10487,17 @@ fn castle_switches() {
         peachs_castle::switch_touched(r, item, g, by);
         Ret::Nothing
     };
-    check_calls_with(&d, "fn_801CFAFC", 0, &cs_saved, &hit);
-    check_calls_with(&d, "fn_801CFB68", 0, &cs_saved, &touched);
+    let sets = [CS, CSW];
+    check_calls_in_sets(&sets, "fn_801CFAFC", 1, &cs_saved, &hit);
+    check_calls_in_sets(&sets, "fn_801CFB68", 1, &cs_saved, &touched);
     // From a hit's captures: no fighter, and the touch with the hit's fighter.
-    check_calls_with(&d, "fn_801CFAFC", 1, &|c, _| c.regs.gpr[6] = 0, &hit);
+    check_calls_in_sets(&sets, "fn_801CFAFC", 1, &|c, _| c.regs.gpr[6] = 0, &hit);
     let t = leaf_check::sym("fn_801CFB68");
     let as_touch = move |c: &mut Call, _: usize| {
         c.addr = t;
         c.regs.gpr[5] = c.regs.gpr[6];
     };
-    check_calls_with(&d, "fn_801CFAFC", 1, &as_touch, &touched);
+    check_calls_in_sets(&sets, "fn_801CFAFC", 1, &as_touch, &touched);
 }
 
 /// The moat's wind device on a fighter above the surface, below it, falling fast and slowly,
