@@ -446,11 +446,14 @@ pub enum Chosen {
     FromEnv,
 }
 
-/// The adapter both renderers take, its instance, and why it's that one: the high-performance
-/// adapter that meets the needs among Vulkan's, DX12's and Metal's, else among GL's, a GPU before
-/// a software rasterizer ([`pick`]), or among `WGPU_BACKEND`'s backends when it's set. `display`
-/// is the window system's connection, which GL's instance needs to make a window's surface on
-/// EGL (Wayland and X11); a GL instance made without one draws offscreen only.
+/// The adapter both renderers take, its instance, and why it's that one: on Windows, Vulkan is
+/// probed first and taken immediately when it offers a discrete GPU, otherwise DX12 is also probed
+/// and preferred only if its adapter ranks strictly higher (ties stay with Vulkan); on other
+/// platforms, `Backends::PRIMARY` chooses among Vulkan/Metal; if no hardware primary GPU meets the
+/// needs, GL is tried next, preferring a GPU before a software rasterizer ([`pick`]), or among
+/// `WGPU_BACKEND`'s backends when it's set. `display` is the window system's connection, which
+/// GL's instance needs to make a window's surface on EGL (Wayland and X11); a GL instance made
+/// without one draws offscreen only.
 pub fn choose(
     display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
 ) -> Result<(wgpu::Instance, wgpu::Adapter, Chosen), String> {
@@ -480,9 +483,17 @@ pub fn choose(
         let instance = wgpu::Instance::new(desc);
         return suitable(&instance).map(|adapter| (instance, adapter, Chosen::FromEnv));
     }
+    #[cfg(not(target_os = "windows"))]
     let make_primary = || {
         wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        })
+    };
+    #[cfg(target_os = "windows")]
+    let make_backend = |backends: wgpu::Backends| {
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         })
     };
@@ -526,8 +537,30 @@ pub fn choose(
         }
         StashedVulkan::Unprobed => {}
     }
-    let primary = make_primary();
-    let first = suitable(&primary);
+    // On Windows, `Backends::PRIMARY` instantiates both Vulkan and DX12 even when a discrete
+    // Vulkan GPU wins immediately (~240 ms extra startup and DX12 driver DLLs). Probe Vulkan first
+    // and return early on a discrete GPU; for non-discrete or missing Vulkan, also probe DX12 so
+    // a discrete DX12 GPU still beats an integrated or virtual Vulkan adapter.
+    #[cfg(target_os = "windows")]
+    let (primary, first) = probe_primary_pair(
+        || {
+            let inst = make_backend(wgpu::Backends::VULKAN);
+            let res = suitable(&inst);
+            (inst, res)
+        },
+        || {
+            let inst = make_backend(wgpu::Backends::DX12);
+            let res = suitable(&inst);
+            (inst, res)
+        },
+        |a| adapter_rank(&a.get_info()),
+    );
+    #[cfg(not(target_os = "windows"))]
+    let (primary, first) = {
+        let primary = make_primary();
+        let first = suitable(&primary);
+        (primary, first)
+    };
     // A GPU there is taken without asking GL (its instance costs a context).
     if let Ok(a) = &first
         && !software(&a.get_info())
@@ -542,6 +575,56 @@ pub fn choose(
         (Some(Chosen::Fallback), _, Ok(a)) => Ok((gl, a, Chosen::Fallback)),
         (_, Err(p), Err(g)) => Err(format!("{p}; on OpenGL: {g}")),
         _ => unreachable!("pick takes an adapter there is"),
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+const RANK_DISCRETE: u8 = 4;
+
+/// High-performance device rank matching wgpu's `PowerPreference::HighPerformance` ordering,
+/// treating software rasterizers as lowest rank (`0`).
+#[cfg(any(target_os = "windows", test))]
+fn adapter_rank(info: &wgpu::AdapterInfo) -> u8 {
+    if software(info) {
+        return 0;
+    }
+    match info.device_type {
+        wgpu::DeviceType::DiscreteGpu => RANK_DISCRETE,
+        wgpu::DeviceType::IntegratedGpu => 3,
+        wgpu::DeviceType::Other => 2,
+        wgpu::DeviceType::VirtualGpu => 1,
+        wgpu::DeviceType::Cpu => 0,
+    }
+}
+
+/// Probes a preferred primary backend (Vulkan on Windows) before touching a secondary primary
+/// backend (DX12): returns immediately on a discrete hardware GPU without invoking `second`,
+/// otherwise probes `second` and takes it only when its adapter ranks strictly higher (ties stay
+/// with `first`), or combines both errors when both fail.
+#[cfg(any(target_os = "windows", test))]
+fn probe_primary_pair<I, A>(
+    first: impl FnOnce() -> (I, Result<A, String>),
+    second: impl FnOnce() -> (I, Result<A, String>),
+    rank: impl Fn(&A) -> u8,
+) -> (I, Result<A, String>) {
+    let (inst_a, res_a) = first();
+    if let Ok(a) = &res_a
+        && rank(a) >= RANK_DISCRETE
+    {
+        return (inst_a, res_a);
+    }
+    let (inst_b, res_b) = second();
+    match (res_a, res_b) {
+        (Ok(a), Ok(b)) => {
+            if rank(&b) > rank(&a) {
+                (inst_b, Ok(b))
+            } else {
+                (inst_a, Ok(a))
+            }
+        }
+        (Ok(a), Err(_)) => (inst_a, Ok(a)),
+        (Err(_), Ok(b)) => (inst_b, Ok(b)),
+        (Err(ea), Err(eb)) => (inst_b, Err(format!("{ea}; on DX12: {eb}"))),
     }
 }
 
@@ -1046,5 +1129,132 @@ mod tests {
         assert_eq!(vendors, vec![PCI_VENDOR_NVIDIA, PCI_VENDOR_INTEL]);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_primary_probe_ranks_cross_backend_and_short_circuits_discrete_vulkan() {
+        let mut dx12_called = false;
+        let (inst, res) = probe_primary_pair(
+            || ("vk", Ok((RANK_DISCRETE, "RTX"))),
+            || {
+                dx12_called = true;
+                ("dx12", Ok((RANK_DISCRETE, "RTX DX12")))
+            },
+            |a| a.0,
+        );
+        assert!(
+            !dx12_called,
+            "DX12 must not be probed when Vulkan has a discrete GPU"
+        );
+        assert_eq!(inst, "vk");
+        assert_eq!(res, Ok((RANK_DISCRETE, "RTX")));
+
+        // Integrated Vulkan probes DX12 and yields to a discrete DX12 GPU.
+        let (inst, res) = probe_primary_pair(
+            || ("vk", Ok((3, "Intel iGPU"))),
+            || ("dx12", Ok((RANK_DISCRETE, "Discrete DX12"))),
+            |a| a.0,
+        );
+        assert_eq!(inst, "dx12");
+        assert_eq!(res, Ok((RANK_DISCRETE, "Discrete DX12")));
+
+        // Equal non-discrete rank stays with Vulkan.
+        let (inst, res) = probe_primary_pair(
+            || ("vk", Ok((3, "Intel iGPU"))),
+            || ("dx12", Ok((3, "Intel iGPU DX12"))),
+            |a| a.0,
+        );
+        assert_eq!(inst, "vk");
+        assert_eq!(res, Ok((3, "Intel iGPU")));
+
+        // Virtual/Other Vulkan yields to an integrated DX12 GPU.
+        let (inst, res) = probe_primary_pair(
+            || ("vk", Ok((2, "Virtual Vulkan"))),
+            || ("dx12", Ok((3, "Intel iGPU DX12"))),
+            |a| a.0,
+        );
+        assert_eq!(inst, "dx12");
+        assert_eq!(res, Ok((3, "Intel iGPU DX12")));
+
+        // Software Vulkan falls through to hardware DX12.
+        let (inst, res) = probe_primary_pair(
+            || ("vk", Ok((0, "SwiftShader"))),
+            || ("dx12", Ok((3, "Intel DX12"))),
+            |a| a.0,
+        );
+        assert_eq!(inst, "dx12");
+        assert_eq!(res, Ok((3, "Intel DX12")));
+
+        // Failed Vulkan falls through to DX12 (hardware or software).
+        let (inst, res) = probe_primary_pair(
+            || ("vk", Err("no vk".to_owned())),
+            || ("dx12", Ok((0, "WARP"))),
+            |a| a.0,
+        );
+        assert_eq!(inst, "dx12");
+        assert_eq!(res, Ok((0, "WARP")));
+
+        // Both software prefers Vulkan, matching Backends::PRIMARY order.
+        let (inst, res) = probe_primary_pair(
+            || ("vk", Ok((0, "SwiftShader"))),
+            || ("dx12", Ok((0, "WARP"))),
+            |a| a.0,
+        );
+        assert_eq!(inst, "vk");
+        assert_eq!(res, Ok((0, "SwiftShader")));
+
+        // Both failed reports both errors.
+        let (_, res) = probe_primary_pair::<&str, (u8, &str)>(
+            || ("vk", Err("no vk".to_owned())),
+            || ("dx12", Err("no dx12".to_owned())),
+            |a| a.0,
+        );
+        assert_eq!(res, Err("no vk; on DX12: no dx12".to_owned()));
+
+        // Verify adapter_rank ordering and software rasterizer demotion across all platforms.
+        assert_eq!(
+            adapter_rank(&info(
+                "RTX",
+                wgpu::DeviceType::DiscreteGpu,
+                wgpu::Backend::Vulkan
+            )),
+            RANK_DISCRETE
+        );
+        assert_eq!(
+            adapter_rank(&info(
+                "Intel",
+                wgpu::DeviceType::IntegratedGpu,
+                wgpu::Backend::Vulkan
+            )),
+            3
+        );
+        assert_eq!(
+            adapter_rank(&info(
+                "Other",
+                wgpu::DeviceType::Other,
+                wgpu::Backend::Vulkan
+            )),
+            2
+        );
+        assert_eq!(
+            adapter_rank(&info(
+                "Virt",
+                wgpu::DeviceType::VirtualGpu,
+                wgpu::Backend::Vulkan
+            )),
+            1
+        );
+        assert_eq!(
+            adapter_rank(&info("CPU", wgpu::DeviceType::Cpu, wgpu::Backend::Vulkan)),
+            0
+        );
+        assert_eq!(
+            adapter_rank(&info(
+                "Microsoft Basic Render Driver",
+                wgpu::DeviceType::DiscreteGpu,
+                wgpu::Backend::Dx12
+            )),
+            0
+        );
     }
 }

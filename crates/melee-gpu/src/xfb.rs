@@ -183,6 +183,8 @@ struct EncodeParams {
     w_prev: u32,
     w_mid: u32,
     w_next: u32,
+    flags: u32,
+    pad: [u32; 3],
     lut: [[u32; 4]; 64],
 }
 
@@ -191,9 +193,11 @@ struct EncodeParams {
 struct DecodeParams {
     width: u32,
     out_height: u32,
-    pad: [u32; 2],
+    zero_mask: u32,
+    pad1: u32,
     y: [[f32; 4]; 64],
     rv: [[f32; 4]; 64],
+    gu: [[f32; 4]; 64],
     gv: [[f32; 4]; 64],
     bu: [[f32; 4]; 64],
 }
@@ -211,9 +215,11 @@ impl DecodeParams {
         Self {
             width,
             out_height,
-            pad: [0; 2],
+            zero_mask: 0,
+            pad1: 0,
             y: table(1.164, 16),
             rv: table(1.596, 128),
+            gu: table(0.392, 128),
             gv: table(0.813, 128),
             bu: table(2.017, 128),
         }
@@ -243,7 +249,6 @@ impl Pipelines {
                 uniform_entry(1),
                 uniform_entry(2),
                 storage_entry(3),
-                storage_entry(4),
             ],
         });
         let output_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -322,8 +327,6 @@ pub(crate) struct GpuXfb {
     efb_view: wgpu::TextureView,
     encode_params: wgpu::Buffer,
     decode_params: wgpu::Buffer,
-    /// Green's luma term less its U term, as `copy` rounds them, by luma * 256 + U.
-    g_yu: wgpu::Buffer,
     /// Row-mapping storage buffer (`out_height` entries) and the key it currently holds.
     rows_buffer: Option<wgpu::Buffer>,
     rows_key: Option<(u32, u32, u32)>,
@@ -387,22 +390,7 @@ fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::Bi
 }
 
 impl GpuXfb {
-    pub fn new(
-        device: &wgpu::Device,
-        queue: &crate::submit::Ordered,
-        efb: &wgpu::TextureView,
-        pipelines: Pipelines,
-    ) -> Self {
-        let g_yu: Vec<f32> = (0..256 * 256)
-            .map(|i| 1.164 * ((i >> 8) - 16) as f32 - 0.392 * ((i & 255) - 128) as f32)
-            .collect();
-        let g_yu_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("xfb green"),
-            size: (g_yu.len() * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&g_yu_buffer, 0, bytemuck::cast_slice(&g_yu));
+    pub fn new(device: &wgpu::Device, efb: &wgpu::TextureView, pipelines: Pipelines) -> Self {
         let buffer = |size: usize| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("xfb"),
@@ -418,7 +406,6 @@ impl GpuXfb {
             efb_view: efb.clone(),
             encode_params,
             decode_params,
-            g_yu: g_yu_buffer,
             rows_buffer: None,
             rows_key: None,
             inputs_group: None,
@@ -485,6 +472,13 @@ impl GpuXfb {
             gamma: gamma.to_bits(),
         };
         if self.encode_key != Some(encode_key) {
+            let mut flags = 0u32;
+            if gamma == 1.0 {
+                flags |= 1;
+            }
+            if encode_key.w_prev == 0 && encode_key.w_next == 0 && encode_key.w_mid == 64 {
+                flags |= 2;
+            }
             let encode = EncodeParams {
                 left: encode_key.left,
                 top: encode_key.top,
@@ -494,6 +488,8 @@ impl GpuXfb {
                 w_prev: encode_key.w_prev,
                 w_mid: encode_key.w_mid,
                 w_next: encode_key.w_next,
+                flags,
+                pad: [0; 3],
                 lut: gamma_lut(gamma),
             };
             queue.write_buffer(&self.encode_params, 0, bytemuck::bytes_of(&encode));
@@ -633,10 +629,6 @@ impl GpuXfb {
                         binding: 3,
                         resource: rows_buffer.as_entire_binding(),
                     },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: self.g_yu.as_entire_binding(),
-                    },
                 ],
             })
         });
@@ -667,6 +659,11 @@ mod tests {
         let fast = gamma_lut(1.0);
         for c in 0..256 {
             let pow = u32::from(((c as f32 / 255.0).powf(1.0) * 255.0).clamp(0.0, 255.0) as u8);
+            assert_eq!(
+                fast[c / 4][c % 4],
+                c as u32,
+                "gamma 1.0 must be identity at byte {c}"
+            );
             assert_eq!(fast[c / 4][c % 4], pow, "mismatch at byte {c}");
         }
     }
@@ -1087,5 +1084,124 @@ mod tests {
             rolling.pop_front();
         }
         assert_eq!(r.gpu_xfb.as_ref().unwrap().shown.len(), 4);
+    }
+
+    #[test]
+    fn decode_green_matches_legacy_table_for_all_yuv_triples() {
+        let d = DecodeParams::new(64, 48);
+        let at = |t: &[[f32; 4]; 64], i: usize| t[i >> 2][i & 3];
+        for luma in 0..256usize {
+            let y = at(&d.y, luma);
+            for u in 0..256usize {
+                let legacy_gyu =
+                    1.164 * (luma as i32 - 16) as f32 - 0.392 * (u as i32 - 128) as f32;
+                let gyu = y - at(&d.gu, u);
+                assert_eq!(
+                    gyu.to_bits(),
+                    legacy_gyu.to_bits(),
+                    "g_yu bit mismatch at luma={luma}, u={u}"
+                );
+            }
+        }
+        // Rounding-sensitive vector: flat RGB (33, 7, 59) must decode green to 6 under CPU order
+        // `(y - gu) - gv`, whereas reassociated `y - (gu + gv)` rounds to 7.
+        let yuv = to_yuv(33, 7, 59);
+        let luma = usize::from(yuv.y.wrapping_add(16));
+        let u = usize::from((128i32 + i32::from(yuv.u)) as u8);
+        let v = usize::from((128i32 + i32::from(yuv.v)) as u8);
+        let y = at(&d.y, luma);
+        let gu = at(&d.gu, u);
+        let gv = at(&d.gv, v);
+        let g_exact = ((y - gu) - gv) as i32;
+        let g_reassoc = (y - (gu + gv)) as i32;
+        assert_eq!(g_exact, 6);
+        assert_eq!(g_reassoc, 7);
+    }
+
+    #[test]
+    fn gpu_xfb_matches_cpu_across_odd_widths_workgroup_edges_and_identity_filter() {
+        let Some(mut r) = crate::testing::renderer() else {
+            return;
+        };
+        r.xfb_on_gpu = true;
+        r.xfb_readback = true;
+        let (ew, eh) = (crate::EFB_WIDTH, crate::EFB_HEIGHT);
+        let mut efb = vec![0u8; (ew * eh * 4) as usize];
+        for y in 0..eh {
+            for x in 0..ew {
+                let i = ((y * ew + x) * 4) as usize;
+                efb[i] = ((x * 17 + y * 31) & 0xFF) as u8;
+                efb[i + 1] = ((x * 53 + y * 13) & 0xFF) as u8;
+                efb[i + 2] = ((x * 7 + y * 89) & 0xFF) as u8;
+                efb[i + 3] = 255;
+            }
+        }
+        // Fill a rounding-sensitive flat patch of RGB (33, 7, 59) at rows 26..30 where CPU order
+        // `(y - gu) - gv` decodes green to 6, while reassociated `y - (gu + gv)` would decode 7.
+        for y in 26..30 {
+            for x in 0..32 {
+                let i = ((y * ew + x) * 4) as usize;
+                efb[i] = 33;
+                efb[i + 1] = 7;
+                efb[i + 2] = 59;
+                efb[i + 3] = 255;
+            }
+        }
+        r.queue.raw().write_texture(
+            r.efb.as_image_copy(),
+            &efb,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(ew * 4),
+                rows_per_image: Some(eh),
+            },
+            wgpu::Extent3d {
+                width: ew,
+                height: eh,
+                depth_or_array_layers: 1,
+            },
+        );
+        r.make_xfb();
+
+        // Identity filter (w_prev=0, w_mid=64, w_next=0): w[2]=22, w[3]=22, w[4]=20.
+        let mut s_ident = State::new();
+        s_ident.bp[0x53] = (22 << 12) | (22 << 18);
+        s_ident.bp[0x54] = 20;
+        s_ident.bp[0x4E] = 256;
+        let v_ident = (1 << 14) | (0x52 << 24);
+        let v_gamma = (1 << 14) | (1 << 7) | (0x52 << 24); // gamma 1.7
+
+        // Exercise width 1, odd width across 2 workgroups (63), odd width across 3 workgroups (73),
+        // and the rounding-sensitive (33, 7, 59) patch (asserting green == 6, not reassociated 7).
+        for rect in [
+            [0, 0, 1, 9],
+            [3, 2, 66, 19],
+            [5, 4, 78, 25],
+            [0, 26, 32, 30],
+        ] {
+            for (label, v) in [("gamma=1.0", v_ident), ("gamma=1.7", v_gamma)] {
+                let (t, _, w, h) = r.gpu_xfb.as_mut().unwrap().copy(
+                    &r.device,
+                    &r.queue,
+                    &s_ident,
+                    v,
+                    rect,
+                    (1, ew),
+                    None,
+                );
+                let got = r.read_texture(&t, w, h);
+                let expected = copy(&s_ident, v, &efb, rect);
+                assert_eq!(
+                    got, expected.rgba,
+                    "GPU XFB mismatch for rect={rect:?} ({label})"
+                );
+                if rect == [0, 26, 32, 30] && label == "gamma=1.0" {
+                    assert_eq!(
+                        got[1], 6,
+                        "rounding-sensitive green must decode to 6 (not reassociated 7)"
+                    );
+                }
+            }
+        }
     }
 }

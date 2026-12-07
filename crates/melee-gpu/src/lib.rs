@@ -893,7 +893,7 @@ impl Renderer {
         if self.gpu_xfb.is_none() {
             let start = std::time::Instant::now();
             let pipelines = self.xfb_pipelines();
-            let x = xfb::GpuXfb::new(&self.device, &self.queue, &self.efb_view, pipelines);
+            let x = xfb::GpuXfb::new(&self.device, &self.efb_view, pipelines);
             self.gpu_xfb = Some(x);
             made::add(made::What::Setup, start);
         }
@@ -1024,7 +1024,7 @@ impl Renderer {
                 .expect("the XFB copy")
                 .pipelines
                 .clone();
-            let x = xfb::GpuXfb::new(&self.device, &self.queue, &self.efb_view, p);
+            let x = xfb::GpuXfb::new(&self.device, &self.efb_view, p);
             self.gpu_xfb = Some(x);
         }
     }

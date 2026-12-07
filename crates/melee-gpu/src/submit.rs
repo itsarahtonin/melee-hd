@@ -36,6 +36,32 @@ impl Data {
     }
 }
 
+/// Maximum number of adjacent `Op::Submit` encoders coalesced into one `queue.submit` call,
+/// bounding submission latency and keeping each finish/submit watchdog scope short.
+const MAX_SUBMIT_BATCH: usize = 8;
+
+/// Collects up to `max_batch` consecutive submit items into caller-owned `out` (reused across
+/// iterations to avoid per-submit heap allocations), stopping at the first non-submit item
+/// (`Err(other)`) and returning it untouched as `pending`.
+fn take_submit_batch<T, O>(
+    first: T,
+    max_batch: usize,
+    out: &mut Vec<T>,
+    mut next_op: impl FnMut() -> Option<Result<T, O>>,
+) -> Option<O> {
+    let cap = max_batch.max(1);
+    out.clear();
+    out.push(first);
+    while out.len() < cap {
+        match next_op() {
+            Some(Ok(item)) => out.push(item),
+            Some(Err(other)) => return Some(other),
+            None => break,
+        }
+    }
+    None
+}
+
 enum Op {
     Write(wgpu::Buffer, u64, Data),
     Submit(wgpu::CommandEncoder),
@@ -118,7 +144,17 @@ impl Ordered {
                 let add = |k: usize, t: std::time::Instant| {
                     spent[k].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 };
-                while let Ok(op) = rx.recv() {
+                let mut pending: Option<Op> = None;
+                let mut encoders: Vec<wgpu::CommandEncoder> = Vec::with_capacity(MAX_SUBMIT_BATCH);
+                let mut batch: Vec<wgpu::CommandBuffer> = Vec::with_capacity(MAX_SUBMIT_BATCH);
+                loop {
+                    let op = match pending.take() {
+                        Some(op) => op,
+                        None => match rx.recv() {
+                            Ok(op) => op,
+                            Err(_) => break,
+                        },
+                    };
                     let t = std::time::Instant::now();
                     match op {
                         Op::Write(buffer, offset, data) => {
@@ -140,11 +176,29 @@ impl Ordered {
                             }
                         }
                         Op::Submit(encoder) => {
-                            let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
-                            let commands = encoder.finish();
+                            // Coalesce up to `MAX_SUBMIT_BATCH` adjacent submissions with no
+                            // intervening buffer write or sync fence into a single `queue.submit`,
+                            // giving each encoder finish and the final submit its own watchdog
+                            // guard so healthy batches cannot trip the hang detector.
+                            pending =
+                                take_submit_batch(encoder, MAX_SUBMIT_BATCH, &mut encoders, || {
+                                    match rx.try_recv() {
+                                        Ok(Op::Submit(e)) => Some(Ok(e)),
+                                        Ok(other) => Some(Err(other)),
+                                        Err(_) => None,
+                                    }
+                                });
+                            batch.clear();
+                            for enc in encoders.drain(..) {
+                                let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
+                                batch.push(enc.finish());
+                            }
                             add(1, t);
                             let t = std::time::Instant::now();
-                            queue.submit([commands]);
+                            {
+                                let _g = crate::lost::guard(crate::lost::Op::QueueSubmit);
+                                queue.submit(batch.drain(..));
+                            }
                             add(2, t);
                         }
                         Op::Sync(done) => {
@@ -392,5 +446,142 @@ mod tests {
             bytes.capacity()
         );
         ordered.drain();
+    }
+
+    #[test]
+    fn coalesced_submits_preserve_order_and_respect_write_barriers() {
+        let Some((device, queue)) = crate::testing::device(crate::testing::FeatureSet::Plain)
+        else {
+            return;
+        };
+        let mut ordered = Ordered::new(queue);
+        ordered.start();
+        let buffer = |usage, size| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let src = buffer(
+            wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            256,
+        );
+        let mid = buffer(
+            wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            256,
+        );
+        let dst = buffer(
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            512,
+        );
+
+        // Two adjacent submits (src -> mid, then mid -> dst[0..256]) must run in exact order
+        // even when coalesced into one `queue.submit`, and the subsequent write(2) + submit
+        // into dst[256..512] must not overtake the earlier coalesced batch.
+        ordered.write_buffer(&src, 0, &[1u8; 256]);
+        let mut e1 = device.create_command_encoder(&Default::default());
+        e1.copy_buffer_to_buffer(&src, 0, &mid, 0, 256);
+        let mut e2 = device.create_command_encoder(&Default::default());
+        e2.copy_buffer_to_buffer(&mid, 0, &dst, 0, 256);
+        ordered.submit(e1);
+        ordered.submit(e2);
+        ordered.write_buffer(&src, 0, &[2u8; 256]);
+        let mut e3 = device.create_command_encoder(&Default::default());
+        e3.copy_buffer_to_buffer(&src, 0, &dst, 256, 256);
+        ordered.submit(e3);
+        ordered.drain();
+
+        let slice = dst.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("GPU readback");
+        let data = slice.get_mapped_range().expect("mapped");
+        assert!(data[..256].iter().all(|&b| b == 1), "first batch corrupted");
+        assert!(
+            data[256..].iter().all(|&b| b == 2),
+            "second batch corrupted"
+        );
+    }
+
+    #[test]
+    fn take_submit_batch_coalesces_respects_boundaries_and_caps_size() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Item {
+            Submit(u32),
+            Write(&'static str),
+            Sync,
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        for item in [
+            Item::Submit(1),
+            Item::Submit(2),
+            Item::Submit(3),
+            Item::Write("w1"),
+            Item::Submit(4),
+            Item::Sync,
+            Item::Submit(5),
+        ] {
+            tx.send(item).unwrap();
+        }
+        drop(tx);
+
+        let mut buf = Vec::with_capacity(super::MAX_SUBMIT_BATCH);
+        let drain_one =
+            |first: u32, rx: &std::sync::mpsc::Receiver<Item>, max: usize, out: &mut Vec<u32>| {
+                super::take_submit_batch(first, max, out, || match rx.try_recv() {
+                    Ok(Item::Submit(n)) => Some(Ok(n)),
+                    Ok(other) => Some(Err(other)),
+                    Err(_) => None,
+                })
+            };
+
+        // First 3 submits coalesce into one batch, stopping cleanly before Write("w1").
+        let Item::Submit(first) = rx.recv().unwrap() else {
+            panic!("expected Submit(1)");
+        };
+        let p1 = drain_one(first, &rx, super::MAX_SUBMIT_BATCH, &mut buf);
+        assert_eq!(buf, vec![1, 2, 3]);
+        assert_eq!(p1, Some(Item::Write("w1")));
+
+        // Next submit stops cleanly before Sync without absorbing Submit(5).
+        let Item::Submit(next) = rx.recv().unwrap() else {
+            panic!("expected Submit(4)");
+        };
+        let p2 = drain_one(next, &rx, super::MAX_SUBMIT_BATCH, &mut buf);
+        assert_eq!(buf, vec![4]);
+        assert_eq!(p2, Some(Item::Sync));
+
+        // Final submit after Sync forms its own batch.
+        let Item::Submit(last) = rx.recv().unwrap() else {
+            panic!("expected Submit(5)");
+        };
+        let p3 = drain_one(last, &rx, super::MAX_SUBMIT_BATCH, &mut buf);
+        assert_eq!(buf, vec![5]);
+        assert_eq!(p3, None);
+
+        // Consecutive submits exceeding MAX_SUBMIT_BATCH split cleanly at the cap.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        for n in 1..=12u32 {
+            tx2.send(Item::Submit(n)).unwrap();
+        }
+        drop(tx2);
+        let Item::Submit(s1) = rx2.recv().unwrap() else {
+            panic!("expected Submit(1)");
+        };
+        let cp1 = drain_one(s1, &rx2, super::MAX_SUBMIT_BATCH, &mut buf);
+        assert_eq!(buf, (1..=8).collect::<Vec<_>>());
+        assert_eq!(cp1, None);
+        let Item::Submit(s9) = rx2.recv().unwrap() else {
+            panic!("expected Submit(9)");
+        };
+        let cp2 = drain_one(s9, &rx2, super::MAX_SUBMIT_BATCH, &mut buf);
+        assert_eq!(buf, (9..=12).collect::<Vec<_>>());
+        assert_eq!(cp2, None);
+        // Reusing `buf` across all batches never grew beyond `MAX_SUBMIT_BATCH`.
+        assert_eq!(buf.capacity(), super::MAX_SUBMIT_BATCH);
     }
 }
