@@ -592,19 +592,32 @@ mod tests {
             use std::ffi::OsStr;
             use std::os::unix::ffi::OsStrExt;
             let repl_out = dir.join("a\u{FFFD}b.pack");
-            let invalid_utf8_sibling = dir.join(OsStr::from_bytes(b"a\xFFb.pack.tmp-42-0"));
+            let invalid_name = OsStr::from_bytes(b"a\xFFb.pack.tmp-42-0");
+            assert!(
+                !is_abandoned_stage_name(&repl_out, invalid_name),
+                "invalid UTF-8 sibling must not alias a U+FFFD stem"
+            );
+            assert!(is_abandoned_stage_name(
+                &repl_out,
+                OsStr::new("a\u{FFFD}b.pack.tmp-42-0")
+            ));
+            let invalid_utf8_sibling = dir.join(invalid_name);
             let valid_repl_stage = dir.join("a\u{FFFD}b.pack.tmp-42-0");
-            std::fs::write(&invalid_utf8_sibling, b"keep").unwrap();
+            // APFS rejects non-UTF-8 filenames with EILSEQ; run the filesystem check when the
+            // underlying filesystem permits arbitrary byte filenames (e.g. Linux ext4/tmpfs).
+            let created_invalid = std::fs::write(&invalid_utf8_sibling, b"keep").is_ok();
             std::fs::write(&valid_repl_stage, b"sweep").unwrap();
             sweep_abandoned_stages(&repl_out);
             assert!(
                 !valid_repl_stage.exists(),
                 "exact U+FFFD stage must be swept"
             );
-            assert!(
-                invalid_utf8_sibling.exists(),
-                "invalid UTF-8 sibling must not alias a U+FFFD stem"
-            );
+            if created_invalid {
+                assert!(
+                    invalid_utf8_sibling.exists(),
+                    "invalid UTF-8 sibling must not alias a U+FFFD stem"
+                );
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
