@@ -832,7 +832,7 @@ impl Sink for Threaded {
                     .collect();
                 for (other, covered, entry) in overlaps {
                     self.gpu_copies.remove(&other);
-                    if !covered {
+                    if !covered && other != address {
                         self.on_cpu.insert(other, entry);
                     }
                 }

@@ -976,7 +976,10 @@ impl Renderer {
                 if covered {
                     self.gpu_copies.remove(&other);
                 } else {
-                    self.materialize(other);
+                    // Preserving uncovered tail bytes of an older copy at this same base address
+                    // (e.g. Stadium narrowing its feed copy on widescreen) must not demote future
+                    // copies at `address` onto the synchronous CPU readback path.
+                    self.materialize_entry(other, other != address);
                 }
             }
         }
@@ -1133,12 +1136,20 @@ impl Renderer {
     /// Reads a copy kept on the GPU back and keeps its bytes as the encoder would have written
     /// them to memory, for a texture that samples it in another format or size.
     pub(crate) fn materialize(&mut self, address: u32) {
+        self.materialize_entry(address, true);
+    }
+
+    /// Reads a GPU-resident copy back into `self.copies`, optionally marking `address` in
+    /// `self.on_cpu` so future copies at that address encode directly on the CPU.
+    pub(crate) fn materialize_entry(&mut self, address: u32, demote: bool) {
         let Some(c) = self.gpu_copies.remove(&address) else {
             return;
         };
-        // Its later copies go to memory too, rather than back and forth.
         let (start, end) = c.footprint.span();
-        self.on_cpu.insert(address, (c.footprint, c.copy));
+        if demote {
+            // Its later copies go to memory too, rather than back and forth.
+            self.on_cpu.insert(address, (c.footprint, c.copy));
+        }
         self.materials.forget(start, end);
         let Some(texels) = self.read_copy_texels(&c) else {
             return;
@@ -1175,6 +1186,40 @@ impl Renderer {
         self.copies
             .retain(|(a, b, copy)| !gone.takes(*a, a.saturating_add(b.len() as u32), *copy));
         self.hashes.clear();
+    }
+
+    /// Marks GPU-resident EFB copies sampled by `state` as used in the current frame so early-out
+    /// draws (zero scissor, full culling, empty geometry, or draw limit) keep `gpu_copies`
+    /// expiration in lockstep with `Threaded::send_textures`.
+    pub(crate) fn touch_sampled_gpu_copies(&mut self, state: &State) {
+        if self.gpu_copies.map.is_empty() {
+            return;
+        }
+        let mut seen = 0u8;
+        for map in crate::pipeline::texture_maps(state) {
+            let bit = 1u8 << map;
+            if seen & bit != 0 {
+                continue;
+            }
+            seen |= bit;
+            let image = sampled_image(state, map);
+            if let Some(c) = self.gpu_copies.map.get(&image.address)
+                && c.footprint.is_packed()
+                && (c.format, c.width, c.height, image.levels)
+                    == (image.format, image.width, image.height, 1)
+            {
+                if let Some(id) = c.id
+                    && let Some(e) = self.textures.get_mut(id as usize).and_then(Option::as_mut)
+                {
+                    e.last_used = self.frame;
+                }
+                if let Some((s, _)) = c.scaled
+                    && let Some(e) = self.textures.get_mut(s as usize).and_then(Option::as_mut)
+                {
+                    e.last_used = self.frame;
+                }
+            }
+        }
     }
 
     /// Drops textures unused for a while ([`to_evict`]).

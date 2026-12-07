@@ -696,9 +696,13 @@ impl Renderer {
         });
         let time = self.pass_time(gpu_time::Stage::Scene);
         let frame = self.frame;
+        let mut last_textures = None;
         for c in &self.commands {
-            if let Some(entry) = self.bind_groups.get_mut(&c.textures) {
-                entry.1 = frame;
+            if last_textures != Some(c.textures) {
+                if let Some(entry) = self.bind_groups.get_mut(&c.textures) {
+                    entry.1 = frame;
+                }
+                last_textures = Some(c.textures);
             }
         }
         let vbytes_len = (self.vertices.len() * 4) as u64;
@@ -920,6 +924,8 @@ impl Renderer {
         self.draws_this_frame += 1;
         if let Some(d) = d {
             self.draw_outs(state, primitive, built, d, mem);
+        } else {
+            self.touch_sampled_gpu_copies(state);
         }
         if let (Some(p), Some(t)) = (&mut self.profile, t) {
             p.draw += t.elapsed();
@@ -929,6 +935,7 @@ impl Renderer {
     pub(crate) fn draw_timed(&mut self, state: &State, draw: &Draw<'_>, mem: &dyn Memory) {
         self.draws_this_frame += 1;
         if self.draw_limit.is_some_and(|n| self.draws_this_frame > n) {
+            self.touch_sampled_gpu_copies(state);
             return;
         }
         // The draw's vertices, decoded, transformed and built, in buffers kept from draw to draw.
@@ -941,6 +948,8 @@ impl Renderer {
         }
         if let Some(d) = &d {
             self.draw_outs(state, draw.primitive, &built, d, mem);
+        } else {
+            self.touch_sampled_gpu_copies(state);
         }
         self.built = built;
     }
@@ -968,6 +977,8 @@ impl Renderer {
         }
         if let Some(d) = &d {
             self.draw_outs(state, 0x90, &built, d, mem);
+        } else {
+            self.touch_sampled_gpu_copies(state);
         }
         self.built = built;
     }
@@ -990,16 +1001,19 @@ impl Renderer {
         let t = self.profile.is_some().then(std::time::Instant::now);
         self.draws_this_frame += 1;
         if self.draw_limit.is_some_and(|n| self.draws_this_frame > n) {
+            self.touch_sampled_gpu_copies(state);
             return;
         }
         let vp = Viewport::of(&state.xf);
         let (scissor, off) = Self::scissor(state, &vp);
         if scissor[2] == 0 || scissor[3] == 0 || mesh.is_empty() {
+            self.touch_sampled_gpu_copies(state);
             return;
         }
         let cull = gpu_mesh::cull_mode(state);
         let triangles_only = mesh.runs.iter().all(|r| r.0 == mesh::Kind::Triangles);
         if cull == 3 && triangles_only {
+            self.touch_sampled_gpu_copies(state);
             return;
         }
         if let Some((what, n)) = mesh.note(state) {
@@ -1137,6 +1151,7 @@ impl Renderer {
         self.scratch.normals = *normals;
         if self.draw_limit.is_some_and(|n| self.draws_this_frame > n) {
             mesh.leave_normals(&mut self.scratch.normals);
+            self.touch_sampled_gpu_copies(state);
             return;
         }
         let vp = Viewport::of(&state.xf);
@@ -1145,6 +1160,7 @@ impl Renderer {
         let triangles_only = mesh.runs.iter().all(|r| r.0 == mesh::Kind::Triangles);
         if scissor[2] == 0 || scissor[3] == 0 || mesh.is_empty() || cull == 3 && triangles_only {
             mesh.leave_normals(&mut self.scratch.normals);
+            self.touch_sampled_gpu_copies(state);
             return;
         }
         if let Some((what, n)) = mesh.note(state) {
@@ -1163,6 +1179,7 @@ impl Renderer {
         }
         let Some(d) = d else {
             self.built = built;
+            self.touch_sampled_gpu_copies(state);
             return;
         };
         let tg = d.texgens;
@@ -1213,6 +1230,7 @@ impl Renderer {
             let front_cw = vp.wd < 0.0;
             let mut from = d.indices.start;
             let runs = std::mem::take(&mut self.scratch.runs);
+            let mut drew = false;
             for &(triangles, end) in &runs {
                 let mut cur = from;
                 from = end;
@@ -1246,8 +1264,12 @@ impl Renderer {
                     };
                     self.push_state(state, tg, scissor, &[g], mem);
                     self.flush_unresolved();
+                    drew = true;
                     cur = chunk_end;
                 }
+            }
+            if !drew {
+                self.touch_sampled_gpu_copies(state);
             }
             self.scratch.runs = runs;
             self.built = built;
@@ -1297,6 +1319,8 @@ impl Renderer {
         self.built = built;
         if !geometry.is_empty() {
             self.push_state(state, tg, scissor, &geometry, mem);
+        } else {
+            self.touch_sampled_gpu_copies(state);
         }
         self.mesh_geometry = geometry;
     }
@@ -1346,6 +1370,7 @@ impl Renderer {
             trace_draw(state, primitive, d.vertices, count, scissor, o, *s, mem);
         }
         if count == 0 {
+            self.touch_sampled_gpu_copies(state);
             return;
         }
         let base_geometry = if self.gpu_transforms {

@@ -321,3 +321,84 @@ fn threaded_held_memory_respects_budget_and_evicts_oldest() {
     t.send_now();
     let _ = t.into_renderer();
 }
+
+/// Early-out draws (such as empty scissor) that sample a live GPU-resident EFB copy must refresh
+/// `Renderer::gpu_copies`'s `last_used` in lockstep with `Threaded::send_textures` so the copy is
+/// not evicted on the render thread while the game thread still assumes it is resident.
+#[test]
+fn early_out_draw_keeps_gpu_copy_alive_in_lockstep_with_threaded() {
+    use melee_gx::texture::{SETIMAGE0, SETIMAGE3, reg};
+
+    let Some(r) = crate::testing::renderer() else {
+        return;
+    };
+    let mut t = Threaded::spawn_synced(r);
+    let ram = Ram(RefCell::new(vec![0x33; 0x20_0000]));
+    let addr = 0x0004_0000;
+    let (mut s, copy_v) = copy_state(4, 16, 16, addr, 4 * 32);
+    t.copy(&s, copy_v, &ram);
+
+    s.bp[0x20] = (100 << 12) | 100; // scissor top-left > bottom-right -> empty scissor
+    s.bp[0x21] = (50 << 12) | 50;
+    s.bp[0x28] = 1 << 6; // TREF0: enable map 0 on stage 0
+    s.bp[reg(SETIMAGE0, 0)] = 15 | (15 << 10) | (4 << 20);
+    s.bp[reg(SETIMAGE3, 0)] = addr >> 5;
+    s.track_changes();
+
+    let empty_draw = melee_gx::Draw {
+        primitive: 0x90,
+        vat: 0,
+        count: 0,
+        layout: &[],
+        data: &[],
+        fetched: false,
+    };
+
+    // Advance past `COPY_KEPT_FOR` (120) frames while only early-out draws sample the copy.
+    for _ in 0..130 {
+        t.draw(&s, &empty_draw, &ram);
+        t.copy(&s, 1 << 14 | 0x52 << 24, &ram);
+    }
+
+    let r = t.into_renderer();
+    assert!(
+        r.gpu_copies.get(&addr).is_some(),
+        "early-out draws sampling a GPU copy must prevent render-thread eviction while Threaded tracks it"
+    );
+}
+
+/// Narrowing a GPU-resident EFB copy at the same base address (such as Pokemon Stadium changing
+/// aspect ratio) preserves uncovered tail rows in `copies` without demoting `address` into
+/// `on_cpu`, so subsequent refreshes at that address stay on the fast GPU-copy path.
+#[test]
+fn narrowing_gpu_copy_at_same_address_keeps_address_on_gpu() {
+    let Some(mut r) = crate::testing::renderer() else {
+        return;
+    };
+    r.pending_clear = PendingClear {
+        color: Some([0x18, 0x60, 0xB0, 0xFF]),
+        depth: Some(0x80_0000),
+    };
+    let mut t = Threaded::spawn_synced(r);
+    let ram = Ram(RefCell::new(vec![0x44; 0x20_0000]));
+    let addr = 0x0004_0000;
+    // Initial wider 32x16 RGB565 GPU copy at `addr`.
+    let (wide_s, wide_v) = copy_state(4, 32, 16, addr, 8 * 32);
+    t.copy(&wide_s, wide_v, &ram);
+    // Narrower 16x16 RGB565 GPU copy at the same `addr`, followed by a second refresh.
+    let (narrow_s, narrow_v) = copy_state(4, 16, 16, addr, 4 * 32);
+    t.copy(&narrow_s, narrow_v, &ram);
+    t.copy(&narrow_s, narrow_v, &ram);
+    let (end_s, _) = copy_state(4, 16, 16, 0, 4 * 32);
+    t.copy(&end_s, 1 << 14 | 0x52 << 24, &ram);
+
+    let r = t.into_renderer();
+    assert!(
+        !r.on_cpu.contains_key(&addr),
+        "narrowing a GPU copy at the same base address must not demote it to on_cpu"
+    );
+    assert!(
+        r.gpu_copies.get(&addr).is_some(),
+        "narrowed copy at the same base address must remain GPU-resident"
+    );
+}

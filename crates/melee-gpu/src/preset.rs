@@ -267,16 +267,18 @@ fn scan_preset_file(
     }
     let text = read_text_file_capped(preset_path, MAX_PRESET_FILE_BYTES)?
         .ok_or_else(|| format!("{}: file not found", preset_path.display()))?;
+    let stripped = strip_block_comments(&text);
     preset_stack.push(key.clone());
     let base_dir = preset_path.parent().unwrap_or_else(|| Path::new("."));
-    for raw_line in text.lines() {
+    for raw_line in stripped.lines() {
         if cancelled.load(Ordering::Acquire) {
             return Err("cancelled".to_owned());
         }
         let trimmed = raw_line.trim_start();
-        if let Some(ref_rest) = trimmed.strip_prefix("#reference") {
-            let target = extract_path_token(ref_rest);
-            if let Some(rel) = target {
+        if let Some(ref_rest) = trimmed.strip_prefix("#reference")
+            && ref_rest.starts_with(char::is_whitespace)
+        {
+            if let Some(rel) = extract_reference_path(ref_rest) {
                 let ref_path = base_dir.join(rel);
                 // Librashader expands `$...$` preset path wildcards (e.g. `$PRESET$`,
                 // `$PRESET_DIR$`) before loading; skip preflight missing-file errors for wildcard
@@ -294,7 +296,17 @@ fn scan_preset_file(
             }
             continue;
         }
-        let line = trimmed.split('#').next().unwrap_or("").trim();
+        if trimmed.starts_with("//") || trimmed.starts_with('#') {
+            continue;
+        }
+        let line = trimmed
+            .split("//")
+            .next()
+            .unwrap_or("")
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim();
         let Some((key, val)) = line.split_once('=') else {
             continue;
         };
@@ -316,6 +328,74 @@ fn scan_preset_file(
     preset_stack.pop();
     scanned_presets.insert(key);
     Ok(())
+}
+
+/// Strips `/* ... */` block comments from `.slangp` presets while respecting quoted strings and
+/// single-line comments (`//` and non-`#reference` `#`), matching `librashader-presets`'s lexer.
+#[cfg(any(feature = "presets", test))]
+fn strip_block_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut in_quote = false;
+    while i < bytes.len() {
+        if in_quote {
+            let ch = text[i..].chars().next().unwrap();
+            if ch == '"' || ch == '\n' {
+                in_quote = false;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+        } else if bytes[i] == b'"' {
+            in_quote = true;
+            out.push('"');
+            i += 1;
+        } else if (bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/'))
+            || (bytes[i] == b'#'
+                && !text[i..]
+                    .strip_prefix("#reference")
+                    .is_some_and(|r| r.starts_with(char::is_whitespace)))
+        {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                let ch = text[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            out.push(' ');
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Extracts the target path from a `#reference <path>` directive, matching `librashader-presets`:
+/// quoted paths strip surrounding (or unbalanced) `"`, while unquoted paths keep the full trimmed
+/// rest of the line including spaces.
+#[cfg(any(feature = "presets", test))]
+fn extract_reference_path(rest: &str) -> Option<&str> {
+    let rest = rest.trim();
+    if let Some(after_quote) = rest.strip_prefix('"') {
+        after_quote.split('"').next().filter(|s| !s.is_empty())
+    } else if !rest.is_empty() {
+        Some(rest)
+    } else {
+        None
+    }
 }
 
 #[cfg(any(feature = "presets", test))]
@@ -1228,6 +1308,21 @@ mod tests {
         .unwrap();
         check_preset_includes(&wild_p, &cancelled)
             .expect("wildcard #reference must pass preflight");
+
+        // Block-commented `#reference` must be ignored, and unquoted `#reference` with spaces must
+        // resolve the full trimmed path matching `librashader-presets`.
+        let spaced_dir = dir.join("my presets");
+        std::fs::create_dir_all(&spaced_dir).unwrap();
+        let spaced_base = spaced_dir.join("base preset.slangp");
+        std::fs::write(&spaced_base, "shaders = 0\n").unwrap();
+        let spaced_p = dir.join("spaced.slangp");
+        std::fs::write(
+            &spaced_p,
+            "/*\n#reference \"missing_in_comment.slangp\"\n*/\n# /* not a block comment\n#reference my presets/base preset.slangp\n",
+        )
+        .unwrap();
+        check_preset_includes(&spaced_p, &cancelled)
+            .expect("commented and unquoted spaced #reference must pass preflight");
 
         // Pre-set cancellation returns immediately.
         let stop = AtomicBool::new(true);
