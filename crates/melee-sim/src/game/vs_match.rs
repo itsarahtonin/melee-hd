@@ -1484,7 +1484,7 @@ fn read_anim_file(
     (bytes.len() as u32).next_multiple_of(32)
 }
 
-#[derive(melee_derive::CloneFrom, Debug)]
+#[derive(melee_derive::CloneFrom, Debug, PartialEq, Eq)]
 struct CachedOpponents {
     characters: [i8; super::gm::opponents::LIST_LEN],
     costumes: [i8; super::gm::opponents::LIST_LEN],
@@ -1494,7 +1494,7 @@ struct CachedOpponents {
 /// The files a session's frontend read for opponents joining mid-match
 /// ([`load_joiner_files`]), outside the game's state: a tick played again after a rollback
 /// takes the same archives rather than reading them again.
-#[derive(melee_derive::CloneFrom, Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct JoinerFiles {
     /// Each file by name: its disc entry and size, and its archive or, for an animation file,
     /// its animations.
@@ -1504,7 +1504,27 @@ pub struct JoinerFiles {
     last_opponents: Option<CachedOpponents>,
 }
 
-#[derive(melee_derive::CloneFrom, Debug)]
+impl Clone for JoinerFiles {
+    fn clone(&self) -> Self {
+        Self {
+            files: self.files.clone(),
+            last_opponents: self.last_opponents.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        // Tuple `Clone` does not specialize `clone_from`, so cloning each `(String, ...)` entry
+        // unconditionally would allocate on every predicted-tick restore even when unchanged.
+        if self.files != source.files {
+            self.files.clone_from(&source.files);
+        }
+        if self.last_opponents != source.last_opponents {
+            self.last_opponents.clone_from(&source.last_opponents);
+        }
+    }
+}
+
+#[derive(melee_derive::CloneFrom, Debug, PartialEq, Eq)]
 pub enum JoinerFile {
     Archive(ArchiveId),
     Anims(Vec<(u32, ArchiveId)>),
