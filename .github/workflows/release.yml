@@ -23,8 +23,9 @@
 # The macOS job builds melee-hd.app for Apple Silicon and Intel in one bundle, signed ad hoc and
 # not notarized (milestone 7's design call 5), and keeps it as the run's artifact for testers
 # (melee-hd-macos-not-pgo), on a tag and by hand alike. It's never attached to a release: a
-# release's builds are profile-guided, and a macOS profile needs a Mac with the disc (design
-# call 6). Its job can only read the repository.
+# release's Apple Silicon PGO build (melee-hd-macos-arm64.zip) is trained on a Mac with the disc
+# (`cargo run --locked --release -p dist -- --app --pgo`) and uploaded by hand beside Windows
+# (design call 6, revised 2026-12-06). Its job can only read the repository.
 name: Release
 
 on:
@@ -47,6 +48,19 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+
+      # Fail fast before downloading or building if the git tag disagrees with Cargo.toml's version.
+      - name: Verify tag matches workspace version
+        if: github.event_name == 'push'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          ver=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}' Cargo.toml | head -n 1)
+          if [ "v$ver" != "$TAG" ]; then
+            echo "::error::tag $TAG does not match Cargo.toml workspace.package.version ($ver); bump Cargo.toml and Cargo.lock before tagging"
+            exit 1
+          fi
 
       # cpal reads ALSA, gilrs reads udev.
       - name: Linux packages
@@ -130,6 +144,19 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+
+      # Fail fast before downloading or building if the git tag disagrees with Cargo.toml's version.
+      - name: Verify tag matches workspace version
+        if: github.event_name == 'push'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          ver=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}' Cargo.toml | head -n 1)
+          if [ "v$ver" != "$TAG" ]; then
+            echo "::error::tag $TAG does not match Cargo.toml workspace.package.version ($ver); bump Cargo.toml and Cargo.lock before tagging"
+            exit 1
+          fi
 
       - name: Toolchain
         run: |

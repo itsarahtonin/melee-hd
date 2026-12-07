@@ -61,7 +61,7 @@ All sixteen were taken as recommended on 2026-11-27. Since then:
 - **3** as recommended, with tasks 17's and 18's options added to what it turns off.
 - **4** ASIO dropped with task 20 (Sarah, 2026-11-28).
 - **5** unsigned, README saying how to open it on macOS 14 and on 15, which dropped Control-click and Open.
-- **6** no macOS release asset; the workflow's `melee-hd-macos-not-pgo` artifact for testers. The bundle id `io.github.itsarahtonin.melee-hd` and macOS 11 as the minimum (Sarah, 2026-11-28).
+- **6** revised 2026-12-06 (Sarah: "option A for the mac build pls"): starting with `0.3.0`, releases attach an Apple Silicon PGO bundle (`melee-hd-macos-arm64.zip`, built on Sarah's Apple Silicon Mac via `cargo run --locked --release -p dist -- --app --pgo` and `ditto`-zipped with `LICENSE`), while the workflow's universal `melee-hd-macos-not-pgo` artifact stays for testers. The bundle id `io.github.itsarahtonin.melee-hd` and macOS 11 as the minimum (Sarah, 2026-11-28).
 - **7** Windows code signing dropped with task 12 (Sarah, 2026-11-28).
 - **8** as recommended: Dolphin's dump paths and names, read from the user folder's INI files as the playback Dolphin reads them, the video encoded by an `ffmpeg` on the path; melee-hd links no encoder.
 - **9** as recommended: both toggles in the frame builder, nothing in melee-sim, neither in a `.slp`'s code list.
