@@ -419,15 +419,15 @@ fn culled_mismatch_then_exact_keeps_gpu_copy_on_threaded() {
     let (mut s, copy_v) = copy_state(4, 16, 16, addr, 4 * 32);
     t.copy(&s, copy_v, &ram);
 
-    // Early-out draw (empty scissor + full cull) sampling `addr` with a mismatched size (32x16).
-    s.bp[0x00] = 3 << 14; // GENMODE cull = all
+    // 1. Empty-scissor draw sampling `addr` with a mismatched size (32x16).
+    s.bp[0x00] = 0;
     s.bp[0x20] = (100 << 12) | 100;
     s.bp[0x21] = (50 << 12) | 50;
     s.bp[0x28] = 1 << 6;
     s.bp[reg(SETIMAGE0, 0)] = 31 | (15 << 10) | (4 << 20); // mismatched 32x16
     s.bp[reg(SETIMAGE3, 0)] = addr >> 5;
     s.track_changes();
-    let culled_draw = melee_gx::Draw {
+    let empty_scissor_draw = melee_gx::Draw {
         primitive: 0x90,
         vat: 0,
         count: 3,
@@ -435,11 +435,30 @@ fn culled_mismatch_then_exact_keeps_gpu_copy_on_threaded() {
         data: &[],
         fetched: false,
     };
-    t.draw(&s, &culled_draw, &ram);
+    t.draw(&s, &empty_scissor_draw, &ram);
     assert_eq!(
         t.held_count(),
         0,
-        "early-out mismatched draw must neither demote the GPU copy nor hash/send backing RAM"
+        "empty-scissor mismatched draw must neither demote the GPU copy nor hash/send backing RAM"
+    );
+
+    // 2. Non-empty scissor, cull-all (`cull == 3`) quads2 (`0x88`) draw with mismatched size.
+    s.bp[0x00] = 3 << 14; // GENMODE cull = all
+    s.bp[0x20] = 0;
+    s.bp[0x21] = (15 << 12) | 15;
+    let culled_quads2 = melee_gx::Draw {
+        primitive: 0x88,
+        vat: 0,
+        count: 4,
+        layout: &[],
+        data: &[],
+        fetched: false,
+    };
+    t.draw(&s, &culled_quads2, &ram);
+    assert_eq!(
+        t.held_count(),
+        0,
+        "fully culled 0x88 quads2 draw with non-empty scissor must not demote or upload RAM"
     );
 
     // Subsequent normal exact-match sample at 16x16 must still hit the GPU copy with zero RAM uploads.

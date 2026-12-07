@@ -663,7 +663,7 @@ impl Sink for Threaded {
         let early_out = Self::draw_will_early_out(
             state,
             draw.count == 0,
-            matches!(draw.primitive & 0xF8, 0x80 | 0x90 | 0x98 | 0xA0),
+            matches!(draw.primitive & 0xF8, 0x80 | 0x88 | 0x90 | 0x98 | 0xA0),
         );
         self.send_textures_for_draw(state, mem, !early_out);
         let worker = self.least_loaded(u32::from(draw.count));
