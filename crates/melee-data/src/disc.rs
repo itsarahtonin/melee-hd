@@ -319,12 +319,9 @@ pub(crate) fn preflight_disc_image(path: &Path) -> Result<(), DiscError> {
         // validate canonical `hif_000000.nfs`'s header when a different member was selected.
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if let Some(dir) = canon.parent() {
-            let primary_key = dir
-                .parent()
-                .map(|parent| parent.join("code").join("htk.bin"));
-            let resolved_key = primary_key
-                .as_deref()
-                .and_then(|p| std::fs::canonicalize(p).ok())
+            let primary_key = dir.parent().unwrap_or(dir).join("code").join("htk.bin");
+            let resolved_key = std::fs::canonicalize(&primary_key)
+                .ok()
                 .or_else(|| std::fs::canonicalize(dir.join("htk.bin")).ok());
             if let Some(key_path) = resolved_key
                 && key_path != canon
