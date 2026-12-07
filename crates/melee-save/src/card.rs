@@ -576,7 +576,7 @@ impl Card {
         if lock.is_some() {
             sweep_stale_temps(path);
         }
-        write_atomic(path, &self.image)
+        write_atomic_with_suffix(path, &self.image, ".card.tmp")
     }
 }
 
@@ -652,8 +652,9 @@ fn parent_dir(path: &Path) -> &Path {
     }
 }
 
-/// Removes orphaned `.{file_name}.{other_pid}.{seq}.tmp` files left behind by crashed processes
-/// while holding the exclusive [`CardLock`] for `path`.
+/// Removes orphaned `.{file_name}.{other_pid}.{seq}.card.tmp` files left behind by crashed
+/// locked [`Card::save_atomic`] processes while holding the exclusive [`CardLock`] for `path`.
+/// Unlocked [`write_atomic`] calls use `.tmp` and are never touched here.
 fn sweep_stale_temps(path: &Path) {
     let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
         return;
@@ -669,7 +670,7 @@ fn sweep_stale_temps(path: &Path) {
         };
         let Some(rest) = name
             .strip_prefix(&prefix)
-            .and_then(|s| s.strip_suffix(".tmp"))
+            .and_then(|s| s.strip_suffix(".card.tmp"))
         else {
             continue;
         };
@@ -742,8 +743,11 @@ impl Drop for TempGuard {
 /// directory, writes all bytes, calls `sync_all`, closes the handle, and atomically replaces
 /// `path`. On any error the temp file is removed and any existing `path` is left untouched.
 pub fn write_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_with_suffix(path.as_ref(), bytes, ".tmp")
+}
+
+fn write_atomic_with_suffix(path: &Path, bytes: &[u8], suffix: &str) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let path = path.as_ref();
     let file_name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
@@ -754,7 +758,7 @@ pub fn write_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         let mut name = OsString::from(".");
         name.push(file_name);
-        name.push(format!(".{pid}.{seq}.tmp"));
+        name.push(format!(".{pid}.{seq}{suffix}"));
         let candidate = dir.join(name);
         match OpenOptions::new()
             .write(true)
@@ -1876,19 +1880,25 @@ mod tests {
         let path = dir.join("card.raw");
         let own_pid = std::process::id();
         let other_pid = own_pid.wrapping_add(1).max(1);
-        let stale = dir.join(format!(".card.raw.{other_pid}.0.tmp"));
-        let own = dir.join(format!(".card.raw.{own_pid}.999.tmp"));
+        let stale = dir.join(format!(".card.raw.{other_pid}.0.card.tmp"));
+        let own = dir.join(format!(".card.raw.{own_pid}.999.card.tmp"));
+        let unlocked = dir.join(format!(".card.raw.{other_pid}.1.tmp"));
         std::fs::write(&stale, b"orphaned").unwrap();
         std::fs::write(&own, b"in-flight").unwrap();
+        std::fs::write(&unlocked, b"unlocked-export").unwrap();
 
         let card = Card::blank();
         card.save_atomic(&path).unwrap();
 
         assert!(
             !stale.exists(),
-            "stale temp from dead/other PID should be swept"
+            "stale locked card temp from dead/other PID should be swept"
         );
         assert!(own.exists(), "current-PID temp must not be swept");
+        assert!(
+            unlocked.exists(),
+            "unlocked write_atomic .tmp from another PID must not be swept by CardLock"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
