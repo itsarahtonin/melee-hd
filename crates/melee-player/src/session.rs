@@ -10,7 +10,7 @@ use melee_render::gpu::Gpu;
 use melee_render::predict::Cost;
 #[cfg(test)]
 use melee_render::predict::{Beside, Predictor};
-use melee_sim::audio::clock::TB_HZ;
+use melee_sim::audio::clock::{DiscSpeed, TB_HZ};
 use melee_sim::game::gm::GameMode;
 use melee_sim::game::gm::vs_mode::GameRules;
 use melee_sim::game::state::Ruleset;
@@ -536,6 +536,7 @@ impl Session {
                         args.debug_level,
                         args.ruleset,
                         args.slippi_save,
+                        args.disc_speed.unwrap_or(crate::front::DEFAULT_DISC_SPEED),
                     ),
                     kept,
                     None,
@@ -824,12 +825,17 @@ impl Session {
             }
         };
         // A developer's match plays Vanilla's rules, so it saves no replay ([`saves_replays`]).
-        // Each match reads at its settings' pace unless `--disc-speed` says: a developer's at a
-        // drive's, which its music needs, and a replay's at Slippi's fast disc speed, as Slippi
-        // Dolphin's playback reads (its `GALE01r2.ini`'s `FastDiscSpeed`), since the pace
-        // reaches a replay's play (docs/player.md, "the player reads the disc at a drive's pace").
+        // A replay always reads at Slippi's fast disc speed (`Settings::from_replay`), matching
+        // Slippi Dolphin's `FastDiscSpeed`, unless `--disc-speed` was explicitly passed on the
+        // command line (`a.given.disc_speed`): the user's console Disc speed setting never
+        // overrides replay playback. A developer CLI match keeps its settings' pace unless
+        // `--disc-speed` overrides it.
         let settings = Settings {
-            disc: a.disc_speed.unwrap_or(settings.disc),
+            disc: if replay.is_some() && !a.given.disc_speed {
+                settings.disc
+            } else {
+                a.disc_speed.unwrap_or(settings.disc)
+            },
             ..settings
         };
         if cancelled() {
@@ -991,6 +997,14 @@ impl Session {
     pub(crate) fn has_card(&self) -> Option<bool> {
         match &self.run {
             power::Run::Console(s) => Some(s.has_card()),
+            power::Run::Match(_) => None,
+        }
+    }
+
+    /// The disc speed the console session runs (none for a match's session).
+    pub(crate) fn disc_speed(&self) -> Option<DiscSpeed> {
+        match &self.run {
+            power::Run::Console(s) => Some(s.setup.disc),
             power::Run::Match(_) => None,
         }
     }

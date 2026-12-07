@@ -14,6 +14,7 @@
 //! [`crate::recordings`]), and Advanced. Quick match ([`crate::quick`]) stays hidden until
 //! match start is wired.
 
+use melee_sim::audio::clock::DiscSpeed;
 use melee_sim::game::state::Ruleset;
 
 use crate::jit::Timing;
@@ -26,6 +27,10 @@ use crate::text::Text;
 /// 2026-11-22, after the spot check in Slippi Dolphin), Vanilla before. The one place the default
 /// is set.
 pub const DEFAULT_RULESET: Ruleset = Ruleset::Slippi;
+
+/// The disc speed a player's Melee starts with until they pick one: Slippi Dolphin's fast disc
+/// speed (`DiscSpeed::Fast`), cutting console scene loads ~10x while keeping music intact.
+pub const DEFAULT_DISC_SPEED: DiscSpeed = DiscSpeed::Fast;
 
 /// The file that keeps the settings.
 pub const FILE: &str = "settings.txt";
@@ -306,6 +311,7 @@ pub struct Given {
     pub audio_asio: bool,
     pub ruleset: bool,
     pub slippi_save: bool,
+    pub disc_speed: bool,
     pub no_screen_shake: bool,
     pub pal_stock_icons: bool,
 }
@@ -401,6 +407,10 @@ pub struct Settings {
     /// Uses the player's memory card save under the Slippi ruleset (off by default: everything
     /// unlocked and no memory card, matching Slippi Dolphin).
     pub slippi_save: bool,
+    /// The disc read pace Melee's next power-on uses (the Game section's Disc speed): Fast
+    /// (`DiscSpeed::Fast`, matching Slippi Dolphin's `FastDiscSpeed`, default) or Console
+    /// (`DiscSpeed::Drive`, retail GameCube DVD drive pace).
+    pub disc_speed: DiscSpeed,
     /// The Controllers tab's: the ports chosen and the bindings changed (`port` and `bindings`
     /// lines, [`melee_input::Config::save`]).
     pub controllers: melee_input::Config,
@@ -637,6 +647,20 @@ pub const RULESETS: [(Ruleset, Text, Text); 2] = [
         Text::RulesetSlippiHelp,
     ),
 ];
+
+/// The Game section's disc speeds: each, its name and what it is.
+pub const DISC_SPEEDS: [(DiscSpeed, Text, Text); 2] = [
+    (
+        DiscSpeed::Fast,
+        Text::DiscSpeedFast,
+        Text::DiscSpeedFastHelp,
+    ),
+    (
+        DiscSpeed::Drive,
+        Text::DiscSpeedConsole,
+        Text::DiscSpeedConsoleHelp,
+    ),
+];
 /// The Renderer setting's choice's name.
 fn renderer_name(fast: bool) -> &'static str {
     if fast {
@@ -662,6 +686,14 @@ fn ruleset(r: Ruleset) -> (Ruleset, Text, Text) {
         .unwrap_or(RULESETS[0])
 }
 
+/// A disc speed's line of [`DISC_SPEEDS`] (Fast's for one not offered in the UI, e.g. FastFlat).
+fn disc_speed(d: DiscSpeed) -> (DiscSpeed, Text, Text) {
+    DISC_SPEEDS
+        .into_iter()
+        .find(|l| l.0 == d)
+        .unwrap_or(DISC_SPEEDS[0])
+}
+
 /// A ruleset as `settings.txt` and `--ruleset` name it.
 pub fn ruleset_key(r: Ruleset) -> &'static str {
     match r {
@@ -675,6 +707,23 @@ pub fn parse_ruleset(v: &str) -> Option<Ruleset> {
     match v {
         "vanilla" => Some(Ruleset::Vanilla),
         "slippi" => Some(Ruleset::Slippi),
+        _ => None,
+    }
+}
+
+/// A disc speed as `settings.txt` names it (canonical `fast` or `drive`).
+pub fn disc_speed_key(d: DiscSpeed) -> &'static str {
+    match d {
+        DiscSpeed::Drive => "drive",
+        DiscSpeed::Fast | DiscSpeed::FastFlat => "fast",
+    }
+}
+
+/// [`disc_speed_key`]'s disc speed (accepts `console` as an alias for `drive`).
+pub fn parse_disc_speed(v: &str) -> Option<DiscSpeed> {
+    match v {
+        "fast" => Some(DiscSpeed::Fast),
+        "drive" | "console" => Some(DiscSpeed::Drive),
         _ => None,
     }
 }
@@ -725,6 +774,7 @@ impl Default for Settings {
             recordings: String::new(),
             ruleset: DEFAULT_RULESET,
             slippi_save: false,
+            disc_speed: DEFAULT_DISC_SPEED,
             controllers: melee_input::Config::default(),
             low_spec: None,
             update_check: true,
@@ -773,7 +823,7 @@ impl Settings {
             self.audio_device,
             on(self.audio_mode == AudioMode::Exclusive),
         ) + &*format!(
-            "audio-mode = {}\naudio-asio-device = {}\nearly-sfx = {}\nrecordings = {}\ncompress-replays = {}\nruleset = {}\nslippi-save = {}\nrenderer = {}\nsettings-version = {SETTINGS_VERSION}\n",
+            "audio-mode = {}\naudio-asio-device = {}\nearly-sfx = {}\nrecordings = {}\ncompress-replays = {}\nruleset = {}\nslippi-save = {}\ndisc-speed = {}\nrenderer = {}\nsettings-version = {SETTINGS_VERSION}\n",
             self.audio_mode.key(),
             self.audio_asio_device,
             on(self.early_sfx),
@@ -781,6 +831,7 @@ impl Settings {
             on(self.compress_replays),
             ruleset_key(self.ruleset),
             on(self.slippi_save),
+            disc_speed_key(self.disc_speed),
             if self.fast_renderer { "fast" } else { "exact" }
         ) + &*format!(
             "texture-filtering = {}\nsupersampling = {}\nsharpening = {}\nsharpening-strength = {}\n",
@@ -1168,6 +1219,11 @@ impl Settings {
                         self.slippi_save = b;
                     }
                 }
+                "disc-speed" if !given.disc_speed => {
+                    if let Some(d) = parse_disc_speed(v) {
+                        self.disc_speed = d;
+                    }
+                }
                 "low-spec" => low_spec = on(v).or(low_spec),
                 "low-spec-saved" => {
                     // `KEY = VALUE`, kept as the setting reads it back; one it wouldn't take is
@@ -1532,6 +1588,8 @@ pub struct Panel {
     /// Whether the currently running Melee session has a memory card inserted (Vanilla, or Slippi
     /// with Memory card enabled).
     pub running_card: bool,
+    /// The disc speed Melee runs now (the setting's takes effect at the next start).
+    pub running_disc_speed: DiscSpeed,
     /// The Controllers tab's state.
     pub controllers: crate::controllers::Controllers,
     /// The adapter ports' PhobGCC sections.
@@ -1583,6 +1641,7 @@ impl Panel {
     ) -> Panel {
         let running = settings.ruleset;
         let running_card = settings.ruleset == Ruleset::Vanilla || settings.slippi_save;
+        let running_disc_speed = settings.disc_speed;
         let initial_message = settings.read_only.then(|| {
             format!(
                 "Could not read {FILE}; starting with defaults and leaving it untouched until fixed."
@@ -1591,6 +1650,7 @@ impl Panel {
         let mut p = Panel {
             running,
             running_card,
+            running_disc_speed,
             tab: Tab::Display,
             quick: Default::default(),
             recordings: Default::default(),
@@ -1629,6 +1689,15 @@ impl Panel {
         };
         p.look_at_save();
         p
+    }
+
+    /// Whether any console-boot Game setting (Ruleset, Memory card, or Disc speed) differs from
+    /// the currently running Melee session and requires restarting Melee to take effect.
+    pub fn game_needs_restart(&self) -> bool {
+        let next_card = self.settings.ruleset == Ruleset::Vanilla || self.settings.slippi_save;
+        self.settings.ruleset != self.running
+            || next_card != self.running_card
+            || self.settings.disc_speed != self.running_disc_speed
     }
 
     /// Reads what `dir` holds, for the panel's save line.
@@ -2639,7 +2708,29 @@ impl Panel {
                         with_help(ui, r, Text::SlippiSaveHelp.get());
                         ui.end_row();
                     }
+
+                    let chosen_disc = &mut s.disc_speed;
+                    let disc_help = format!(
+                        "{} {}",
+                        disc_speed(*chosen_disc).2.get(),
+                        Text::RulesetHelp.get()
+                    );
+                    label_help(ui, Text::DiscSpeed.get(), &disc_help);
+                    let r = egui::ComboBox::from_id_salt("disc-speed")
+                        .selected_text(disc_speed(*chosen_disc).1.get())
+                        .width(260.0)
+                        .show_ui(ui, |ui| {
+                            for (d, name, _) in DISC_SPEEDS {
+                                ui.selectable_value(chosen_disc, d, name.get());
+                            }
+                        });
+                    with_help(ui, r.response, &disc_help);
+                    ui.end_row();
                 });
+            if self.game_needs_restart() {
+                ui.add_space(4.0);
+                ui.weak(Text::ReplaysNextStart.get());
+            }
         }
 
         // Save.
@@ -3118,6 +3209,7 @@ mod tests {
             recordings: "D:/Slippi".to_owned(),
             ruleset: Ruleset::Slippi,
             slippi_save: true,
+            disc_speed: DiscSpeed::Drive,
             controllers: picked_controllers(),
             low_spec: None,
             update_check: false,
@@ -3185,6 +3277,7 @@ mod tests {
             early_sfx: rng.yes(),
             ruleset: rng.pick(&[Ruleset::Vanilla, Ruleset::Slippi]),
             slippi_save: rng.yes(),
+            disc_speed: rng.pick(&[DiscSpeed::Fast, DiscSpeed::Drive]),
             ..picked()
         }
     }
@@ -3879,6 +3972,90 @@ mod tests {
         };
         s.restore("ruleset = slippi\n", &given);
         assert_eq!(s.ruleset, Ruleset::Vanilla);
+    }
+
+    /// Disc speed defaults to Fast, round-trips `fast` and `drive`, accepts `console` as an
+    /// alias for `drive`, ignores unrecognized values, and lets `--disc-speed` win over
+    /// `settings.txt`.
+    #[test]
+    fn the_disc_speed_is_kept() {
+        assert_eq!(Settings::default().disc_speed, DEFAULT_DISC_SPEED);
+        assert_eq!(DEFAULT_DISC_SPEED, DiscSpeed::Fast);
+        assert!(Settings::default().save().contains("disc-speed = fast\n"));
+        for d in [DiscSpeed::Fast, DiscSpeed::Drive] {
+            let s = Settings {
+                disc_speed: d,
+                ..Settings::default()
+            };
+            let saved = s.save();
+            assert!(
+                saved.contains(&format!("disc-speed = {}\n", disc_speed_key(d))),
+                "{saved}"
+            );
+            let mut back = Settings::default();
+            back.restore(&saved, &Given::default());
+            assert_eq!(back, s);
+            assert_eq!(parse_disc_speed(disc_speed_key(d)), Some(d));
+        }
+        // `console` is accepted as an alias and written canonically as `drive`.
+        let mut s = Settings::default();
+        s.restore("disc-speed = console\n", &Given::default());
+        assert_eq!(s.disc_speed, DiscSpeed::Drive);
+        assert!(s.save().contains("disc-speed = drive\n"));
+
+        // Unrecognized value leaves the setting untouched.
+        s.restore("disc-speed = warp\n", &Given::default());
+        assert_eq!(s.disc_speed, DiscSpeed::Drive);
+
+        // Legacy settings file without `disc-speed` keeps default Fast.
+        let mut legacy = Settings::default();
+        legacy.restore(
+            "fullscreen = true\nsettings-version = 2\n",
+            &Given::default(),
+        );
+        assert_eq!(legacy.disc_speed, DiscSpeed::Fast);
+
+        // CLI override wins over `settings.txt`.
+        let given = Given {
+            disc_speed: true,
+            ..Given::default()
+        };
+        let mut s = Settings {
+            disc_speed: DiscSpeed::Drive,
+            ..Settings::default()
+        };
+        s.restore("disc-speed = fast\n", &given);
+        assert_eq!(s.disc_speed, DiscSpeed::Drive);
+    }
+
+    /// Changing Disc speed (or Ruleset / Memory card) from the running console's value triggers
+    /// `game_needs_restart()` until the running session matches again.
+    #[test]
+    fn disc_speed_change_requires_restart() {
+        let mut panel = Panel::new(Settings::default(), String::new());
+        assert_eq!(panel.running_disc_speed, DiscSpeed::Fast);
+        assert!(!panel.game_needs_restart());
+
+        panel.settings.disc_speed = DiscSpeed::Drive;
+        assert!(panel.game_needs_restart());
+
+        panel.running_disc_speed = DiscSpeed::Drive;
+        assert!(!panel.game_needs_restart());
+
+        panel.settings.disc_speed = DiscSpeed::Fast;
+        assert!(panel.game_needs_restart());
+
+        panel.settings.disc_speed = DiscSpeed::Drive;
+        assert!(!panel.game_needs_restart());
+
+        // Ruleset and Memory card mismatches also report restart-required.
+        panel.settings.slippi_save = true;
+        assert!(panel.game_needs_restart());
+        panel.running_card = true;
+        assert!(!panel.game_needs_restart());
+
+        panel.settings.ruleset = Ruleset::Vanilla;
+        assert!(panel.game_needs_restart());
     }
 
     /// Only the Slippi ruleset saves replays, and a `settings.txt` with `record = on` under

@@ -308,6 +308,12 @@ texts! {
     /// Optional memory card save under the Slippi ruleset.
     SlippiSave = "Memory card";
     SlippiSaveHelp = "Uses your memory card save (tracking unlocks, records, trophies, and name tags) under Slippi's gameplay rules. Off matches Slippi Dolphin (everything unlocked, no card). Replays whose save unlocks differ from Slippi's are flagged. Applies from Melee's next start (Restart Melee\u{2026}).";
+    /// Disc read pace for console sessions (Fast matches Slippi Dolphin's FastDiscSpeed).
+    DiscSpeed = "Disc speed";
+    DiscSpeedFast = "Fast";
+    DiscSpeedFastHelp = "Loads menus and scenes ~10x faster (matching Slippi Dolphin's fast disc speed) without skipping music. Under Vanilla rules, Pok\u{00e9}mon Stadium transformations load slightly earlier.";
+    DiscSpeedConsole = "Console";
+    DiscSpeedConsoleHelp = "Loads at the retail GameCube DVD drive's pace (exact console load times).";
 
     // Save.
     /// The save's line: its file and when it was last written.

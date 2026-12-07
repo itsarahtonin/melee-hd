@@ -3806,6 +3806,9 @@ impl App {
         f.panel.running_card = melee.and_then(Session::has_card).unwrap_or(
             f.panel.settings.ruleset == Ruleset::Vanilla || f.panel.settings.slippi_save,
         );
+        f.panel.running_disc_speed = melee
+            .and_then(Session::disc_speed)
+            .unwrap_or(f.panel.settings.disc_speed);
         let t = &mut f.panel.latency_telemetry;
         t.refresh_hz = refresh_hz;
         t.vrr = self.vrr.answer();
@@ -4238,6 +4241,10 @@ impl App {
         args.replay = Some(path);
         args.power_on = false;
         args.inputs = None;
+        // Never let the console Disc speed setting (or a front-end CLI flag) override replay
+        // playback's Slippi fast disc speed.
+        args.disc_speed = None;
+        args.given.disc_speed = false;
         // Melee's output device plays the replay's sound (`sound::hand_over`) when Melee is set
         // aside with an active output; defer opening a second output here while keeping `mute` as
         // the user's preference so `hand_over` still opens a replacement if Melee's worker died.
@@ -5886,6 +5893,7 @@ fn power_on_args(args: &Args, settings: Option<&front::Settings>) -> Args {
         args.compress_replays = s.compress_replays;
         args.ruleset = s.ruleset;
         args.slippi_save = s.slippi_save;
+        args.disc_speed = Some(s.disc_speed);
     }
     args
 }

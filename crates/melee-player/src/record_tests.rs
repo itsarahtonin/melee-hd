@@ -1636,6 +1636,27 @@ fn a_stadium_replay_plays_to_its_end_at_the_default_settings() {
             );
         }
         let _ = std::fs::remove_file(&slpz);
+        // Even when the user's settings.txt sets Disc speed = Console (Drive) and `with_settings`
+        // carries it into `Args`, replay playback keeps Slippi's Fast disc speed unless
+        // `--disc-speed` was explicitly passed on the command line (`given.disc_speed`).
+        let mut replay_args =
+            crate::parse_args_from(vec!["--replay".into(), path.into()]).expect("replay args");
+        replay_args = crate::with_settings(
+            replay_args,
+            &crate::front::Settings {
+                disc_speed: melee_sim::audio::clock::DiscSpeed::Drive,
+                ..crate::front::Settings::default()
+            },
+        );
+        replay_args.disc = disc.clone();
+        replay_args.mute = true;
+        replay_args.bench = Some(0);
+        let replay_session = Session::open(&replay_args).expect("replay with Console setting");
+        assert_eq!(
+            replay_session.game().audio.disc,
+            melee_sim::audio::clock::DiscSpeed::Fast,
+            "user's Console disc speed setting must not override replay playback"
+        );
         let s = opened(&["--p1", "fox", "--p2", "marth", "--stage", "fd"]);
         assert_eq!(
             s.game().audio.disc,

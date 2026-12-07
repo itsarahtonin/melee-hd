@@ -101,9 +101,10 @@ pub(crate) struct Args {
     pub(crate) settings_tab: front::Tab,
     /// Borderless fullscreen on the window's monitor.
     pub(crate) fullscreen: bool,
-    /// How fast the disc reads, when `--disc-speed` says: else a replay's match reads at
-    /// Slippi's fast disc speed and any other match at a drive's pace (each match's settings'
-    /// own, `Settings::disc`).
+    /// How fast the disc reads, when `--disc-speed` or `settings.txt` says: for console
+    /// sessions, [`front::DEFAULT_DISC_SPEED`] (`Fast`) by default; for replays, Slippi's fast
+    /// disc speed (`Settings::from_replay`) unless `--disc-speed` was explicitly passed on the
+    /// command line (`given.disc_speed`); for developer CLI matches, a drive's pace unless set.
     pub(crate) disc_speed: Option<DiscSpeed>,
     /// The settings the command line gave, which win over the kept ones.
     pub(crate) given: front::Given,
@@ -553,7 +554,8 @@ fn parse_args_from_inner(
             }
             "--disc-speed" => {
                 a.disc_speed =
-                    Some(DiscSpeed::parse(&value()?).ok_or("--disc-speed fast|fast-flat|drive")?)
+                    Some(DiscSpeed::parse(&value()?).ok_or("--disc-speed fast|fast-flat|drive")?);
+                a.given.disc_speed = true;
             }
             "--widescreen" => {
                 a.aspect = present::Aspect::wide(16.0 / 9.0);
@@ -809,6 +811,11 @@ pub(crate) fn settings_of(args: &Args) -> front::Settings {
     if g.slippi_save {
         s.slippi_save = args.slippi_save;
     }
+    if g.disc_speed
+        && let Some(d) = args.disc_speed
+    {
+        s.disc_speed = d;
+    }
     s
 }
 
@@ -840,6 +847,7 @@ pub(crate) fn with_settings(mut a: Args, s: &front::Settings) -> Args {
     a.audio_asio = s.audio_mode == front::AudioMode::Asio;
     a.ruleset = s.ruleset;
     a.slippi_save = s.slippi_save;
+    a.disc_speed = Some(s.disc_speed);
     a
 }
 
@@ -1577,5 +1585,32 @@ mod tests {
             parse(&["--bench", "5000000", "--frames-per-tick", "3"]).is_err(),
             "excessive bench frame count must be rejected"
         );
+    }
+
+    #[test]
+    fn disc_speed_cli_override_and_settings_merge() {
+        let bare = parse(&[]).expect("defaults");
+        assert_eq!(bare.disc_speed, None);
+        assert!(!bare.given.disc_speed);
+
+        let drive = parse(&["--disc-speed", "drive"]).expect("--disc-speed drive");
+        assert_eq!(drive.disc_speed, Some(DiscSpeed::Drive));
+        assert!(drive.given.disc_speed);
+
+        let fast_flat = parse(&["--disc-speed", "fast-flat"]).expect("--disc-speed fast-flat");
+        assert_eq!(fast_flat.disc_speed, Some(DiscSpeed::FastFlat));
+        assert!(fast_flat.given.disc_speed);
+
+        assert!(parse(&["--disc-speed", "bogus"]).is_err());
+
+        // `with_settings` carries the user's saved disc speed into `Args` without setting
+        // `given.disc_speed`, so replay playback still uses Slippi's Fast speed.
+        let s = front::Settings {
+            disc_speed: DiscSpeed::Drive,
+            ..front::Settings::default()
+        };
+        let merged = with_settings(bare, &s);
+        assert_eq!(merged.disc_speed, Some(DiscSpeed::Drive));
+        assert!(!merged.given.disc_speed);
     }
 }

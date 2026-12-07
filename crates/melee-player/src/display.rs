@@ -437,7 +437,7 @@ mod tests {
     #[test]
     fn other_settings_change_no_display() {
         type Edit = (&'static str, fn(&mut Settings));
-        let edits: [Edit; 11] = [
+        let edits: [Edit; 12] = [
             ("high refresh", |s| {
                 s.high_refresh = crate::pacing::Mode::Off
             }),
@@ -451,6 +451,9 @@ mod tests {
             ("volume", |s| s.volume = 10),
             ("ruleset", |s| {
                 s.ruleset = melee_sim::game::state::Ruleset::Vanilla;
+            }),
+            ("disc speed", |s| {
+                s.disc_speed = melee_sim::audio::clock::DiscSpeed::Drive;
             }),
             ("debug level", |s| s.debug_level = 3),
             ("save replays", |s| s.record = !s.record),

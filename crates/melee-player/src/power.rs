@@ -4,7 +4,7 @@
 //! console's platform hands the game is the player's: the controllers as they are when the
 //! game reads them, the disc, the memory card made from the saves folder ([`crate::saves`]),
 //! the host's local time at power-on as the real-time clock, no component cable, the SRAM's
-//! stereo setting, a drive's pace and the DSP mixing sound.
+//! stereo setting, the chosen disc speed and the DSP mixing sound.
 //!
 //! Every read the game takes is recorded ([`crate::session_rec`]), so a session played here is
 //! one ssbm-rs and the oracle can play again.
@@ -110,6 +110,7 @@ impl Ahead for Run {
                 // `Session::new`, so a copy of the same console session already holds it.
                 if c.setup.power_on != r.setup.power_on
                     || c.setup.ruleset != r.setup.ruleset
+                    || c.setup.disc != r.setup.disc
                     || c.setup.card.is_some() != r.setup.card.is_some()
                 {
                     c.setup.clone_from(&r.setup);
@@ -169,7 +170,7 @@ pub(crate) fn days_since_2000(y: u32, m: u32, d: u32) -> u64 {
     n.max(0) as u64
 }
 
-/// The console the player's sessions run on: a drive's pace, the DSP mixing, the card, the
+/// The console the player's sessions run on: `disc`'s read pace, the DSP mixing, the card, the
 /// clock at power-on, no component cable and the SRAM's stereo setting (ssbm-rs's defaults),
 /// and the developer setting's debug level (0 for retail's): `DbLevel` raised alone, as an
 /// Action Replay code raises it, with no `/develop.ini` (Sarah, 2026-10-29: no debug
@@ -182,11 +183,12 @@ pub fn setup(
     debug_level: i32,
     ruleset: Ruleset,
     slippi_save: bool,
+    disc: DiscSpeed,
 ) -> Setup {
     let vanilla = ruleset == Ruleset::Vanilla;
     let use_card = vanilla || slippi_save;
     Setup {
-        disc: DiscSpeed::Drive,
+        disc,
         dsp: DspModel::Samples,
         card: use_card.then_some(card),
         power_on,

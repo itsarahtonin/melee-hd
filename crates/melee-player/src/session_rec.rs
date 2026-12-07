@@ -645,7 +645,8 @@ mod tests {
     #[test]
     fn a_debug_level_is_marked_alone() {
         use melee_sim::game::session::Develop;
-        let mut setup = crate::power::setup(Vec::new(), 0, 3, Ruleset::Vanilla, false);
+        let mut setup =
+            crate::power::setup(Vec::new(), 0, 3, Ruleset::Vanilla, false, DiscSpeed::Drive);
         setup.card = None;
         let bytes = header(&setup, false);
         assert_eq!(bytes[20], 0x49);
@@ -658,7 +659,8 @@ mod tests {
             })
         );
         assert_eq!(
-            crate::power::setup(Vec::new(), 0, 0, Ruleset::Vanilla, false).develop,
+            crate::power::setup(Vec::new(), 0, 0, Ruleset::Vanilla, false, DiscSpeed::Drive)
+                .develop,
             None
         );
     }
@@ -668,13 +670,15 @@ mod tests {
     /// its card while still refusing the developer setting.
     #[test]
     fn the_slippi_ruleset_is_marked() {
-        let mut setup = crate::power::setup(vec![0; 16], 0, 4, Ruleset::Slippi, false);
+        let mut setup =
+            crate::power::setup(vec![0; 16], 0, 4, Ruleset::Slippi, false, DiscSpeed::Drive);
         assert_eq!((setup.card.as_ref(), setup.develop), (None, None));
         let bytes = header(&setup, false);
         assert_eq!(bytes[20], 0x05);
         let rec = Recording::parse(&bytes, Path::new("s.inputs")).unwrap();
         assert_eq!(rec.ruleset, Ruleset::Slippi);
-        let with_card = crate::power::setup(vec![0; 16], 0, 4, Ruleset::Slippi, true);
+        let with_card =
+            crate::power::setup(vec![0; 16], 0, 4, Ruleset::Slippi, true, DiscSpeed::Drive);
         assert!(with_card.card.is_some() && with_card.develop.is_none());
         let bytes_card = header(&with_card, true);
         assert_eq!(bytes_card[20], 0x07);
@@ -683,7 +687,8 @@ mod tests {
         assert!(rec_card.card.is_some());
         setup.ruleset = Ruleset::Vanilla;
         assert_eq!(header(&setup, false)[20], 0x01);
-        let vanilla = crate::power::setup(vec![0; 16], 0, 4, Ruleset::Vanilla, false);
+        let vanilla =
+            crate::power::setup(vec![0; 16], 0, 4, Ruleset::Vanilla, false, DiscSpeed::Drive);
         assert!(vanilla.card.is_some() && vanilla.develop.is_some());
     }
 
@@ -692,13 +697,13 @@ mod tests {
     /// every recording before it) play back at the flat model; a drive's pace keeps its rate.
     #[test]
     fn the_disc_speed_is_marked() {
-        let mut setup = crate::power::setup(Vec::new(), 0, 0, Ruleset::Vanilla, false);
         for (disc, rate, flag) in [
             (DiscSpeed::Fast, 0, DOLPHIN_DISC),
             (DiscSpeed::FastFlat, 0, 0),
             (DiscSpeed::Drive, u64::from(DRIVE_RATE), 0),
         ] {
-            setup.disc = disc;
+            let setup = crate::power::setup(Vec::new(), 0, 0, Ruleset::Vanilla, false, disc);
+            assert_eq!(setup.disc, disc);
             let bytes = header(&setup, false);
             assert_eq!(
                 u64::from_le_bytes(bytes[12..20].try_into().unwrap()),
@@ -717,8 +722,22 @@ mod tests {
             std::env::temp_dir().join(format!("melee_session_rec_auto_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let local = [2026, 12, 4, 8, 30, 0];
-        let setup_a = crate::power::setup(vec![0xAA; 16], 1, 0, Ruleset::Vanilla, false);
-        let setup_b = crate::power::setup(vec![0xBB; 16], 2, 0, Ruleset::Vanilla, false);
+        let setup_a = crate::power::setup(
+            vec![0xAA; 16],
+            1,
+            0,
+            Ruleset::Vanilla,
+            false,
+            DiscSpeed::Fast,
+        );
+        let setup_b = crate::power::setup(
+            vec![0xBB; 16],
+            2,
+            0,
+            Ruleset::Vanilla,
+            false,
+            DiscSpeed::Fast,
+        );
         let (path_a, _writer_a) = Writer::create_auto(&dir, local, &setup_a).unwrap();
         let (path_b, _writer_b) = Writer::create_auto(&dir, local, &setup_b).unwrap();
         assert_ne!(path_a, path_b);
@@ -770,7 +789,14 @@ mod tests {
         // Create a real live `Writer::create_auto` sorting oldest (`20261204T070000`), verify that
         // readers (like bug reports) can read it while open, AND that `prune_old` past
         // `ACTIVE_GRACE` leaves it intact while pruning the two oldest unlocked sessions instead.
-        let live_setup = crate::power::setup(vec![0xCC; 16], 1, 0, Ruleset::Vanilla, false);
+        let live_setup = crate::power::setup(
+            vec![0xCC; 16],
+            1,
+            0,
+            Ruleset::Vanilla,
+            false,
+            DiscSpeed::Fast,
+        );
         let (live_path, mut live_writer) =
             Writer::create_auto(&dir, [2026, 12, 4, 7, 0, 0], &live_setup).unwrap();
         live_writer.flush();
@@ -803,8 +829,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let setup_a = crate::power::setup(vec![0xAA; 16], 1, 0, Ruleset::Vanilla, false);
-        let setup_b = crate::power::setup(vec![0xBB; 16], 2, 0, Ruleset::Vanilla, false);
+        let setup_a = crate::power::setup(
+            vec![0xAA; 16],
+            1,
+            0,
+            Ruleset::Vanilla,
+            false,
+            DiscSpeed::Fast,
+        );
+        let setup_b = crate::power::setup(
+            vec![0xBB; 16],
+            2,
+            0,
+            Ruleset::Vanilla,
+            false,
+            DiscSpeed::Fast,
+        );
 
         // Naming the recording `*.card` must fail rather than truncating its own `.card` sidecar.
         let bad_card_path = dir.join("match.card");

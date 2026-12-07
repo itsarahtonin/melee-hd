@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use melee_audio::Simulated;
-use melee_sim::audio::clock::TB_HZ;
+use melee_sim::audio::clock::{DiscSpeed, TB_HZ};
 use melee_sim::game::gm::machine::Phase;
 
 use crate::Session;
@@ -14,14 +14,15 @@ use crate::pacing::Mode;
 use melee_sim::game::gm::GameMode;
 
 /// The console from power-on, muted: with a blank card and the controllers given, or playing the
-/// recorded session `inputs` with its card.
-fn console(inputs: Option<&str>) -> Option<Session> {
+/// recorded session `inputs` with its card, at `disc_speed` (or the default when `None`).
+fn console_with(inputs: Option<&str>, disc_speed: Option<DiscSpeed>) -> Option<Session> {
     let disc = std::env::var("SSBM_DISC").ok()?;
     melee_sim::gekko_fp::set_fp_mode(melee_sim::gekko_fp::FpMode::Hardware);
     let mut args = crate::parse_args_from(Vec::new()).expect("the defaults");
     // The scripted ways in are Vanilla's (the memory card scene, the hardware's floating point),
     // whatever the player's default ruleset.
     args.ruleset = melee_sim::game::state::Ruleset::Vanilla;
+    args.disc_speed = disc_speed;
     args.disc = disc;
     args.mute = true;
     args.bench = Some(0);
@@ -29,6 +30,12 @@ fn console(inputs: Option<&str>) -> Option<Session> {
         melee_sim::game::inputs::Recording::read(std::path::Path::new(p)).expect("the recording")
     });
     Some(Session::power_on(&args, None, feed, None).expect("the power-on"))
+}
+
+/// The console from power-on at retail drive pace (`DiscSpeed::Drive`), preserving full
+/// console-length scene-load test coverage.
+fn console(inputs: Option<&str>) -> Option<Session> {
+    console_with(inputs, Some(DiscSpeed::Drive))
 }
 
 /// Where Melee's timeline is.
@@ -75,7 +82,11 @@ struct Played {
 }
 
 fn play(rule: bool, ticks: u64) -> Option<Played> {
-    let mut s = console(None)?;
+    play_with(rule, ticks, Some(DiscSpeed::Drive))
+}
+
+fn play_with(rule: bool, ticks: u64, disc_speed: Option<DiscSpeed>) -> Option<Played> {
+    let mut s = console_with(None, disc_speed)?;
     let mut out = Simulated::new(48_000);
     let t0 = Instant::now();
     let tick = Duration::from_secs_f64(1.0 / crate::TICK_RATE);
@@ -165,6 +176,71 @@ fn vs_mode_entry_plays_every_sample_it_mixes() {
                 eprintln!("wrote {}", path.display());
             }
         }
+    });
+}
+
+/// Default console power-on uses `DiscSpeed::Fast` (Slippi Dolphin's fast disc speed): VS CSS
+/// entry and exit run with zero audio skips or dropped samples and dramatically shorter scene
+/// loads than `DiscSpeed::Drive`.
+#[test]
+fn fast_disc_speed_loads_vs_cleanly_and_faster_than_drive() {
+    crate::on_game_stack(|| {
+        let Some(default_session) = console_with(None, None) else {
+            melee_local_data::skip!("skipped: no disc");
+            return;
+        };
+        assert_eq!(default_session.disc_speed(), Some(DiscSpeed::Fast));
+        drop(default_session);
+
+        let fast = play_with(true, 1700, None).expect("fast run");
+        let drive = play_with(true, 1700, Some(DiscSpeed::Drive)).expect("drive run");
+        for (label, run) in [("fast", &fast), ("drive", &drive)] {
+            for (t, length, n) in &run.long {
+                eprintln!(
+                    "{label} tick {t}: {:.3} ms of Melee's time, {n} samples",
+                    length.as_secs_f64() * 1000.0
+                );
+            }
+        }
+        assert!(fast.reached_vs, "VS CSS wasn't reached at Fast disc speed");
+        assert!(
+            fast.long.len() >= 4,
+            "only {} long ticks at Fast",
+            fast.long.len()
+        );
+        assert_eq!((fast.skips, fast.dropped), (0, 0));
+
+        let fast_total: Duration = fast.long.iter().map(|(_, d, _)| *d).sum();
+        let drive_total: Duration = drive.long.iter().map(|(_, d, _)| *d).sum();
+        let fast_max = fast
+            .long
+            .iter()
+            .map(|(_, d, _)| *d)
+            .max()
+            .unwrap_or_default();
+        let drive_max = drive
+            .long
+            .iter()
+            .map(|(_, d, _)| *d)
+            .max()
+            .unwrap_or_default();
+        eprintln!(
+            "total load time: fast {:.1} ms vs drive {:.1} ms ({:.1}x); max load: fast {:.1} ms vs drive {:.1} ms ({:.1}x)",
+            fast_total.as_secs_f64() * 1000.0,
+            drive_total.as_secs_f64() * 1000.0,
+            drive_total.as_secs_f64() / fast_total.as_secs_f64().max(1e-9),
+            fast_max.as_secs_f64() * 1000.0,
+            drive_max.as_secs_f64() * 1000.0,
+            drive_max.as_secs_f64() / fast_max.as_secs_f64().max(1e-9),
+        );
+        assert!(
+            fast_total * 4 < drive_total,
+            "expected Fast total load ({fast_total:?}) < 1/4 of Drive ({drive_total:?})"
+        );
+        assert!(
+            fast_max * 4 < drive_max,
+            "expected Fast max load ({fast_max:?}) < 1/4 of Drive ({drive_max:?})"
+        );
     });
 }
 
