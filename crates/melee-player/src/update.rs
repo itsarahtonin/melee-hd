@@ -471,7 +471,9 @@ pub fn open(url: &str) {
     } else {
         "xdg-open"
     };
-    match std::process::Command::new(program).arg(url).spawn() {
+    let mut cmd = std::process::Command::new(program);
+    melee_gpu::needs::clean_child_env(&mut cmd);
+    match cmd.arg(url).spawn() {
         // Waited for, so it doesn't linger as a zombie until the player quits.
         Ok(mut child) => {
             std::thread::spawn(move || {

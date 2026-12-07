@@ -787,6 +787,41 @@ impl SharedPipelineCache {
             .is_some()
     }
 
+    /// Ensures a managed cache is resident in memory without marking it dirty, so render-thread
+    /// [`Self::lease_loaded`] compiles at match start or after a renderer/MSAA/anisotropy switch
+    /// always hit the warm driver cache.
+    pub fn preload(&self) {
+        let CachePolicy::Managed { device, loader, .. } = &self.0.policy else {
+            return;
+        };
+        if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            return;
+        }
+        {
+            let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.cache.is_some() {
+                s.release_pending = false;
+                return;
+            }
+        }
+        let _io = self.0.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.cache.is_some() {
+                s.release_pending = false;
+                return;
+            }
+        }
+        let data = loader();
+        let created = Renderer::create_pipeline_cache(device, data.as_deref());
+        drop(data);
+        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.cache.is_none() {
+            s.cache = created;
+        }
+        s.release_pending = false;
+    }
+
     /// Acquires a temporary clone of the driver pipeline cache (loading lazily if managed).
     /// Callers should drop the returned handle promptly after creating their pipeline(s) so
     /// [`Self::release_if_idle`] can free the underlying `VkPipelineCache`.

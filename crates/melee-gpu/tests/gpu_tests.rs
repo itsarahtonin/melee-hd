@@ -55,6 +55,50 @@ fn test_code(path: &Path, text: &str) -> Option<String> {
     Some(lines[start..].join("\n"))
 }
 
+/// Named `#[ignore]` live-hardware smoke tests allowed to create their own adapter/device
+/// (marked on the call line or immediately following line with `// gpu_tests: allow-own-device`).
+const ALLOWED_OWN_DEVICE_TESTS: [(&str, &str); 2] = [
+    (
+        "melee-player/src/reflex.rs",
+        "live_vulkan_low_latency2_smoke",
+    ),
+    ("melee-player/src/reflex.rs", "live_dx12_nvapi_smoke"),
+];
+
+fn line_allowed(path: &Path, lines: &[&str], idx: usize) -> bool {
+    let marked = lines[idx].contains("// gpu_tests: allow-own-device")
+        || lines
+            .get(idx + 1)
+            .is_some_and(|next| next.contains("// gpu_tests: allow-own-device"));
+    if !marked {
+        return false;
+    }
+    // Walk back to the enclosing `fn <name>(` and verify it is in the explicit allowlist and
+    // marked `#[ignore` so normal `cargo test` runs never create extra per-test devices.
+    let Some(fn_idx) = (0..=idx)
+        .rev()
+        .find(|&i| lines[i].trim_start().starts_with("fn "))
+    else {
+        return false;
+    };
+    let fn_name = lines[fn_idx]
+        .trim_start()
+        .strip_prefix("fn ")
+        .and_then(|s| s.split('(').next())
+        .map(str::trim)
+        .unwrap_or("");
+    let is_named = ALLOWED_OWN_DEVICE_TESTS
+        .iter()
+        .any(|(file, name)| path.ends_with(file) && *name == fn_name);
+    if !is_named {
+        return false;
+    }
+    let attr_start = fn_idx.saturating_sub(6);
+    lines[attr_start..fn_idx]
+        .iter()
+        .any(|l| l.trim_start().starts_with("#[ignore"))
+}
+
 #[test]
 fn gpu_tests_get_their_gpu_from_the_testing_module() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -65,11 +109,9 @@ fn gpu_tests_get_their_gpu_from_the_testing_module() {
     assert!(!files.is_empty(), "no sources under {}", root.display());
     let mut found = Vec::new();
     for path in &files {
-        // The module itself, this file's list, and Reflex's NVIDIA-only live smoke tests (which
-        // skip non-NVIDIA/software adapters and must test Vulkan extension device creation).
+        // The module itself, and this file's list.
         if path.ends_with("melee-gpu/src/testing.rs")
             || path.ends_with("melee-gpu/tests/gpu_tests.rs")
-            || path.ends_with("melee-player/src/reflex.rs")
         {
             continue;
         }
@@ -79,10 +121,13 @@ fn gpu_tests_get_their_gpu_from_the_testing_module() {
         let Some(code) = test_code(path, &text) else {
             continue;
         };
-        for way in WAYS {
-            if code.contains(way) {
-                let shown = path.strip_prefix(&root).unwrap_or(path);
-                found.push(format!("  {}: {way}", shown.display()));
+        let lines: Vec<&str> = code.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            for way in WAYS {
+                if line.contains(way) && !line_allowed(path, &lines, idx) {
+                    let shown = path.strip_prefix(&root).unwrap_or(path);
+                    found.push(format!("  {}: {way}", shown.display()));
+                }
             }
         }
     }

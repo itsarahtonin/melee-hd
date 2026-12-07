@@ -36,6 +36,9 @@ pub struct Painter {
     /// Set when [`Painter::run`] installs or removes CJK fonts after a frame, so [`Window`]
     /// schedules an immediate redraw to apply the updated [`egui::FontDefinitions`].
     fonts_dirty: bool,
+    /// Last timestamp each CJK script was seen in rendered UI text, giving a brief hold-off so
+    /// scrolling CJK entries out of view and back in does not repeatedly reload system fonts.
+    text_font_hold: [Option<std::time::Instant>; 3],
     /// Texture deltas carried over from frames whose swapchain acquisition returned `None`
     /// (`Outdated` / `Timeout` / `Occluded`), so font-atlas uploads are never lost.
     pending_deltas: egui::TexturesDelta,
@@ -186,6 +189,7 @@ impl Painter {
             fonts,
             system_fonts,
             fonts_dirty: false,
+            text_font_hold: [None; 3],
             pending_deltas: egui::TexturesDelta::default(),
         }
     }
@@ -212,8 +216,33 @@ impl Painter {
             run_panel(&self.ctx, panel, input, self.clear, self.focus_ring, wait);
         self.cancel = cancel;
         if self.system_fonts {
+            const TEXT_FONT_HOLD: std::time::Duration = std::time::Duration::from_secs(5);
+            let now = std::time::Instant::now();
+            let active = crate::text::script();
+            let text_mask = crate::fonts::scripts_in_shapes(&out.shapes, active);
+            if text_mask != 0 {
+                crate::fonts::want_async_mask(text_mask);
+            }
+            let mut held_mask = 0u8;
+            for (i, s) in crate::fonts::Script::ALL.into_iter().enumerate() {
+                if (text_mask & s.bit()) != 0 {
+                    self.text_font_hold[i] = Some(now);
+                    held_mask |= s.bit();
+                } else if let Some(seen_at) = self.text_font_hold[i] {
+                    if now.saturating_duration_since(seen_at) < TEXT_FONT_HOLD {
+                        held_mask |= s.bit();
+                    } else {
+                        self.text_font_hold[i] = None;
+                    }
+                }
+            }
             if !egui::Popup::is_any_open(&self.ctx) {
-                crate::fonts::retain_active();
+                let keep_mask = active.map_or(0u8, crate::fonts::Script::bit) | held_mask;
+                crate::fonts::retain_mask(keep_mask);
+            }
+            if crate::fonts::loading() {
+                self.ctx
+                    .request_repaint_after(std::time::Duration::from_millis(50));
             }
             if crate::fonts::sync(&self.ctx, &mut self.fonts) {
                 self.fonts_dirty = true;
@@ -228,14 +257,28 @@ impl Painter {
         if self.system_fonts {
             crate::fonts::sync(&self.ctx, &mut self.fonts);
         }
-        match &self.wait {
+        let out = match &self.wait {
             Some(w) => {
                 let (cancel, out) = run_wait(&self.ctx, input, w);
                 self.cancel = cancel;
                 out
             }
             None => self.ctx.run_ui(input, |_| {}),
+        };
+        if self.system_fonts {
+            let text_mask = crate::fonts::scripts_in_shapes(&out.shapes, crate::text::script());
+            if text_mask != 0 {
+                crate::fonts::want_async_mask(text_mask);
+            }
+            if crate::fonts::loading() {
+                self.ctx
+                    .request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            if crate::fonts::sync(&self.ctx, &mut self.fonts) {
+                self.fonts_dirty = true;
+            }
         }
+        out
     }
 
     /// Paints a frame's shapes into `view`, `w` by `h` pixels.

@@ -30,9 +30,10 @@ pub const MEMORY_HINTS: wgpu::MemoryHints = wgpu::MemoryHints::MemoryUsage;
 
 /// Vulkan loader environment variables that already select or filter ICDs explicitly.
 #[cfg(any(target_os = "linux", test))]
-const VULKAN_ICD_OVERRIDE_VARS: [&str; 4] = [
+const VULKAN_ICD_OVERRIDE_VARS: [&str; 5] = [
     "VK_ICD_FILENAMES",
     "VK_DRIVER_FILES",
+    "VK_ADD_DRIVER_FILES",
     "VK_LOADER_DRIVERS_SELECT",
     "VK_LOADER_DRIVERS_DISABLE",
 ];
@@ -45,6 +46,10 @@ const LINUX_VULKAN_ICD_DIRS: [&str; 3] = [
     "/run/opengl-driver/share/vulkan/icd.d",
 ];
 
+/// Glob filter that disables only Mesa's Lavapipe CPU rasterizer.
+#[cfg(target_os = "linux")]
+const LAVAPIPE_ONLY_FILTER: &str = "*lvp*,*lavapipe*";
+
 /// PCI vendor IDs for common Linux Vulkan hardware drivers.
 #[cfg(any(target_os = "linux", test))]
 const PCI_VENDOR_AMD: u16 = 0x1002;
@@ -55,9 +60,25 @@ const PCI_VENDOR_VIRTIO: u16 = 0x1af4;
 #[cfg(any(target_os = "linux", test))]
 const PCI_VENDOR_INTEL: u16 = 0x8086;
 
-/// Exact `VK_LOADER_DRIVERS_DISABLE` value we set, stored so fallback only removes our own filter.
+/// Outcome of the strictly single-threaded Linux startup Vulkan probe in
+/// [`prefer_hardware_vulkan`], consumed once by [`choose`] so no duplicate Vulkan instance is
+/// created and no environment variable is ever mutated after worker threads exist.
 #[cfg(target_os = "linux")]
-static SUPPRESSED_DRIVERS_FILTER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+enum StashedVulkan {
+    Unprobed,
+    Ready(wgpu::Instance, wgpu::Adapter),
+    NoHardwareGpu,
+}
+
+#[cfg(target_os = "linux")]
+static STASHED_VULKAN: std::sync::Mutex<StashedVulkan> =
+    std::sync::Mutex::new(StashedVulkan::Unprobed);
+
+/// Set to `true` only if `prefer_hardware_vulkan` set `VK_LOADER_DRIVERS_DISABLE` and the Vulkan
+/// driver itself spawned a background thread before we could safely remove it single-threaded.
+#[cfg(target_os = "linux")]
+static VULKAN_FILTER_LEFT_SET: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Parses a `0x...` hex integer from a Linux `/sys/bus/pci/devices/*/{class,vendor}` file.
 #[cfg(any(target_os = "linux", test))]
@@ -197,56 +218,116 @@ fn is_single_threaded() -> bool {
         == Some(1)
 }
 
-/// On Linux, sets `VK_LOADER_DRIVERS_DISABLE` before creating a `wgpu::Instance` whenever the user
-/// hasn't configured Vulkan ICD env vars and a hardware Vulkan ICD manifest exists in standard
-/// directories, skipping Lavapipe and absent PCI vendor ICDs (e.g. `radeon_icd` / `asahi_icd` on
-/// an NVIDIA desktop) so the Vulkan loader does not permanently map 40+ MiB of `libLLVM.so`.
-/// Call once at startup before spawning threads; [`choose`] automatically clears this override and
-/// retries full Vulkan discovery if no hardware Vulkan GPU is found.
+/// Strips any `VK_LOADER_DRIVERS_DISABLE` filter this process left set before spawning an
+/// external child process (`xdg-open`, `ffmpeg`, `fc-list`) so child tools never inherit it.
+pub fn clean_child_env(cmd: &mut std::process::Command) {
+    #[cfg(target_os = "linux")]
+    if VULKAN_FILTER_LEFT_SET.load(std::sync::atomic::Ordering::Acquire) {
+        cmd.env_remove("VK_LOADER_DRIVERS_DISABLE");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
+}
+
+/// On Linux, probes hardware Vulkan strictly single-threaded at process startup before any worker
+/// thread exists, temporarily setting `VK_LOADER_DRIVERS_DISABLE` to skip Lavapipe and absent PCI
+/// vendor ICDs (e.g. `radeon_icd` / `asahi_icd` on an NVIDIA desktop) so the Vulkan loader never
+/// permanently maps 40+ MiB of `libLLVM.so`.
+///
+/// The verified `(Instance, Adapter)` (or `NoHardwareGpu` note) is stashed for [`choose`] to
+/// consume without duplicate instance creation, and `VK_LOADER_DRIVERS_DISABLE` is removed before
+/// returning whenever the process is still single-threaded (never mutated once another thread
+/// exists). If a mixed platform+PCI GPU setup misses on the PCI filter, a second Lavapipe-only
+/// pass catches it; if neither finds a hardware Vulkan GPU, [`choose`] tries GL before Lavapipe.
 pub fn prefer_hardware_vulkan() {
     #[cfg(target_os = "linux")]
     {
-        let mut slot = SUPPRESSED_DRIVERS_FILTER
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if slot.is_some() {
+        use std::sync::atomic::Ordering;
+        if !is_single_threaded() {
+            return;
+        }
+        if let Some(backends) = wgpu::Backends::from_env()
+            && !backends.contains(wgpu::Backends::VULKAN)
+        {
             return;
         }
         let dirs: [&std::path::Path; 3] = LINUX_VULKAN_ICD_DIRS.map(std::path::Path::new);
         let is_64bit = cfg!(target_pointer_width = "64");
-        if should_suppress_lavapipe(|var| std::env::var_os(var).is_some(), &dirs, is_64bit) {
-            let vendors = pci_display_vendors_in(std::path::Path::new("/sys/bus/pci/devices"));
-            let filter = vulkan_disable_filter(&vendors, cfg!(target_arch = "aarch64"));
-            // SAFETY: Called before spawning threads (or verified single-threaded in `choose`),
-            // and only sets `VK_LOADER_DRIVERS_DISABLE` when none of the Vulkan ICD override env
-            // vars are present.
-            unsafe {
-                std::env::set_var("VK_LOADER_DRIVERS_DISABLE", &filter);
-            }
-            *slot = Some(filter);
+        if !should_suppress_lavapipe(|var| std::env::var_os(var).is_some(), &dirs, is_64bit) {
+            return;
         }
-    }
-}
+        let mut stashed = STASHED_VULKAN.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*stashed, StashedVulkan::Unprobed) {
+            return;
+        }
+        let vendors = pci_display_vendors_in(std::path::Path::new("/sys/bus/pci/devices"));
+        let filter = vulkan_disable_filter(&vendors, cfg!(target_arch = "aarch64"));
 
-#[cfg(target_os = "linux")]
-fn restore_vulkan_drivers_if_suppressed() -> bool {
-    let prev = SUPPRESSED_DRIVERS_FILTER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    let Some(expected) = prev else {
-        return false;
-    };
-    if std::env::var_os("VK_LOADER_DRIVERS_DISABLE").as_deref()
-        == Some(std::ffi::OsStr::new(expected.as_str()))
-    {
-        // SAFETY: Only reached on fallback when filtered Vulkan discovery found no hardware GPU
-        // after we set `VK_LOADER_DRIVERS_DISABLE` ourselves.
+        let finish_env = |expected: &str| {
+            if is_single_threaded() {
+                if std::env::var_os("VK_LOADER_DRIVERS_DISABLE").as_deref()
+                    == Some(std::ffi::OsStr::new(expected))
+                {
+                    // SAFETY: Verified `Threads: 1` immediately above; no other thread exists.
+                    unsafe {
+                        std::env::remove_var("VK_LOADER_DRIVERS_DISABLE");
+                    }
+                }
+            } else {
+                // Driver spawned a worker thread; never mutate the environment multi-threaded.
+                VULKAN_FILTER_LEFT_SET.store(true, Ordering::Release);
+            }
+        };
+
+        let probe_vk = || {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+            });
+            match suitable(&instance) {
+                Ok(adapter) if !software(&adapter.get_info()) => Some((instance, adapter)),
+                _ => {
+                    drop(instance);
+                    None
+                }
+            }
+        };
+
+        // Pass 1: skip Lavapipe + absent PCI display vendors.
+        // SAFETY: Verified `is_single_threaded()` above before any worker thread is spawned.
         unsafe {
-            std::env::remove_var("VK_LOADER_DRIVERS_DISABLE");
+            std::env::set_var("VK_LOADER_DRIVERS_DISABLE", &filter);
         }
+        if let Some((instance, adapter)) = probe_vk() {
+            finish_env(&filter);
+            *stashed = StashedVulkan::Ready(instance, adapter);
+            return;
+        }
+
+        // Pass 2: if Pass 1 filtered beyond Lavapipe (e.g. mixed non-PCI platform GPU + PCIe GPU),
+        // retry with only Lavapipe disabled while still single-threaded.
+        let mut active_filter = filter.as_str();
+        if filter != LAVAPIPE_ONLY_FILTER && is_single_threaded() {
+            // SAFETY: Verified `is_single_threaded()` above.
+            unsafe {
+                std::env::set_var("VK_LOADER_DRIVERS_DISABLE", LAVAPIPE_ONLY_FILTER);
+            }
+            active_filter = LAVAPIPE_ONLY_FILTER;
+            if let Some((instance, adapter)) = probe_vk() {
+                finish_env(active_filter);
+                *stashed = StashedVulkan::Ready(instance, adapter);
+                return;
+            }
+        }
+
+        finish_env(active_filter);
+        if VULKAN_FILTER_LEFT_SET.load(Ordering::Acquire) {
+            eprintln!(
+                "gpu: no hardware Vulkan adapter found under VK_LOADER_DRIVERS_DISABLE={active_filter}, and the driver spawned threads before it could be cleared safely; trying OpenGL first (set VK_LOADER_DRIVERS_DISABLE=\"\" to disable filtering)"
+            );
+        }
+        *stashed = StashedVulkan::NoHardwareGpu;
     }
-    true
 }
 
 /// The limits the renderers use: wgpu's downlevel defaults (what every backend wgpu runs on has),
@@ -374,35 +455,30 @@ pub fn choose(
     display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
 ) -> Result<(wgpu::Instance, wgpu::Adapter, Chosen), String> {
     #[cfg(target_os = "linux")]
-    if is_single_threaded() {
-        prefer_hardware_vulkan();
-    }
+    prefer_hardware_vulkan();
+    #[cfg(target_os = "linux")]
+    let stashed = std::mem::replace(
+        &mut *STASHED_VULKAN.lock().unwrap_or_else(|e| e.into_inner()),
+        StashedVulkan::Unprobed,
+    );
     let base = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     if let Some(backends) = wgpu::Backends::from_env() {
+        #[cfg(target_os = "linux")]
+        if backends == wgpu::Backends::VULKAN
+            && let StashedVulkan::Ready(instance, adapter) = stashed
+        {
+            return Ok((instance, adapter, Chosen::FromEnv));
+        }
+        #[cfg(target_os = "linux")]
+        drop(stashed);
+        #[cfg(not(target_os = "linux"))]
+        let _ = backends;
         let desc = match display {
             Some(d) => base.with_display_handle(d),
             None => base,
         };
         let instance = wgpu::Instance::new(desc);
-        match suitable(&instance) {
-            Ok(adapter) => return Ok((instance, adapter, Chosen::FromEnv)),
-            Err(err) => {
-                #[cfg(target_os = "linux")]
-                if backends.contains(wgpu::Backends::VULKAN)
-                    && restore_vulkan_drivers_if_suppressed()
-                {
-                    let retry = wgpu::Instance::new(wgpu::InstanceDescriptor {
-                        backends: wgpu::Backends::VULKAN,
-                        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
-                    });
-                    if let Ok(adapter) = suitable(&retry) {
-                        return Ok((retry, adapter, Chosen::FromEnv));
-                    }
-                }
-                let _ = backends;
-                return Err(err);
-            }
-        }
+        return suitable(&instance).map(|adapter| (instance, adapter, Chosen::FromEnv));
     }
     let make_primary = || {
         wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -410,6 +486,46 @@ pub fn choose(
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         })
     };
+    let make_gl = |display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>| {
+        let desc = wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::GL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        };
+        let desc = match display {
+            Some(d) => desc.with_display_handle(d),
+            None => desc,
+        };
+        wgpu::Instance::new(desc)
+    };
+    #[cfg(target_os = "linux")]
+    match stashed {
+        StashedVulkan::Ready(primary, adapter) => {
+            return Ok((primary, adapter, Chosen::Primary));
+        }
+        StashedVulkan::NoHardwareGpu => {
+            // Startup single-threaded probe found no hardware Vulkan GPU: check GL first so
+            // GL-only hardware avoids loading Lavapipe / libLLVM. If GL also has no hardware GPU,
+            // retry Vulkan (unfiltered whenever `prefer_hardware_vulkan` stayed single-threaded).
+            let gl = make_gl(display);
+            let second = suitable(&gl);
+            if let Ok(a) = &second
+                && !software(&a.get_info())
+            {
+                return Ok((gl, second.expect("an adapter"), Chosen::Fallback));
+            }
+            let primary = make_primary();
+            let first = suitable(&primary);
+            let class =
+                |r: &Result<wgpu::Adapter, String>| r.as_ref().ok().map(|a| kind(&a.get_info()));
+            return match (pick(class(&first), class(&second)), first, second) {
+                (Some(Chosen::Primary), Ok(a), _) => Ok((primary, a, Chosen::Primary)),
+                (Some(Chosen::Fallback), _, Ok(a)) => Ok((gl, a, Chosen::Fallback)),
+                (_, Err(p), Err(g)) => Err(format!("{p}; on OpenGL: {g}")),
+                _ => unreachable!("pick takes an adapter there is"),
+            };
+        }
+        StashedVulkan::Unprobed => {}
+    }
     let primary = make_primary();
     let first = suitable(&primary);
     // A GPU there is taken without asking GL (its instance costs a context).
@@ -418,28 +534,7 @@ pub fn choose(
     {
         return Ok((primary, first.expect("an adapter"), Chosen::Primary));
     }
-    #[cfg(target_os = "linux")]
-    let (primary, first) = if restore_vulkan_drivers_if_suppressed() {
-        let retry = make_primary();
-        let adapter = suitable(&retry);
-        if let Ok(a) = &adapter
-            && !software(&a.get_info())
-        {
-            return Ok((retry, adapter.expect("an adapter"), Chosen::Primary));
-        }
-        (retry, adapter)
-    } else {
-        (primary, first)
-    };
-    let desc = wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::GL,
-        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
-    };
-    let desc = match display {
-        Some(d) => desc.with_display_handle(d),
-        None => desc,
-    };
-    let gl = wgpu::Instance::new(desc);
+    let gl = make_gl(display);
     let second = suitable(&gl);
     let class = |r: &Result<wgpu::Adapter, String>| r.as_ref().ok().map(|a| kind(&a.get_info()));
     match (pick(class(&first), class(&second)), first, second) {

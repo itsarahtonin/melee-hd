@@ -627,6 +627,7 @@ impl Video {
             ));
         }
         let mut cmd = Command::new("ffmpeg");
+        melee_gpu::needs::clean_child_env(&mut cmd);
         cmd.args(ffmpeg_args(config, size, path))
             .stdin(Stdio::piped())
             .stdout(Stdio::null());

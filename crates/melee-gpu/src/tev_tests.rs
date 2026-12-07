@@ -1885,6 +1885,33 @@ fn managed_pipeline_cache_releases_when_idle_and_reloads_on_demand() {
         "second compile burst should persist updated cache before release"
     );
 
+    // Preloading warms the cache for render-thread `lease_loaded()` without marking it dirty, so
+    // releasing an unused preloaded cache never triggers a redundant save.
+    let saves_after_bursts = saves.load(Ordering::Relaxed);
+    cache.preload();
+    assert!(cache.is_loaded());
+    {
+        let render_lease = cache.lease_loaded();
+        assert!(
+            render_lease.as_ref().is_some(),
+            "preloaded cache must be available to render-thread lease_loaded()"
+        );
+    }
+    assert!(cache.release_if_idle());
+    assert!(!cache.is_loaded());
+
+    // Preload again without compiling anything: release must skip saving (not dirty).
+    let saves_before_clean = saves.load(Ordering::Relaxed);
+    cache.preload();
+    assert!(cache.is_loaded());
+    assert!(cache.release_if_idle());
+    assert_eq!(
+        saves.load(Ordering::Relaxed),
+        saves_before_clean,
+        "preloaded cache with no compiles must not invoke saver on idle release"
+    );
+    assert!(saves_before_clean >= saves_after_bursts);
+
     // An active lease defers release until the lease drops and `release_if_pending` runs.
     let lease = cache.lease();
     assert!(cache.is_loaded());
@@ -1893,4 +1920,21 @@ fn managed_pipeline_cache_releases_when_idle_and_reloads_on_demand() {
     drop(lease);
     assert!(cache.release_if_pending());
     assert!(!cache.is_loaded());
+}
+
+#[test]
+fn merge_pipelines_script_matches_uid_words() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/bench/merge-pipelines.py");
+    let text = std::fs::read_to_string(&path).expect("read tools/bench/merge-pipelines.py");
+    let found = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("UID_WORDS = "))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .expect("UID_WORDS = N constant in tools/bench/merge-pipelines.py");
+    assert_eq!(
+        found,
+        tev::UID_WORDS,
+        "tools/bench/merge-pipelines.py UID_WORDS must match tev::UID_WORDS"
+    );
 }

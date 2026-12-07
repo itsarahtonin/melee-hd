@@ -30,6 +30,10 @@ impl Script {
         self as usize
     }
 
+    pub(crate) fn bit(self) -> u8 {
+        1u8 << self.index()
+    }
+
     /// Its name in the log.
     pub fn name(self) -> &'static str {
         match self {
@@ -111,7 +115,9 @@ fn candidates(s: Script) -> Vec<(PathBuf, u32)> {
 /// Fallback candidates queried only when none of [`candidates`] exist on disk.
 #[cfg(not(any(windows, target_os = "macos")))]
 fn fallback_candidates(s: Script) -> Vec<(PathBuf, u32)> {
-    match std::process::Command::new("fc-list")
+    let mut cmd = std::process::Command::new("fc-list");
+    melee_gpu::needs::clean_child_env(&mut cmd);
+    match cmd
         .args([
             &format!(":lang={}", s.fontconfig_lang()),
             "-f",
@@ -430,7 +436,10 @@ impl State {
     }
 
     fn retain_only(&self, keep: Option<Script>) {
-        let keep_mask = keep.map_or(0u8, |s| 1u8 << s.index());
+        self.retain_mask(keep.map_or(0u8, Script::bit));
+    }
+
+    fn retain_mask(&self, keep_mask: u8) {
         if (self.active_mask.load(Ordering::Acquire) & !keep_mask) == 0 {
             return;
         }
@@ -439,7 +448,7 @@ impl State {
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             let mut changed = false;
             for s in Script::ALL {
-                if Some(s) == keep {
+                if (keep_mask & s.bit()) != 0 {
                     continue;
                 }
                 let slot = &mut slots[s.index()];
@@ -540,15 +549,89 @@ pub fn want_async(s: Script) {
     STATE.want_async(s);
 }
 
+/// Loads every script whose [`Script::bit`] is set in `mask` asynchronously.
+pub fn want_async_mask(mask: u8) {
+    for s in Script::ALL {
+        if (mask & s.bit()) != 0 {
+            STATE.want_async(s);
+        }
+    }
+}
+
 /// Releases every CJK script font other than `keep`, so switching back to a Latin language (or
 /// closing the Language dropdown) drops unused font memory on the next [`sync`].
 pub fn retain_only(keep: Option<Script>) {
     STATE.retain_only(keep);
 }
 
-/// Releases any temporary CJK fonts not needed by the active UI language (`crate::text::script`).
-pub fn retain_active() {
-    STATE.retain_only(crate::text::script());
+/// Releases every CJK script font whose [`Script::bit`] is not set in `keep_mask`.
+pub fn retain_mask(keep_mask: u8) {
+    STATE.retain_mask(keep_mask);
+}
+
+/// Returns the bitmask of CJK scripts needed to render `text` without fallback boxes (e.g.
+/// Japanese player tags or CJK folder names in Recordings while the UI language is Latin).
+/// Hangul selects Korean, Kana selects Japanese, and Han/CJK punctuation uses Chinese when
+/// `active` is Chinese and Japanese otherwise.
+pub fn scripts_in_text(text: &str, active: Option<Script>) -> u8 {
+    let mut mask = 0u8;
+    for ch in text.chars() {
+        let code = ch as u32;
+        if code < 0x1100 {
+            continue;
+        }
+        if matches!(
+            code,
+            0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7AF | 0xD7B0..=0xD7FF
+        ) {
+            mask |= Script::Korean.bit();
+        } else if matches!(
+            code,
+            0x3040..=0x309F | 0x30A0..=0x30FF | 0x31F0..=0x31FF | 0xFF65..=0xFF9F
+        ) {
+            mask |= Script::Japanese.bit();
+        } else if matches!(
+            code,
+            0x3000..=0x303F
+                | 0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF
+                | 0xF900..=0xFAFF
+                | 0xFF00..=0xFF64
+                | 0xFFE0..=0xFFEF
+                | 0x20000..=0x2FA1F
+        ) {
+            let han = if active == Some(Script::Chinese) {
+                Script::Chinese
+            } else {
+                Script::Japanese
+            };
+            mask |= han.bit();
+        }
+    }
+    mask
+}
+
+fn collect_shape_scripts(shape: &egui::epaint::Shape, active: Option<Script>, mask: &mut u8) {
+    match shape {
+        egui::epaint::Shape::Text(t) => {
+            *mask |= scripts_in_text(t.galley.text(), active);
+        }
+        egui::epaint::Shape::Vec(children) => {
+            for child in children {
+                collect_shape_scripts(child, active, mask);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns the bitmask of CJK scripts required by all text shapes rendered in `shapes`.
+pub fn scripts_in_shapes(shapes: &[egui::epaint::ClippedShape], active: Option<Script>) -> u8 {
+    let mut mask = 0u8;
+    for clipped in shapes {
+        collect_shape_scripts(&clipped.shape, active, &mut mask);
+    }
+    mask
 }
 
 /// Whether any asynchronous system font load is still in flight.
@@ -688,6 +771,13 @@ mod tests {
         );
     }
 
+    /// Steps `ctx` one empty frame and clears its `TexturesDelta` so debug `epaint` drop asserts
+    /// do not fire in headless unit tests.
+    fn step_ui(ctx: &egui::Context) {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.textures_delta.clear();
+    }
+
     /// Each script has fonts to try, and wanting one the system has adds it to a context's
     /// fonts after egui's own, once, and releasing it removes it again.
     #[test]
@@ -708,7 +798,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut seen = 0;
         assert!(state.sync_for(&ctx, &mut seen, None));
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        step_ui(&ctx);
         let name = format!("system {}", s.name());
         ctx.fonts(|f| {
             let proportional = &f.definitions().families[&egui::FontFamily::Proportional];
@@ -723,7 +813,7 @@ mod tests {
         state.retain_only(None);
         assert_eq!(state.loaded_bytes(), 0);
         assert!(state.sync_for(&ctx, &mut seen, None));
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        step_ui(&ctx);
         ctx.fonts(|f| {
             assert!(!f.definitions().font_data.contains_key(&name));
         });
@@ -784,7 +874,7 @@ mod tests {
             );
             assert_eq!(crate::text::LANGUAGES[shown].key, lang.key);
             assert!(!state.sync_for(&ctx, &mut seen, None));
-            let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+            step_ui(&ctx);
             assert_eq!(
                 state.loaded_bytes(),
                 0,
@@ -834,7 +924,7 @@ mod tests {
             assert_eq!(crate::text::LANGUAGES[shown].key, key);
             assert_eq!(state.loaded_bytes(), sample.len());
             assert!(state.sync_for(&ctx, &mut seen, Some(script)));
-            let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+            step_ui(&ctx);
 
             let name = format!("system {}", script.name());
             ctx.fonts(|f| {
@@ -870,7 +960,7 @@ mod tests {
         assert_eq!(crate::text::LANGUAGES[shown].key, "en");
         assert_eq!(state.loaded_bytes(), 0);
         assert!(state.sync_for(&ctx, &mut seen, None));
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        step_ui(&ctx);
 
         let has_system = ctx.fonts(|f| {
             f.definitions()
@@ -917,5 +1007,53 @@ mod tests {
             weak.upgrade().is_none(),
             "stale async font load must be dropped immediately"
         );
+    }
+
+    #[test]
+    fn scripts_in_text_detects_cjk_tags_and_paths_without_triggering_on_latin() {
+        assert_eq!(scripts_in_text("Fox (CPU 9) vs Marth — Battle", None), 0);
+        assert_eq!(scripts_in_text("Español / Português / Français", None), 0);
+        // Japanese player tags & folders trigger Japanese under Latin UI languages.
+        assert_eq!(
+            scripts_in_text("あむさ vs マルス (対戦フォルダ)", None),
+            Script::Japanese.bit()
+        );
+        // Han characters prefer Chinese when the active UI language is Simplified Chinese.
+        assert_eq!(
+            scripts_in_text("比赛录像", Some(Script::Chinese)),
+            Script::Chinese.bit()
+        );
+        // Hangul selects Korean; mixed Hangul + Japanese selects both.
+        assert_eq!(scripts_in_text("한국어 폴더", None), Script::Korean.bit());
+        assert_eq!(
+            scripts_in_text("한국어 vs テスト", None),
+            Script::Korean.bit() | Script::Japanese.bit()
+        );
+    }
+
+    #[test]
+    fn retain_mask_keeps_visible_cjk_scripts_and_drops_unneeded_ones() {
+        let state = State::new();
+        let sample = Arc::new(synthetic_font_bytes());
+        let load = |_: Script| make_font_data(sample.clone(), 0);
+        assert!(state.want_with(Script::Japanese, load));
+        assert!(state.want_with(Script::Korean, load));
+        assert!(state.want_with(Script::Chinese, load));
+
+        let ja_weak = state.font_weak(Script::Japanese).unwrap();
+        let ko_weak = state.font_weak(Script::Korean).unwrap();
+        let zh_weak = state.font_weak(Script::Chinese).unwrap();
+
+        // Keep Japanese (e.g. visible replay tag) + Chinese (e.g. active language); drop Korean.
+        state.retain_mask(Script::Japanese.bit() | Script::Chinese.bit());
+        assert!(ja_weak.upgrade().is_some());
+        assert!(zh_weak.upgrade().is_some());
+        assert!(ko_weak.upgrade().is_none());
+
+        // Leaving CJK text behind in English drops everything.
+        state.retain_mask(0);
+        assert!(ja_weak.upgrade().is_none());
+        assert!(zh_weak.upgrade().is_none());
+        assert_eq!(state.loaded_bytes(), 0);
     }
 }

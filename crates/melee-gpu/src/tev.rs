@@ -1317,6 +1317,36 @@ impl Specializer {
                                         jobs.active += 1;
                                         break j;
                                     }
+                                    if jobs.fully_idle() && maker.cache.is_loaded() {
+                                        // Hold the driver cache warm across a sustained quiet
+                                        // window so mid-match shaders and render-thread compiles
+                                        // never thrash disk reloads or run uncached, releasing it
+                                        // once shader compilation truly settles.
+                                        #[cfg(not(test))]
+                                        const CACHE_IDLE_RELEASE: Duration =
+                                            Duration::from_secs(15);
+                                        #[cfg(test)]
+                                        const CACHE_IDLE_RELEASE: Duration =
+                                            Duration::from_millis(200);
+                                        let (guard, timeout) = queue
+                                            .cond
+                                            .wait_timeout(jobs, CACHE_IDLE_RELEASE)
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        jobs = guard;
+                                        if timeout.timed_out()
+                                            && !jobs.closed
+                                            && jobs.fully_idle()
+                                            && maker.cache.is_loaded()
+                                        {
+                                            drop(jobs);
+                                            maker.cache.release_if_idle();
+                                            jobs = queue
+                                                .jobs
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                        }
+                                        continue;
+                                    }
                                     jobs = queue.cond.wait(jobs).unwrap_or_else(|e| e.into_inner());
                                 }
                             };
@@ -1328,15 +1358,9 @@ impl Specializer {
                             #[cfg(test)]
                             queue.hold(&job);
                             let result = make_checked(&maker, &modules, &job, SlotMode::Blocking);
-                            let (drained, fully_idle) = active.finish();
+                            let (drained, _fully_idle) = active.finish();
                             if tx.send(result).is_err() {
-                                if fully_idle {
-                                    maker.cache.release_if_idle();
-                                }
                                 return;
-                            }
-                            if fully_idle {
-                                maker.cache.release_if_idle();
                             }
                             if drained {
                                 trim_heap();

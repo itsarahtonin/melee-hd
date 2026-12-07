@@ -981,9 +981,9 @@ pub fn reveal(path: &Path) {
             .arg(path)
             .spawn()
     } else {
-        std::process::Command::new("xdg-open")
-            .arg(path.parent().unwrap_or(Path::new(".")))
-            .spawn()
+        let mut c = std::process::Command::new("xdg-open");
+        melee_gpu::needs::clean_child_env(&mut c);
+        c.arg(path.parent().unwrap_or(Path::new("."))).spawn()
     };
     match r {
         // Waited for, so it doesn't linger as a zombie until the player quits (xdg-open

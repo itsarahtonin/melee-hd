@@ -1208,21 +1208,23 @@ mod tests {
         }
     }
 
-    /// Live NVIDIA GPU smoke test for Vulkan `VK_NV_low_latency2`. Cleanly skips on non-NVIDIA
-    /// adapters or headless CI without a Vulkan GPU.
+    /// Live NVIDIA GPU smoke test for Vulkan `VK_NV_low_latency2`. Opt-in (`--ignored`) so
+    /// normal `cargo test` never creates extra per-test devices on NVIDIA Windows drivers.
     #[cfg(windows)]
     #[test]
+    #[ignore = "live NVIDIA GPU smoke test; creates its own device"]
     fn live_vulkan_low_latency2_smoke() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        let Ok(adapter) =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(
+            // gpu_tests: allow-own-device
+            &wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 ..Default::default()
-            }))
-        else {
+            },
+        )) else {
             eprintln!("SKIP live_vulkan_low_latency2_smoke: no Vulkan adapter");
             return;
         };
@@ -1331,21 +1333,23 @@ mod tests {
         drop(surface);
     }
 
-    /// Live NVIDIA GPU smoke test for DX12 dynamic `nvapi64.dll`. Cleanly skips on non-NVIDIA
-    /// adapters or headless CI without a DX12 GPU.
+    /// Live NVIDIA GPU smoke test for DX12 dynamic `nvapi64.dll`. Opt-in (`--ignored`) so normal
+    /// `cargo test` never creates extra per-test devices on NVIDIA Windows drivers.
     #[cfg(windows)]
     #[test]
+    #[ignore = "live NVIDIA GPU smoke test; creates its own device"]
     fn live_dx12_nvapi_smoke() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::DX12,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        let Ok(adapter) =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(
+            // gpu_tests: allow-own-device
+            &wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 ..Default::default()
-            }))
-        else {
+            },
+        )) else {
             eprintln!("SKIP live_dx12_nvapi_smoke: no DX12 adapter");
             return;
         };

@@ -6800,9 +6800,6 @@ static FIRST_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 
 fn main() -> ExitCode {
     progress::launched();
-    // On Linux, suppress Mesa Lavapipe before any threads or `wgpu::Instance` start when a
-    // hardware Vulkan ICD is present (falls back to Lavapipe automatically if hardware fails).
-    melee_gpu::needs::prefer_hardware_vulkan();
     console::attach();
     // Each panic's place, kept for the bug report.
     report::install_hook();
@@ -6905,6 +6902,10 @@ fn main() -> ExitCode {
         args.hidden |= dolphin::dump_config(&args).any();
     }
     let hidden = args.comm.is_some() && args.hidden;
+    // On Linux, probe hardware Vulkan strictly single-threaded before spawning any worker thread
+    // (after non-GPU CLI subcommands have already returned) so `VK_LOADER_DRIVERS_DISABLE` is
+    // never mutated multi-threaded and the probed `(Instance, Adapter)` is reused by `choose()`.
+    melee_gpu::needs::prefer_hardware_vulkan();
     let gpu = (args.bench.is_none() && args.settings_shot.is_none() && !hidden).then(start_gpu);
     // Load the kept language (and any CJK system font it needs) after spawning `start_gpu()` so
     // font disk I/O / `fc-list` overlaps with GPU init and never runs for headless CLI subcommands.

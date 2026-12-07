@@ -739,6 +739,7 @@ impl Maker {
         r.xfb_readback = false;
         r.set_timer(self.timer.clone());
         r.share_specialized(Some(self.specialized.clone()));
+        self.pipeline_cache.preload();
         r.share_managed_pipeline_cache(self.pipeline_cache.clone());
         r.share_anisotropy(ANISOTROPY.clone());
         r
