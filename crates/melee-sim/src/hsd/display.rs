@@ -942,14 +942,15 @@ pub fn pobj_disp(
     trsp: u32,
     rendermode: u32,
 ) {
-    if objs.pobjs[p].flags & CULL_BOTH == CULL_BOTH {
+    let pobj = &objs.pobjs[p];
+    if pobj.flags & CULL_BOTH == CULL_BOTH {
         return;
     }
-    match objs.pobjs[p].ty() {
+    match pobj.ty() {
         pobj::SKIN => {
             // `HSD_PObjSetMtxMark` never stores a mark, so the shared joint's setup always
             // runs.
-            if let Binding::Skin(Some(s)) = objs.pobjs[p].u {
+            if let Binding::Skin(Some(s)) = pobj.u {
                 jobj::setup_matrix(objs, data, Some(s));
             }
         }
@@ -962,7 +963,10 @@ pub fn pobj_disp(
                 panic!("an enveloped shape without envelopes");
             };
             setup_envelopes(objs, data, j, &envs);
-            objs.pobjs[p].u = Binding::Envelopes(envs);
+            let old = std::mem::replace(&mut objs.pobjs[p].u, Binding::Envelopes(envs));
+            if matches!(old, Binding::Skin(None)) {
+                std::mem::forget(old);
+            }
         }
         pobj::SHAPEANIM => shape_anim_buffers(objs, data, p),
         _ => {}
@@ -1066,7 +1070,12 @@ fn setup_envelopes(objs: &mut Objects, data: &Archives, j: JObjId, envs: &pobj::
         }
         true
     };
-    for env in envs.iter().take(ENVELOPE_MAX) {
+    let joints = envs.joints();
+    let mut start = 0usize;
+    for &end in envs.ends_slice().iter().take(ENVELOPE_MAX) {
+        let end = usize::from(end);
+        let env = &joints[start..end];
+        start = end;
         let first = env.first().expect("an empty envelope");
         if first.weight >= 1.0 {
             jobj::setup_matrix(objs, data, first.jobj);
@@ -1142,20 +1151,26 @@ fn push_light_set(
     if objs.display.state_only {
         return;
     }
+    let d = &mut objs.display;
+    let n = d.light_sets.len() as u16;
+    d.draws.push(if after_render_mode {
+        Draw::LightsAfterRenderMode(n)
+    } else {
+        Draw::Lights(n)
+    });
+    d.light_sets.push(LightSet::default());
+    let set = d.light_sets.last_mut().unwrap();
     let l = &objs.lobjs;
-    let mut set = LightSet {
-        nb_active: l.nb_active,
-        mask_diffuse: l.lightmask_diffuse,
-        mask_specular: l.lightmask_specular,
-        mask_attnfunc: l.lightmask_attnfunc,
-        mask_alpha: l.lightmask_alpha,
-        view_mtx: objs.cobjs[c].view_mtx,
-        ..LightSet::default()
-    };
+    set.nb_active = l.nb_active;
+    set.mask_diffuse = l.lightmask_diffuse;
+    set.mask_specular = l.lightmask_specular;
+    set.mask_attnfunc = l.lightmask_attnfunc;
+    set.mask_alpha = l.lightmask_alpha;
+    set.view_mtx = objs.cobjs[c].view_mtx;
     for ((slot, a), &spec_src) in set.active.iter_mut().zip(&l.active).zip(spec_srcs) {
-        *slot = a.map(|lobj| {
+        if let Some(lobj) = *a {
             let o = &l[lobj];
-            ActiveLight {
+            *slot = Some(ActiveLight {
                 lobj,
                 id: o.id,
                 spec_id: o.spec_id,
@@ -1164,17 +1179,9 @@ fn push_light_set(
                 spec_src,
                 light: o.light,
                 spec: o.spec,
-            }
-        });
+            });
+        }
     }
-    let d = &mut objs.display;
-    let n = d.light_sets.len() as u16;
-    d.draws.push(if after_render_mode {
-        Draw::LightsAfterRenderMode(n)
-    } else {
-        Draw::Lights(n)
-    });
-    d.light_sets.push(set);
 }
 
 /// [`lobj_setup_init`]'s light setup, returning each active slot's pre-transform specular input

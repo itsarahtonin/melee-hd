@@ -115,75 +115,144 @@ unsafe fn concat_fma(a: &[[f32; 4]; 3], b: &[[f32; 4]; 3]) -> Option<[[f32; 4]; 
     // checked; the loads and stores are of four-float rows.
     unsafe {
         let load = |r: &[f32; 4]| _mm_loadu_ps(r.as_ptr());
-        // Lanes that aren't a normal float or a zero: magnitude bits at least the
-        // infinity's, or nonzero and below the smallest normal's.
         let abs_mask = _mm_set1_epi32(0x7FFF_FFFF);
         let max_finite = _mm_set1_epi32(0x7F7F_FFFF);
         let min_normal = _mm_set1_epi32(0x0080_0000);
         let zero = _mm_setzero_si128();
-        let odd = |v: __m128| {
-            let m = _mm_and_si128(_mm_castps_si128(v), abs_mask);
-            let special = _mm_cmpgt_epi32(m, max_finite);
-            let subnormal = _mm_and_si128(_mm_cmpgt_epi32(m, zero), _mm_cmpgt_epi32(min_normal, m));
-            _mm_or_si128(special, subnormal)
-        };
+        // Batch input validation across all 6 rows: any Inf/NaN pushes `max_m > max_finite`;
+        // any subnormal pulls `min_nz < min_normal` (zeros are lifted to `0xFFFF_FFFF` so
+        // unsigned `_mm_min_epu32` ignores them).
         let (ar, br) = (a.map(|r| load(&r)), b.map(|r| load(&r)));
-        let mut bad = zero;
+        let mut max_m = zero;
+        let mut min_nz = _mm_set1_epi32(-1);
         for v in ar.iter().chain(&br) {
-            bad = _mm_or_si128(bad, odd(*v));
+            let m = _mm_and_si128(_mm_castps_si128(*v), abs_mask);
+            max_m = _mm_max_epi32(max_m, m);
+            let nz = _mm_or_si128(m, _mm_cmpeq_epi32(m, zero));
+            min_nz = _mm_min_epu32(min_nz, nz);
         }
-        if _mm_testz_si128(bad, bad) == 0 {
+        let in_bad = _mm_or_si128(
+            _mm_cmpgt_epi32(max_m, max_finite),
+            _mm_cmpgt_epi32(min_normal, _mm_min_epu32(min_nz, min_normal)),
+        );
+        if _mm_testz_si128(in_bad, in_bad) == 0 {
             return None;
         }
         // Each row of `b` as two pairs of doubles: columns 0 and 1, columns 2 and 3.
         let lo = br.map(|v| _mm_cvtps_pd(v));
         let hi = br.map(|v| _mm_cvtps_pd(_mm_movehl_ps(v, v)));
-        // `frsp`: to the nearest single and back (a NaN is caught by `rare` first).
+        // `frsp`: to the nearest single and back. Since every input is a finite f32,
+        // `b * a` has magnitude <= 1.16e77 (never NaN or Inf in f64), and `fma(finite, finite, s)`
+        // where `s` is finite or +/-Inf can never produce NaN; any +/-Inf or subnormal output is
+        // caught by the output check below.
         let frsp = |x: __m128d| _mm_cvtps_pd(_mm_cvtpd_ps(x));
         let low29 = _mm_set1_epi64x(0x1FFF_FFFF);
         let half = _mm_set1_epi64x(0x1000_0000);
-        // A fused `x · c + s` whose result the scalar op's rare path may change: a NaN, or
-        // exactly halfway between two singles with a nonzero error from the double rounding
-        // (the error worked out as the scalar op does; a zero one leaves the result alone in
-        // both modes). Products of short mantissas land halfway often, exactly.
-        let rare = |x: __m128d, c: __m128d, s: __m128d, r: __m128d| {
-            let bits = _mm_and_si128(_mm_castpd_si128(r), low29);
-            let halfway = _mm_cmpeq_epi64(bits, half);
-            let a_prime = _mm_sub_pd(s, r);
-            let b_prime = _mm_add_pd(r, a_prime);
-            let error = _mm_add_pd(_mm_fmadd_pd(x, c, a_prime), _mm_sub_pd(s, b_prime));
-            let off = _mm_castpd_si128(_mm_cmpneq_pd(error, _mm_setzero_pd()));
-            let nan = _mm_castpd_si128(_mm_cmpunord_pd(r, r));
-            _mm_or_si128(_mm_and_si128(halfway, off), nan)
-        };
-        // Columns 2 and 3 take a fourth step: (0, 1) times the row's translation.
         let unit = _mm_set_pd(1.0, 0.0);
-        let mut flags = zero;
+        let mut half_flags = zero;
+        let mut out_max = zero;
+        let mut out_min = _mm_set1_epi32(-1);
         let mut out = [[0.0f32; 4]; 3];
         for (o, ai) in out.iter_mut().zip(a) {
-            let c = |k: usize| _mm_set1_pd(f64::from(ai[k]));
+            let c0 = _mm_set1_pd(f64::from(ai[0]));
+            let c1 = _mm_set1_pd(f64::from(ai[1]));
+            let c2 = _mm_set1_pd(f64::from(ai[2]));
+            let c3 = _mm_set1_pd(f64::from(ai[3]));
             let mut half_row = |b: &[__m128d; 3]| {
-                let p = _mm_mul_pd(b[0], c(0));
-                flags = _mm_or_si128(flags, _mm_castpd_si128(_mm_cmpunord_pd(p, p)));
-                let s = frsp(p);
-                let r = _mm_fmadd_pd(b[1], c(1), s);
-                flags = _mm_or_si128(flags, rare(b[1], c(1), s, r));
-                let s = frsp(r);
-                let r = _mm_fmadd_pd(b[2], c(2), s);
-                flags = _mm_or_si128(flags, rare(b[2], c(2), s, r));
-                frsp(r)
+                let s1 = frsp(_mm_mul_pd(b[0], c0));
+                let r1 = _mm_fmadd_pd(b[1], c1, s1);
+                half_flags = _mm_or_si128(
+                    half_flags,
+                    _mm_cmpeq_epi64(_mm_and_si128(_mm_castpd_si128(r1), low29), half),
+                );
+                let s2 = frsp(r1);
+                let r2 = _mm_fmadd_pd(b[2], c2, s2);
+                half_flags = _mm_or_si128(
+                    half_flags,
+                    _mm_cmpeq_epi64(_mm_and_si128(_mm_castpd_si128(r2), low29), half),
+                );
+                frsp(r2)
             };
             let left = half_row(&lo);
             let s3 = half_row(&hi);
-            let r = _mm_fmadd_pd(unit, c(3), s3);
-            flags = _mm_or_si128(flags, rare(unit, c(3), s3, r));
-            let right = frsp(r);
+            let r3 = _mm_fmadd_pd(unit, c3, s3);
+            half_flags = _mm_or_si128(
+                half_flags,
+                _mm_cmpeq_epi64(_mm_and_si128(_mm_castpd_si128(r3), low29), half),
+            );
+            let right = frsp(r3);
             let row = _mm_movelh_ps(_mm_cvtpd_ps(left), _mm_cvtpd_ps(right));
-            flags = _mm_or_si128(flags, odd(row));
+            let m = _mm_and_si128(_mm_castps_si128(row), abs_mask);
+            out_max = _mm_max_epi32(out_max, m);
+            out_min = _mm_min_epu32(out_min, _mm_or_si128(m, _mm_cmpeq_epi32(m, zero)));
             _mm_storeu_ps(o.as_mut_ptr(), row);
         }
-        (_mm_testz_si128(flags, flags) != 0).then_some(out)
+        let out_bad = _mm_or_si128(
+            _mm_cmpgt_epi32(out_max, max_finite),
+            _mm_cmpgt_epi32(min_normal, _mm_min_epu32(out_min, min_normal)),
+        );
+        if _mm_testz_si128(out_bad, out_bad) == 0 {
+            return None;
+        }
+        // Only run TwoSum double-rounding error verification on the ~16% of hardware-mode calls
+        // where some fused step actually landed halfway between two singles; Slippi never applies
+        // the Gekko halfway fix-up.
+        if _mm_testz_si128(half_flags, half_flags) == 0
+            && !crate::slippi()
+            && !concat_fma_halfway_exact(&lo, &hi, a)
+        {
+            return None;
+        }
+        Some(out)
     }
+}
+
+/// Checks whether every halfway fused step in `a · b` had zero double-rounding error (so rounding
+/// to even matches the Gekko's fix-up and the wide result stands without falling back to scalar).
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn concat_fma_halfway_exact(
+    lo: &[std::arch::x86_64::__m128d; 3],
+    hi: &[std::arch::x86_64::__m128d; 3],
+    a: &[[f32; 4]; 3],
+) -> bool {
+    use std::arch::x86_64::*;
+    let frsp = |x: __m128d| _mm_cvtps_pd(_mm_cvtpd_ps(x));
+    let low29 = _mm_set1_epi64x(0x1FFF_FFFF);
+    let half = _mm_set1_epi64x(0x1000_0000);
+    let unit = _mm_set_pd(1.0, 0.0);
+    let zero_d = _mm_setzero_pd();
+    let mut off_flags = _mm_setzero_si128();
+    let check = |x: __m128d, c: __m128d, s: __m128d, r: __m128d| {
+        let halfway = _mm_cmpeq_epi64(_mm_and_si128(_mm_castpd_si128(r), low29), half);
+        let a_prime = _mm_sub_pd(s, r);
+        let b_prime = _mm_add_pd(r, a_prime);
+        let error = _mm_add_pd(_mm_fmadd_pd(x, c, a_prime), _mm_sub_pd(s, b_prime));
+        let off = _mm_castpd_si128(_mm_cmpneq_pd(error, zero_d));
+        _mm_and_si128(halfway, off)
+    };
+    for ai in a {
+        let c0 = _mm_set1_pd(f64::from(ai[0]));
+        let c1 = _mm_set1_pd(f64::from(ai[1]));
+        let c2 = _mm_set1_pd(f64::from(ai[2]));
+        let c3 = _mm_set1_pd(f64::from(ai[3]));
+        let mut half_row = |b: &[__m128d; 3]| {
+            let s1 = frsp(_mm_mul_pd(b[0], c0));
+            let r1 = _mm_fmadd_pd(b[1], c1, s1);
+            off_flags = _mm_or_si128(off_flags, check(b[1], c1, s1, r1));
+            let s2 = frsp(r1);
+            let r2 = _mm_fmadd_pd(b[2], c2, s2);
+            off_flags = _mm_or_si128(off_flags, check(b[2], c2, s2, r2));
+            frsp(r2)
+        };
+        let _ = half_row(lo);
+        let s3 = half_row(hi);
+        let r3 = _mm_fmadd_pd(unit, c3, s3);
+        off_flags = _mm_or_si128(off_flags, check(unit, c3, s3, r3));
+    }
+    _mm_testz_si128(off_flags, off_flags) != 0
 }
 
 #[cfg(test)]

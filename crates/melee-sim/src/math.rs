@@ -6,11 +6,9 @@
 //! which operations rounded to single precision, and the `frsqrte` estimate. `gekko-fp` does
 //! the arithmetic, so the console's (or Slippi's) rounding follows its mode.
 
-use std::cell::RefCell;
-
 use gekko_fp as fp;
 
-use crate::memo::{self, Memo};
+use crate::memo::{self, MemoU64};
 
 /// `__sincos_on_quadrant` (MSL/math_data.c).
 const QUADRANT: [u32; 8] = [
@@ -52,11 +50,6 @@ use crate::fpu::{mem, reg};
 
 fn reg_bits(bits: u32) -> f64 {
     fp::lfs(bits)
-}
-
-/// A store to the stack and a load back, as the original does between steps.
-fn spill(r: f64) -> f64 {
-    fp::lfs(fp::stfs(r))
 }
 
 fn sign(x: f32) -> u32 {
@@ -109,10 +102,9 @@ fn sin_poly(ysq: f64, last: fn(f64, f64, f64) -> f64) -> f64 {
 #[doc(alias = "sin__Ff")]
 pub fn sin(x: f32) -> f32 {
     thread_local! {
-        static SIN: RefCell<Memo<[u32; 2], f32, 12>> = const { RefCell::new(Memo::new()) };
+        static SIN: MemoU64<f32, 12> = const { MemoU64::new() };
     }
-    let key = [x.to_bits(), memo::mode()];
-    Memo::get(&SIN, key, memo::hash(&key), || sin_uncached(x))
+    MemoU64::get(&SIN, memo::f32_key(x), || sin_uncached(x))
 }
 
 /// [`sin`] without its memo.
@@ -120,25 +112,25 @@ pub(crate) fn sin_uncached(x: f32) -> f32 {
     let (n, y) = reduce(x);
     let n = n << 1;
     if fp::fabs(y) < reg_bits(SINCOS_EPSILON) {
-        return mem(fp::fmadds(p(9), fp::fmuls(y, q(n + 1)), q(n)));
+        return fp::fmadds_f32(p(9), fp::fmuls(y, q(n + 1)), q(n));
     }
     let ysq = fp::fmuls(y, y);
     if n & 2 != 0 {
-        mem(fp::fmuls(cos_poly(ysq), q(n)))
+        fp::fmuls_f32(cos_poly(ysq), q(n))
     } else {
-        mem(fp::fmuls(fp::fmuls(y, sin_poly(ysq, fp::fmadds)), q(n + 1)))
+        fp::fmuls_f32(fp::fmuls(y, sin_poly(ysq, fp::fmadds)), q(n + 1))
     }
 }
 
 /// `cosf`, kept like [`sin`].
 #[doc(alias = "cosf")]
 #[doc(alias = "cos__Ff")]
+#[inline]
 pub fn cos(x: f32) -> f32 {
     thread_local! {
-        static COS: RefCell<Memo<[u32; 2], f32, 12>> = const { RefCell::new(Memo::new()) };
+        static COS: MemoU64<f32, 12> = const { MemoU64::new() };
     }
-    let key = [x.to_bits(), memo::mode()];
-    Memo::get(&COS, key, memo::hash(&key), || cos_uncached(x))
+    MemoU64::get(&COS, memo::f32_key(x), || cos_uncached(x))
 }
 
 /// [`cos`] without its memo.
@@ -146,43 +138,74 @@ pub(crate) fn cos_uncached(x: f32) -> f32 {
     let (n, y) = reduce(x);
     let n = n << 1;
     if fp::fabs(y) < reg_bits(SINCOS_EPSILON) {
-        return mem(fp::fnmsubs(y, q(n), q(n + 1)));
+        return fp::fnmsubs_f32(y, q(n), q(n + 1));
     }
     let ysq = fp::fmuls(y, y);
     if n & 2 != 0 {
-        mem(fp::fmuls(fp::fmuls(y, sin_poly(ysq, fp::fnmadds)), q(n)))
+        fp::fmuls_f32(fp::fmuls(y, sin_poly(ysq, fp::fnmadds)), q(n))
     } else {
-        mem(fp::fmuls(cos_poly(ysq), q(n + 1)))
+        fp::fmuls_f32(cos_poly(ysq), q(n + 1))
+    }
+}
+
+/// `(sin(x), cos(x))` sharing range reduction and a single memo lookup for callers that need
+/// both on the same angle (`Mtx34::srt`, `Quat::from_euler`, `Mtx34::from_euler`, rotations).
+#[inline]
+pub(crate) fn sincos(x: f32) -> (f32, f32) {
+    thread_local! {
+        static SINCOS: MemoU64<(f32, f32), 12> = const { MemoU64::new() };
+    }
+    MemoU64::get(&SINCOS, memo::f32_key(x), || sincos_uncached(x))
+}
+
+/// [`sincos`] without its memo: identical bit for bit to `(sin_uncached(x), cos_uncached(x))`.
+pub(crate) fn sincos_uncached(x: f32) -> (f32, f32) {
+    let (n, y) = reduce(x);
+    let n = n << 1;
+    if fp::fabs(y) < reg_bits(SINCOS_EPSILON) {
+        let s = fp::fmadds_f32(p(9), fp::fmuls(y, q(n + 1)), q(n));
+        let c = fp::fnmsubs_f32(y, q(n), q(n + 1));
+        return (s, c);
+    }
+    let ysq = fp::fmuls(y, y);
+    if n & 2 != 0 {
+        let s = fp::fmuls_f32(cos_poly(ysq), q(n));
+        let c = fp::fmuls_f32(fp::fmuls(y, sin_poly(ysq, fp::fnmadds)), q(n));
+        (s, c)
+    } else {
+        let s = fp::fmuls_f32(fp::fmuls(y, sin_poly(ysq, fp::fmadds)), q(n + 1));
+        let c = fp::fmuls_f32(cos_poly(ysq), q(n + 1));
+        (s, c)
     }
 }
 
 /// `tanf`.
 #[doc(alias = "tanf")]
 pub fn tan(x: f32) -> f32 {
-    mem(fp::fdivs(reg(sin(x)), reg(cos(x))))
+    let (s, c) = sincos(x);
+    fp::fdivs_f32(reg(s), reg(c))
 }
 
-/// The inline `sqrtf` of MSL's math_ppc.h: three Newton steps on `frsqrte` in double
-/// precision. Zero, negatives and NaN come back as they are.
-// NaN takes the original's branches, which the negated comparisons below spell out.
-#[allow(clippy::neg_cmp_op_on_partial_ord)]
-#[doc(alias = "sqrtf__Ff")]
-pub fn sqrt(x: f32) -> f32 {
-    let xr = reg(x);
-    if !(xr > 0.0) {
-        return x;
-    }
-    mem(sqrt_reg(xr))
-}
-
-/// The inline `sqrtf` on a register, its result left in a register.
-#[allow(clippy::neg_cmp_op_on_partial_ord)]
-pub fn sqrt_reg(xr: f64) -> f64 {
-    if !(xr > 0.0) {
-        return xr;
-    }
+/// Newton-Raphson `xr * rsqrt(xr)` for positive `xr` well away from double overflow/underflow,
+/// where every intermediate is guaranteed finite and non-zero (so Hardware and Slippi agree
+/// bit for bit and no NaN checks are needed).
+#[inline]
+fn sqrt_newton_fast<const STEPS: usize>(xr: f64) -> f64 {
     let mut g = fp::frsqrte(xr);
-    for _ in 0..3 {
+    let neg_xr = -xr;
+    for _ in 0..STEPS {
+        let gg = g * g;
+        let half = 0.5 * g;
+        g = half * fp::fma(neg_xr, gg, 3.0);
+    }
+    xr * g
+}
+
+#[cold]
+#[inline(never)]
+fn sqrt_newton_slow<const STEPS: usize>(xr: f64) -> f64 {
+    let mut g = fp::frsqrte(xr);
+    for _ in 0..STEPS {
         let gg = fp::fmul(g, g);
         let half = fp::fmul(0.5, g);
         g = fp::fmul(half, fp::fnmsub(xr, gg, 3.0));
@@ -190,21 +213,49 @@ pub fn sqrt_reg(xr: f64) -> f64 {
     fp::frsp(fp::fmul(xr, g))
 }
 
+/// The inline `sqrtf` of MSL's math_ppc.h: three Newton steps on `frsqrte` in double
+/// precision. Zero, negatives and NaN come back as they are.
+// NaN takes the original's branches, which the negated comparisons below spell out.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+#[doc(alias = "sqrtf__Ff")]
+#[inline]
+pub fn sqrt(x: f32) -> f32 {
+    let xr = reg(x);
+    if !(xr > 0.0) {
+        return x;
+    }
+    if xr <= 1e100 {
+        return sqrt_newton_fast::<3>(xr) as f32;
+    }
+    mem(sqrt_newton_slow::<3>(xr))
+}
+
+/// The inline `sqrtf` on a register, its result left in a register.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+#[inline]
+pub fn sqrt_reg(xr: f64) -> f64 {
+    if !(xr > 0.0) {
+        return xr;
+    }
+    if (1e-100..=1e100).contains(&xr) {
+        return f64::from(sqrt_newton_fast::<3>(xr) as f32);
+    }
+    sqrt_newton_slow::<3>(xr)
+}
+
 /// `lbVector_sqrtf_accurate`: the inline `sqrtf` with a fourth Newton step.
 #[allow(clippy::neg_cmp_op_on_partial_ord)]
 #[doc(alias = "lbVector_sqrtf_accurate")]
+#[inline]
 pub fn sqrt_accurate(x: f32) -> f32 {
     let xr = reg(x);
     if !(xr > 0.0) {
         return x;
     }
-    let mut g = fp::frsqrte(xr);
-    for _ in 0..4 {
-        let gg = fp::fmul(g, g);
-        let half = fp::fmul(0.5, g);
-        g = fp::fmul(half, fp::fnmsub(xr, gg, 3.0));
+    if xr <= 1e100 {
+        return sqrt_newton_fast::<4>(xr) as f32;
     }
-    mem(fp::frsp(fp::fmul(xr, g)))
+    mem(sqrt_newton_slow::<4>(xr))
 }
 
 /// `1 / sqrt(x)` in single precision, lbtrigf's static `lb_sqrtf`; a NaN for negatives and
@@ -250,7 +301,8 @@ pub fn atan(x: f32) -> f32 {
             _ => 0,
         };
         let (a, c) = (t(index + 39), t(index + 33));
-        let r = spill(fp::fdivs(1.0, fp::fadds(c, fp::fadds(abs_x, a))));
+        // `fdivs` already rounded via `frsp`, so `lfs(stfs(r))` is a bit-for-bit identity.
+        let r = fp::fdivs(1.0, fp::fadds(c, fp::fadds(abs_x, a)));
         fp::fadds(
             fp::fnmsubs(r, t(index + 7), c),
             fp::fnmsubs(r, t(index + 13), a),
@@ -262,11 +314,11 @@ pub fn atan(x: f32) -> f32 {
     for k in (1..=4).rev() {
         poly = fp::fmadds(rsq, poly, t(k));
     }
-    r = spill(fp::fmadds(cube, poly, r));
-    r = spill(fp::fadds(r, t(index + 27)));
-    r = spill(fp::fadds(r, t(index + 20)));
+    r = fp::fmadds(cube, poly, r);
+    r = fp::fadds(r, t(index + 27));
+    r = fp::fadds(r, t(index + 20));
     if reciprocal {
-        let r = spill(fp::fsubs(r, reg_bits(PI_2)));
+        let r = fp::fsubs(r, reg_bits(PI_2));
         return mem(if negative != 0 { r } else { fp::fneg(r) });
     }
     f32::from_bits(fp::stfs(r) | negative)
@@ -302,6 +354,13 @@ pub fn atan2(y: f32, x: f32) -> f32 {
 /// `acosf`.
 #[doc(alias = "acosf")]
 pub fn acos(x: f32) -> f32 {
+    // Clamped dot products hit exact ±1.0 frequently (parallel vectors, unchanged blend poses);
+    // both float modes give +0.0 for 1.0 and PI for -1.0.
+    match x.to_bits() {
+        0x3F80_0000 => return 0.0,
+        0xBF80_0000 => return f32::from_bits(PI),
+        _ => {}
+    }
     let xr = reg(x);
     let r = rsqrt(fp::fnmsubs(xr, xr, 1.0));
     mem(fp::fsubs(reg_bits(PI_2), reg(atan(mem(fp::fmuls(xr, r))))))

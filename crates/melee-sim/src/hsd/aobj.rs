@@ -9,7 +9,7 @@ use gekko_fp as fp;
 use melee_data::archive::{Archives, DataRef};
 
 use super::Objects;
-use super::fobj::{self, FObjId, FObjs, Update, again};
+use super::fobj::{self, FObjId, FObjs, Update, Value};
 use super::jobj::JObjId;
 use super::pool::Pool;
 use crate::fpu::{copy, mem, reg};
@@ -63,12 +63,14 @@ pub struct AObjs {
 
 impl Index<AObjId> for AObjs {
     type Output = AObj;
+    #[inline]
     fn index(&self, a: AObjId) -> &AObj {
         &self.pool[a.raw()]
     }
 }
 
 impl IndexMut<AObjId> for AObjs {
+    #[inline]
     fn index_mut(&mut self, a: AObjId) -> &mut AObj {
         &mut self.pool[a.raw()]
     }
@@ -168,24 +170,43 @@ fn looped_frame(o: &AObj) -> f64 {
 /// request; loops or stops it at its end frame; and runs its channels, handing their values
 /// to `update` unless [`NO_UPDATE`] is set. `HSD_AObjInterpretAnim`.
 #[doc(alias = "HSD_AObjInterpretAnim")]
-pub fn interpret(objs: &mut Objects, data: &Archives, a: Option<AObjId>, mut update: Update) {
+pub fn interpret(objs: &mut Objects, data: &Archives, a: Option<AObjId>, update: Update) {
     let Some(a) = a else { return };
+    if let Some(mut up) = update {
+        interpret_fn(objs, data, a, &mut up);
+    } else {
+        interpret_no_update(objs, data, a);
+    }
+}
+
+/// Specialized [`interpret`] with a concrete update callback, avoiding vtable indirection per
+/// animated channel.
+#[inline]
+pub(crate) fn interpret_fn<F: FnMut(&mut Objects, u8, Value)>(
+    objs: &mut Objects,
+    data: &Archives,
+    a: AObjId,
+    update: &mut F,
+) {
     let o = &mut objs.aobjs[a];
     if o.flags & NO_ANIM != 0 {
         return;
     }
     let mut rate;
-    if o.flags & FIRST_PLAY != 0 {
+    let curr_frame_reg = if o.flags & FIRST_PLAY != 0 {
         o.flags &= 0xF7FF_FFFF;
         rate = 0.0;
+        reg(o.curr_frame)
     } else {
         rate = o.framerate;
-        o.curr_frame = mem(fp::fadds(reg(o.curr_frame), reg(o.framerate)));
-    }
-    if o.flags & LOOP != 0 && reg(o.end_frame) <= reg(o.curr_frame) {
+        let cf = fp::fadds(reg(o.curr_frame), reg(o.framerate));
+        o.curr_frame = if cf.is_nan() { mem(cf) } else { cf as f32 };
+        cf
+    };
+    if o.flags & LOOP != 0 && reg(o.end_frame) <= curr_frame_reg {
         if reg(o.rewind_frame) < reg(o.end_frame) {
             let first = o.fobj;
-            fobj::stop_anim_all(objs, data, first, rate, again(&mut update));
+            fobj::stop_anim_all(objs, data, first, rate, Some(&mut *update));
             let o = &mut objs.aobjs[a];
             o.curr_frame = mem(looped_frame(o));
             let (first, frame) = (o.fobj, o.curr_frame);
@@ -200,10 +221,12 @@ pub fn interpret(objs: &mut Objects, data: &Archives, a: Option<AObjId>, mut upd
     }
     let o = &objs.aobjs[a];
     let first = o.fobj;
-    if o.flags & NO_UPDATE != 0 {
-        fobj::interpret_all(objs, data, first, rate, None);
-    } else {
-        fobj::interpret_all(objs, data, first, rate, again(&mut update));
+    if first.is_some() {
+        if o.flags & NO_UPDATE != 0 {
+            fobj::interpret_all_no_update(objs, data, first, rate);
+        } else {
+            fobj::interpret_all_fn(objs, data, first, rate, update);
+        }
     }
     // `f1`: the end frame the compare below loads, or past the end the rate and whatever
     // the channels' stop leaves; a looping AObj leaves what its channels did.
@@ -213,7 +236,60 @@ pub fn interpret(objs: &mut Objects, data: &Archives, a: Option<AObjId>, mut upd
     if ended {
         // HSD_AObjStopAnim, inlined.
         let (first, rate) = (o.fobj, o.framerate);
-        fobj::stop_anim_all(objs, data, first, rate, update);
+        fobj::stop_anim_all(objs, data, first, rate, Some(update));
+        objs.aobjs[a].flags |= NO_ANIM;
+    }
+    let aobjs = &mut objs.aobjs;
+    if aobjs[a].flags & NO_ANIM != 0 {
+        aobjs.stopped = aobjs.stopped.wrapping_add(1);
+    } else {
+        aobjs.playing = aobjs.playing.wrapping_add(1);
+    }
+}
+
+/// [`interpret`] when `update` is `None`.
+fn interpret_no_update(objs: &mut Objects, data: &Archives, a: AObjId) {
+    let o = &mut objs.aobjs[a];
+    if o.flags & NO_ANIM != 0 {
+        return;
+    }
+    let mut rate;
+    let curr_frame_reg = if o.flags & FIRST_PLAY != 0 {
+        o.flags &= 0xF7FF_FFFF;
+        rate = 0.0;
+        reg(o.curr_frame)
+    } else {
+        rate = o.framerate;
+        let cf = fp::fadds(reg(o.curr_frame), reg(o.framerate));
+        o.curr_frame = if cf.is_nan() { mem(cf) } else { cf as f32 };
+        cf
+    };
+    if o.flags & LOOP != 0 && reg(o.end_frame) <= curr_frame_reg {
+        if reg(o.rewind_frame) < reg(o.end_frame) {
+            let first = o.fobj;
+            fobj::stop_anim_all(objs, data, first, rate, None);
+            let o = &mut objs.aobjs[a];
+            o.curr_frame = mem(looped_frame(o));
+            let (first, frame) = (o.fobj, o.curr_frame);
+            fobj::req_anim_all(&mut objs.fobjs, first, frame);
+        } else {
+            o.curr_frame = copy(o.end_frame);
+        }
+        rate = 0.0;
+        objs.aobjs[a].flags |= REWINDED;
+    } else {
+        o.flags &= 0xFBFF_FFFF;
+    }
+    let o = &objs.aobjs[a];
+    if let Some(first) = o.fobj {
+        fobj::interpret_all_no_update(objs, data, Some(first), rate);
+    }
+    let o = &objs.aobjs[a];
+    let ended = o.flags & LOOP == 0 && reg(o.end_frame) <= reg(o.curr_frame);
+    objs.aobj_f1 = (o.flags & LOOP == 0 && !ended).then_some(o.end_frame);
+    if ended {
+        let (first, rate) = (o.fobj, o.framerate);
+        fobj::stop_anim_all(objs, data, first, rate, None);
         objs.aobjs[a].flags |= NO_ANIM;
     }
     let aobjs = &mut objs.aobjs;

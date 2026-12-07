@@ -254,8 +254,15 @@ impl EnvelopeList {
     }
 
     /// Every envelope's joints, one after another.
+    #[inline]
     pub fn joints(&self) -> &[Envelope] {
         &self.joints
+    }
+
+    /// The ending offset of each envelope inside [`EnvelopeList::joints`].
+    #[inline]
+    pub fn ends_slice(&self) -> &[u16] {
+        &self.ends
     }
 
     pub fn joints_mut(&mut self) -> &mut [Envelope] {
@@ -306,6 +313,7 @@ impl EnvelopeList {
 
 impl Index<usize> for EnvelopeList {
     type Output = [Envelope];
+    #[inline]
     fn index(&self, i: usize) -> &[Envelope] {
         let end = usize::from(self.ends[i]);
         &self.joints[self.start(i)..end]
@@ -313,6 +321,7 @@ impl Index<usize> for EnvelopeList {
 }
 
 impl IndexMut<usize> for EnvelopeList {
+    #[inline]
     fn index_mut(&mut self, i: usize) -> &mut [Envelope] {
         let (start, end) = (self.start(i), usize::from(self.ends[i]));
         &mut self.joints[start..end]
@@ -329,6 +338,7 @@ pub struct Sets<'a> {
 
 impl<'a> Iterator for Sets<'a> {
     type Item = &'a [Envelope];
+    #[inline]
     fn next(&mut self) -> Option<&'a [Envelope]> {
         if self.at == self.end {
             return None;
@@ -995,12 +1005,14 @@ pub fn set_default_class(pobjs: &mut PObjs, class: PObjClass) {
 
 impl Index<PObjId> for PObjs {
     type Output = PObj;
+    #[inline]
     fn index(&self, p: PObjId) -> &PObj {
         &self.pool[p.raw()]
     }
 }
 
 impl IndexMut<PObjId> for PObjs {
+    #[inline]
     fn index_mut(&mut self, p: PObjId) -> &mut PObj {
         &mut self.pool[p.raw()]
     }
@@ -1469,9 +1481,9 @@ pub fn update(objs: &mut Objects, p: PObjId, ty: u8, value: Value) {
 pub fn anim_all(objs: &mut Objects, data: &Archives, p: Option<PObjId>) {
     let mut cur = p;
     while let Some(p) = cur {
-        if let Some(a) = shape_set(&mut objs.pobjs, p).map(|s| s.aobj) {
+        if let Some(a) = objs.pobjs.shape_set_ref(p).and_then(|s| s.aobj) {
             let mut up = |objs: &mut Objects, ty: u8, v: Value| update(objs, p, ty, v);
-            aobj::interpret(objs, data, a, Some(&mut up));
+            aobj::interpret_fn(objs, data, a, &mut up);
         }
         cur = objs.pobjs[p].next;
     }

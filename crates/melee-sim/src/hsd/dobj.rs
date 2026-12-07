@@ -43,12 +43,14 @@ pub struct DObjs {
 
 impl Index<DObjId> for DObjs {
     type Output = DObj;
+    #[inline]
     fn index(&self, d: DObjId) -> &DObj {
         &self.pool[d.raw()]
     }
 }
 
 impl IndexMut<DObjId> for DObjs {
+    #[inline]
     fn index_mut(&mut self, d: DObjId) -> &mut DObj {
         &mut self.pool[d.raw()]
     }
@@ -161,8 +163,12 @@ pub fn req_anim_all(objs: &mut Objects, d: Option<DObjId>, frame: f32) {
 pub fn anim_all(objs: &mut Objects, data: &Archives, d: Option<DObjId>) {
     let mut cur = d;
     while let Some(d) = cur {
-        pobj::anim_all(objs, data, objs.dobjs[d].pobj);
-        mobj::anim(objs, data, objs.dobjs[d].mobj);
+        if let Some(p) = objs.dobjs[d].pobj {
+            pobj::anim_all(objs, data, Some(p));
+        }
+        if let Some(m) = objs.dobjs[d].mobj {
+            mobj::anim(objs, data, Some(m));
+        }
         cur = objs.dobjs[d].next;
     }
 }

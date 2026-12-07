@@ -230,6 +230,7 @@ impl JObj {
     }
 
     /// `HSD_JObjMtxIsDirty`.
+    #[inline]
     pub fn mtx_is_dirty(&self) -> bool {
         self.flags & USER_DEF_MTX == 0 && self.flags & MTX_DIRTY != 0
     }
@@ -535,12 +536,14 @@ impl crate::state_eq::StateEq for JObjs {
 
 impl Index<JObjId> for JObjs {
     type Output = JObj;
+    #[inline]
     fn index(&self, j: JObjId) -> &JObj {
         &self.pool[j.raw()]
     }
 }
 
 impl IndexMut<JObjId> for JObjs {
+    #[inline]
     fn index_mut(&mut self, j: JObjId) -> &mut JObj {
         &mut self.pool[j.raw()]
     }
@@ -753,45 +756,112 @@ pub(crate) fn made_matrix(
     parent_scl: Option<Vec3>,
     parent: Option<Mtx34>,
 ) -> Mtx34 {
-    use std::cell::RefCell;
+    use std::cell::UnsafeCell;
 
-    use crate::memo::{self, Memo};
-    thread_local! {
-        static MADE: RefCell<Memo<[u32; 26], Mtx34, 12>> = const { RefCell::new(Memo::new()) };
+    const SLOTS: usize = 1 << 12;
+
+    #[derive(Clone, Copy, Default)]
+    struct MadeEntry {
+        valid: bool,
+        tag: u32,
+        rot: [u32; 4],
+        trans: [u32; 3],
+        scale: [u32; 3],
+        parent_scl: [u32; 3],
+        parent: [u32; 12],
+        out: Mtx34,
     }
+
+    #[cold]
+    #[inline(never)]
+    fn init_made(slots: &mut Vec<MadeEntry>) {
+        *slots = vec![MadeEntry::default(); SLOTS];
+    }
+
+    thread_local! {
+        static MADE: UnsafeCell<Vec<MadeEntry>> = const { UnsafeCell::new(Vec::new()) };
+    }
+
     let quat = flags & USE_QUATERNION != 0;
-    let mut key = [0u32; 26];
-    key[0] = memo::mode()
+    let tag = crate::memo::mode()
         | u32::from(quat) << 8
         | u32::from(parent_scl.is_some()) << 9
         | u32::from(parent.is_some()) << 10;
-    let words = [scale.x, scale.y, scale.z, rotate.x, rotate.y, rotate.z];
-    for (k, v) in key[1..7].iter_mut().zip(words) {
-        *k = v.to_bits();
-    }
     // An Euler joint's w is no input (and may be a stale stack word).
-    key[7] = if quat { rotate.w.to_bits() } else { 0 };
-    for (k, v) in key[8..11]
-        .iter_mut()
-        .zip([translate.x, translate.y, translate.z])
-    {
-        *k = v.to_bits();
-    }
-    if let Some(p) = parent_scl {
-        for (k, v) in key[11..14].iter_mut().zip([p.x, p.y, p.z]) {
-            *k = v.to_bits();
+    let rot = [
+        rotate.x.to_bits(),
+        rotate.y.to_bits(),
+        rotate.z.to_bits(),
+        if quat { rotate.w.to_bits() } else { 0 },
+    ];
+    let trans = [
+        translate.x.to_bits(),
+        translate.y.to_bits(),
+        translate.z.to_bits(),
+    ];
+    let scl = [scale.x.to_bits(), scale.y.to_bits(), scale.z.to_bits()];
+    let ps = match parent_scl {
+        Some(p) => [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()],
+        None => [0; 3],
+    };
+    let idx = (slot as usize) & (SLOTS - 1);
+    let hit = MADE.with(|cell| {
+        // SAFETY: thread-local only; no user code runs while reading `slots`.
+        let slots = unsafe { &*cell.get() };
+        if slots.is_empty() {
+            return None;
         }
-    }
-    if let Some(p) = &parent {
-        for (k, v) in key[14..26].iter_mut().zip(p.m.iter().flatten()) {
-            *k = v.to_bits();
+        // SAFETY: `slots.len() == SLOTS` and `idx < SLOTS`.
+        let e = unsafe { slots.get_unchecked(idx) };
+        // Check fields that change most often (rotation, translation) first to short-circuit
+        // misses without loading or comparing the 48-byte parent matrix.
+        if !e.valid || e.rot != rot || e.trans != trans || e.tag != tag || e.scale != scl {
+            return None;
         }
+        if parent_scl.is_some() && e.parent_scl != ps {
+            return None;
+        }
+        if let Some(p) = &parent {
+            let pm = p.m.as_flattened();
+            for (k, &v) in pm.iter().enumerate() {
+                if e.parent[k] != v.to_bits() {
+                    return None;
+                }
+            }
+        }
+        Some(e.out)
+    });
+    if let Some(m) = hit {
+        return m;
     }
-    // The slot's low bits pick the table's entry.
-    let at = u64::from(slot) << (64 - 12);
-    Memo::get(&MADE, key, at, || {
-        made_matrix_uncached(flags, scale, rotate, translate, parent_scl, parent)
-    })
+    let out = made_matrix_uncached(flags, scale, rotate, translate, parent_scl, parent);
+    let pm = match &parent {
+        Some(p) => {
+            let f = p.m.as_flattened();
+            std::array::from_fn(|k| f[k].to_bits())
+        }
+        None => [0; 12],
+    };
+    MADE.with(|cell| {
+        // SAFETY: thread-local only; no user code runs while writing `slots`.
+        let slots = unsafe { &mut *cell.get() };
+        if slots.is_empty() {
+            init_made(slots);
+        }
+        // SAFETY: `slots.len() == SLOTS` and `idx < SLOTS`.
+        let e = unsafe { slots.get_unchecked_mut(idx) };
+        *e = MadeEntry {
+            valid: true,
+            tag,
+            rot,
+            trans,
+            scale: scl,
+            parent_scl: ps,
+            parent: pm,
+            out,
+        };
+    });
+    out
 }
 
 /// [`made_matrix`] without its memo.
@@ -1282,12 +1352,18 @@ pub fn anim(
 ) {
     let Some(j) = j else { return };
     check_depend(&mut objs.jobjs, Some(j));
-    let a = objs.jobjs[j].aobj;
-    let mut up =
-        |objs: &mut Objects, ty: u8, v: Value| update_with(objs, data, Some(&mut *hooks), j, ty, v);
-    aobj::interpret(objs, data, a, Some(&mut up));
-    robj::anim_all(objs, data, objs.jobjs[j].robj);
-    dobj::anim_all(objs, data, objs.jobjs[j].dobj());
+    if let Some(a) = objs.jobjs[j].aobj {
+        let mut up = |objs: &mut Objects, ty: u8, v: Value| {
+            update_with(objs, data, Some(&mut *hooks), j, ty, v)
+        };
+        aobj::interpret_fn(objs, data, a, &mut up);
+    }
+    if let Some(r) = objs.jobjs[j].robj {
+        robj::anim_all(objs, data, Some(r));
+    }
+    if let Some(d) = objs.jobjs[j].dobj() {
+        dobj::anim_all(objs, data, Some(d));
+    }
 }
 
 /// `JObjAnimAll`.
@@ -2300,6 +2376,7 @@ pub fn setup_matrix_sub(objs: &mut Objects, data: &Archives, j: JObjId) {
 }
 
 /// Brings a joint's matrix up to date if it's dirty, the inline `HSD_JObjSetupMatrix`.
+#[inline]
 pub fn setup_matrix(objs: &mut Objects, data: &Archives, j: Option<JObjId>) {
     if let Some(j) = j
         && objs.jobjs[j].mtx_is_dirty()
@@ -2324,6 +2401,7 @@ pub fn set_mtx_dirty_sub(jobjs: &mut JObjs, j: JObjId) {
 
 /// `HSD_JObjSetMtxDirty`.
 #[doc(alias = "HSD_JObjSetMtxDirty")]
+#[inline]
 pub fn set_mtx_dirty(jobjs: &mut JObjs, j: Option<JObjId>) {
     if let Some(j) = j
         && !jobjs[j].mtx_is_dirty()

@@ -5,8 +5,6 @@
 use gekko_fp as fp;
 use melee_data::archive::{ArchiveId, Archives, DataRef};
 
-use std::cell::RefCell;
-
 use super::Objects;
 use super::pool::Pool;
 use super::spline;
@@ -49,6 +47,7 @@ pub enum Value {
 
 impl Value {
     /// The float, or what a RAM address is as one where only its sign and magnitude matter.
+    #[inline]
     pub fn or_address(self) -> f32 {
         match self {
             Value::Float(v) => v,
@@ -63,6 +62,7 @@ impl Value {
 const ADDRESS: f32 = f32::from_bits(0x8040_0000);
 
 /// Lends an update function on for one call.
+#[inline]
 pub(crate) fn again<'r>(update: &'r mut Update<'_>) -> Update<'r> {
     match update {
         Some(f) => Some(&mut **f),
@@ -119,11 +119,13 @@ pub struct FObj {
 pub type FObjs = Pool<FObj, { pool_kind(Kind::FObj) }>;
 
 impl FObj {
+    #[inline]
     fn set_state(&mut self, state: u32) -> u32 {
         self.flags = (state as u8 & 0xF) | (self.flags & 0xF0);
         state
     }
 
+    #[inline]
     fn state(&self) -> u32 {
         u32::from(self.flags & 0xF)
     }
@@ -386,10 +388,10 @@ fn load_data(data: &Archives, o: &mut FObj) -> u32 {
 /// The current value of `FObjUpdateAnim` (which [`interpret_with`] hands over): the FObj's
 /// changes and the value with its channel type, or none.
 #[doc(alias = "FObjUpdateAnim")]
+#[inline]
 fn anim_value(objs: &mut Objects, f: FObjId) -> Option<(u8, Value)> {
     let o = &mut objs.fobjs[f.raw()];
     let ty = o.obj_type;
-    let fterm = || f64::from(o.fterm);
     let value = match o.op_intrp {
         OP_KEY => {
             if o.flags & 0x80 == 0 {
@@ -400,7 +402,7 @@ fn anim_value(objs: &mut Objects, f: FObjId) -> Option<(u8, Value)> {
             v
         }
         OP_CON => {
-            if reg(o.time) >= fp::frsp(fterm()) {
+            if reg(o.time) >= f64::from(o.fterm) {
                 o.p1
             } else {
                 o.p0
@@ -410,22 +412,19 @@ fn anim_value(objs: &mut Objects, f: FObjId) -> Option<(u8, Value)> {
             if o.flags & 0x20 != 0 {
                 o.flags &= 0xDF;
                 if o.fterm != 0 {
-                    o.d0 = mem(fp::fdivs(
-                        fp::fsubs(reg(o.p1), reg(o.p0)),
-                        fp::frsp(fterm()),
-                    ));
+                    o.d0 = fp::fdivs_f32(fp::fsubs(reg(o.p1), reg(o.p0)), f64::from(o.fterm));
                 } else {
-                    o.d0 = mem(fp::frsp(0.0));
+                    o.d0 = 0.0;
                     o.p0 = copy(o.p1);
                 }
             }
-            mem(fp::fmadds(reg(o.d0), reg(o.time), reg(o.p0)))
+            fp::fmadds_f32(reg(o.d0), reg(o.time), reg(o.p0))
         }
         OP_SPL0 | OP_SPL | OP_SLP => {
             if o.fterm != 0 {
-                let rate = fp::frsp(fp::fdiv(1.0, fterm()));
+                let rate = f64::from((1.0 / f64::from(o.fterm)) as f32);
                 let (t, p0, p1, d0, d1) = (reg(o.time), reg(o.p0), reg(o.p1), reg(o.d0), reg(o.d1));
-                mem(spline::hermite(rate, t, p0, p1, d0, d1))
+                spline::hermite_f32(rate, t, p0, p1, d0, d1)
             } else {
                 o.p1
             }
@@ -483,6 +482,7 @@ impl Cursor {
         ]
     }
 
+    #[inline]
     fn put(self, o: &mut FObj) {
         o.ad = self.ad;
         o.flags = self.flags;
@@ -517,6 +517,10 @@ struct Record {
     more: bool,
 }
 
+thread_local! {
+    static SEEKS: Memo<[u32; 14], Seek, 12> = const { Memo::new() };
+}
+
 /// Advances one FObj by `rate` frames, calling `update` with each value it reaches,
 /// `HSD_FObjInterpretAnim`.
 ///
@@ -536,25 +540,96 @@ pub fn interpret(
     update: Update,
 ) {
     let Some(f) = f else { return };
+    if let Some(mut up) = update {
+        interpret_one_fn(objs, data, f, rate, &mut up);
+    } else {
+        interpret_no_update(objs, data, f, rate);
+    }
+}
+
+/// Specialized [`interpret`] with a concrete update callback, avoiding vtable indirection on the
+/// steady-state (`state == 5`) and seek-cache hit paths.
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+#[inline]
+fn interpret_one_fn<F: FnMut(&mut Objects, u8, Value)>(
+    objs: &mut Objects,
+    data: &Archives,
+    f: FObjId,
+    rate: f32,
+    update: &mut F,
+) {
+    let o = &mut objs.fobjs[f.raw()];
+    match o.state() {
+        0 => {}
+        5 => {
+            let time = fp::fadds(reg(o.time), reg(rate));
+            o.time = if time.is_nan() {
+                mem(time)
+            } else {
+                time as f32
+            };
+            if time < 0.0 {
+                return;
+            }
+            let term = f64::from(o.fterm);
+            if !(term <= time) {
+                o.set_state(4);
+                if let Some((ty, value)) = anim_value(objs, f) {
+                    update(objs, ty, value);
+                }
+                objs.fobjs[f.raw()].set_state(5);
+                return;
+            }
+            o.time = fp::fsubs_f32(time, term);
+            o.set_state(3);
+            interpret_loop(objs, data, f, 3, term, Some(update), None);
+        }
+        1 => {
+            let key = seek_key(o, data, rate, true);
+            let hash = memo::hash(&key);
+            if let Some(seek) = Memo::lookup(&SEEKS, &key, hash) {
+                seek.cursor.put(&mut objs.fobjs[f.raw()]);
+                if let Some((ty, value)) = seek.call {
+                    update(objs, ty, value);
+                }
+                if seek.then_wait {
+                    objs.fobjs[f.raw()].set_state(5);
+                }
+                return;
+            }
+            interpret_seek_miss(objs, data, f, rate, Some(update), key, hash);
+        }
+        _ => interpret_with(objs, data, f, rate, Some(update), None),
+    }
+}
+
+/// [`interpret`] when `update` is `None`.
+fn interpret_no_update(objs: &mut Objects, data: &Archives, f: FObjId, rate: f32) {
     if objs.fobjs[f.raw()].state() != 1 {
-        interpret_with(objs, data, f, rate, update, None);
+        interpret_with(objs, data, f, rate, None, None);
         return;
     }
-    thread_local! {
-        static SEEKS: RefCell<Memo<[u32; 16], Seek, 12>> = const { RefCell::new(Memo::new()) };
-    }
-    let key = seek_key(&objs.fobjs[f.raw()], data, rate, update.is_some());
+    let key = seek_key(&objs.fobjs[f.raw()], data, rate, false);
     let hash = memo::hash(&key);
     if let Some(seek) = Memo::lookup(&SEEKS, &key, hash) {
         seek.cursor.put(&mut objs.fobjs[f.raw()]);
-        if let (Some((ty, value)), Some(update)) = (seek.call, update) {
-            update(objs, ty, value);
-        }
         if seek.then_wait {
             objs.fobjs[f.raw()].set_state(5);
         }
         return;
     }
+    interpret_seek_miss(objs, data, f, rate, None, key, hash);
+}
+
+fn interpret_seek_miss(
+    objs: &mut Objects,
+    data: &Archives,
+    f: FObjId,
+    rate: f32,
+    update: Update,
+    key: [u32; 14],
+    hash: u64,
+) {
     let mut record = Record::default();
     interpret_with(objs, data, f, rate, update, Some(&mut record));
     if record.more {
@@ -586,7 +661,8 @@ pub fn interpret(
 
 /// [`interpret`]'s memo key: everything a seek reads but the archive's bytes, which its
 /// archive's serial stands for.
-fn seek_key(o: &FObj, data: &Archives, rate: f32, has_update: bool) -> [u32; 16] {
+#[inline]
+fn seek_key(o: &FObj, data: &Archives, rate: f32, has_update: bool) -> [u32; 14] {
     let serial = data.get(o.archive).serial();
     [
         serial as u32,
@@ -596,15 +672,13 @@ fn seek_key(o: &FObj, data: &Archives, rate: f32, has_update: bool) -> [u32; 16]
         o.length,
         u32::from_le_bytes([o.flags, o.op, o.op_intrp, o.obj_type]),
         u32::from_le_bytes([o.frac_value, o.frac_slope, 0, 0]) | u32::from(o.nb_pack) << 16,
-        u32::from(o.fterm),
+        u32::from(o.fterm) | (memo::mode() << 16) | (u32::from(has_update) << 17),
         o.time.to_bits(),
         o.p0.to_bits(),
         o.p1.to_bits(),
         o.d0.to_bits(),
         o.d1.to_bits(),
         rate.to_bits(),
-        memo::mode(),
-        u32::from(has_update),
     ]
 }
 
@@ -620,19 +694,35 @@ fn interpret_with(
     data: &Archives,
     f: FObjId,
     rate: f32,
-    mut update: Update,
-    mut record: Option<&mut Record>,
+    update: Update,
+    record: Option<&mut Record>,
 ) {
     let o = &mut objs.fobjs[f.raw()];
-    let mut state = o.state();
+    let state = o.state();
     if state == 0 {
         return;
     }
-    o.time = mem(fp::fadds(reg(o.time), reg(rate)));
-    if reg(o.time) < 0.0 {
+    let time = fp::fadds(reg(o.time), reg(rate));
+    o.time = if time.is_nan() {
+        mem(time)
+    } else {
+        time as f32
+    };
+    if time < 0.0 {
         return;
     }
-    let mut fterm = 0.0;
+    interpret_loop(objs, data, f, state, 0.0, update, record);
+}
+
+fn interpret_loop(
+    objs: &mut Objects,
+    data: &Archives,
+    f: FObjId,
+    mut state: u32,
+    mut fterm: f64,
+    mut update: Update,
+    mut record: Option<&mut Record>,
+) {
     // `FObjUpdateAnim`: hands the value over, noting it and the FObj as it was handed.
     let mut hand = |objs: &mut Objects, record: &mut Option<&mut Record>| {
         let Some(update) = update.as_mut() else {
@@ -651,7 +741,7 @@ fn interpret_with(
         let o = &mut objs.fobjs[f.raw()];
         match state {
             6 => {
-                o.time = mem(fp::fadds(reg(o.time), fterm));
+                o.time = fp::fadds_f32(reg(o.time), fterm);
                 launch_key(o);
                 hand(objs, &mut record);
                 return;
@@ -664,11 +754,12 @@ fn interpret_with(
                 state = load_wait(data, &mut objs.fobjs[f.raw()]);
             }
             4 => {
-                let term = fp::frsp(f64::from(o.fterm));
-                if term <= reg(o.time) {
+                let term = f64::from(o.fterm);
+                let time = reg(o.time);
+                if term <= time {
                     state = 3;
                     fterm = term;
-                    o.time = mem(fp::fsubs(reg(o.time), term));
+                    o.time = fp::fsubs_f32(time, term);
                     o.set_state(state);
                 } else {
                     hand(objs, &mut record);
@@ -700,6 +791,36 @@ pub fn interpret_all(
     let mut cur = first;
     while let Some(f) = cur {
         interpret(objs, data, Some(f), rate, again(&mut update));
+        cur = objs.fobjs[f.raw()].next;
+    }
+}
+
+/// [`interpret_all`] with a concrete update callback to avoid vtable dispatch per channel.
+#[inline]
+pub(crate) fn interpret_all_fn<F: FnMut(&mut Objects, u8, Value)>(
+    objs: &mut Objects,
+    data: &Archives,
+    first: Option<FObjId>,
+    rate: f32,
+    update: &mut F,
+) {
+    let mut cur = first;
+    while let Some(f) = cur {
+        interpret_one_fn(objs, data, f, rate, update);
+        cur = objs.fobjs[f.raw()].next;
+    }
+}
+
+/// [`interpret_all`] when `update` is `None`.
+pub(crate) fn interpret_all_no_update(
+    objs: &mut Objects,
+    data: &Archives,
+    first: Option<FObjId>,
+    rate: f32,
+) {
+    let mut cur = first;
+    while let Some(f) = cur {
+        interpret_no_update(objs, data, f, rate);
         cur = objs.fobjs[f.raw()].next;
     }
 }

@@ -624,12 +624,14 @@ impl Clone for TObjs {
 
 impl Index<TObjId> for TObjs {
     type Output = TObj;
+    #[inline]
     fn index(&self, t: TObjId) -> &TObj {
         &self.pool[t.raw()]
     }
 }
 
 impl IndexMut<TObjId> for TObjs {
+    #[inline]
     fn index_mut(&mut self, t: TObjId) -> &mut TObj {
         &mut self.pool[t.raw()]
     }
@@ -1123,11 +1125,13 @@ pub fn update(objs: &mut Objects, data: &Archives, t: TObjId, ty: u8, value: Val
 
 /// Advances a TObj's animation one frame, `HSD_TObjAnim`.
 #[doc(alias = "HSD_TObjAnim")]
+#[inline]
 pub fn anim(objs: &mut Objects, data: &Archives, t: Option<TObjId>) {
     let Some(t) = t else { return };
-    let a = objs.tobjs[t].aobj;
-    let mut up = |objs: &mut Objects, ty: u8, v: Value| update(objs, data, t, ty, v);
-    aobj::interpret(objs, data, a, Some(&mut up));
+    if let Some(a) = objs.tobjs[t].aobj {
+        let mut up = |objs: &mut Objects, ty: u8, v: Value| update(objs, data, t, ty, v);
+        aobj::interpret_fn(objs, data, a, &mut up);
+    }
 }
 
 /// [`anim`] for each TObj of a chain, `HSD_TObjAnimAll`.
@@ -1199,8 +1203,7 @@ pub fn make_mtx(tobjs: &mut TObjs, t: TObjId) {
         mem(fp::fneg(fp::fadds(reg(o.translate.y), mirror))),
         copy(o.translate.z),
     );
-    let mtx = Mtx34::translation(trans.x, trans.y, trans.z);
-    let mtx = Mtx34::from_euler(rot).concat(&mtx);
+    let mtx = Mtx34::from_euler(rot).concat_translation(trans.x, trans.y, trans.z);
     o.mtx = Mtx34::scale(scale.x, scale.y, scale.z).concat(&mtx);
 }
 

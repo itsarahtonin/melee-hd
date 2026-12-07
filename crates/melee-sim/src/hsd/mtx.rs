@@ -2,8 +2,6 @@
 //! the SDK's use paired singles: inverses, decomposition, and building a joint's matrix from
 //! its scale, rotation and translation.
 
-use std::cell::RefCell;
-
 use gekko_fp as fp;
 
 use crate::fpu::{copy, mem, reg};
@@ -240,29 +238,32 @@ impl Mtx34 {
     /// The rotation by Euler angles about x, then y, then z, `HSD_MkRotationMtx`.
     #[doc(alias = "HSD_MkRotationMtx")]
     pub fn from_euler(angles: Vec3) -> Mtx34 {
-        let (sx, cx) = (reg(math::sin(angles.x)), reg(math::cos(angles.x)));
-        let (sy, cy) = (reg(math::sin(angles.y)), reg(math::cos(angles.y)));
-        let (sz, cz) = (reg(math::sin(angles.z)), reg(math::cos(angles.z)));
+        let ((sx, cx), (sy, cy), (sz, cz)) = (
+            math::sincos(angles.x),
+            math::sincos(angles.y),
+            math::sincos(angles.z),
+        );
+        let (sx, cx, sy, cy, sz, cz) = (reg(sx), reg(cx), reg(sy), reg(cy), reg(sz), reg(cz));
         let sxsy = fp::fmuls(sx, sy);
         let cxsy = fp::fmuls(cx, sy);
         Mtx34 {
             m: [
                 [
-                    mem(fp::fmuls(cy, cz)),
-                    mem(fp::fmsubs(cz, sxsy, fp::fmuls(cx, sz))),
-                    mem(fp::fmadds(cz, cxsy, fp::fmuls(sx, sz))),
+                    fp::fmuls_f32(cy, cz),
+                    fp::fmsubs_f32(cz, sxsy, fp::fmuls(cx, sz)),
+                    fp::fmadds_f32(cz, cxsy, fp::fmuls(sx, sz)),
                     0.0,
                 ],
                 [
-                    mem(fp::fmuls(cy, sz)),
-                    mem(fp::fmadds(sz, sxsy, fp::fmuls(cx, cz))),
-                    mem(fp::fmsubs(sz, cxsy, fp::fmuls(sx, cz))),
+                    fp::fmuls_f32(cy, sz),
+                    fp::fmadds_f32(sz, sxsy, fp::fmuls(cx, cz)),
+                    fp::fmsubs_f32(sz, cxsy, fp::fmuls(sx, cz)),
                     0.0,
                 ],
                 [
                     mem(fp::fneg(sy)),
-                    mem(fp::fmuls(sx, cy)),
-                    mem(fp::fmuls(cx, cy)),
+                    fp::fmuls_f32(sx, cy),
+                    fp::fmuls_f32(cx, cy),
                     0.0,
                 ],
             ],
@@ -273,13 +274,14 @@ impl Mtx34 {
     /// `parent_scale`, each row's scale is divided by the parent's on that axis, so the
     /// parent's scale doesn't shear the child.
     ///
-    /// It depends only on its inputs' bits and the float mode, so the result is kept
-    /// (`memo`): a joint whose parent moved but whose own SRT didn't gets the same matrix
-    /// without its six sines and cosines.
+    /// The 3×3 rotation-and-scale block depends only on `(scale, rotate, parent_scale)` and
+    /// the float mode, never on `translate`, so it is kept (`memo`) without `translate` in the
+    /// key: a joint that only translates (or shares `(scale, rotate, parent_scale)` with another)
+    /// hits the memo without its sines and cosines.
     #[doc(alias = "HSD_MtxSRT")]
     pub fn srt(scale: Vec3, rotate: Vec3, translate: Vec3, parent_scale: Option<Vec3>) -> Mtx34 {
         thread_local! {
-            static SRT: RefCell<Memo<[u32; 14], Mtx34, 11>> = const { RefCell::new(Memo::new()) };
+            static SRT: Memo<[u32; 10], [[f32; 3]; 3], 11> = const { Memo::new() };
         }
         let p = parent_scale.unwrap_or_default();
         let key = [
@@ -289,30 +291,52 @@ impl Mtx34 {
             rotate.x.to_bits(),
             rotate.y.to_bits(),
             rotate.z.to_bits(),
-            translate.x.to_bits(),
-            translate.y.to_bits(),
-            translate.z.to_bits(),
             p.x.to_bits(),
             p.y.to_bits(),
             p.z.to_bits(),
-            u32::from(parent_scale.is_some()),
-            memo::mode(),
+            memo::mode() | (u32::from(parent_scale.is_some()) << 8),
         ];
-        Memo::get(&SRT, key, memo::hash(&key), || {
-            Mtx34::srt_uncached(scale, rotate, translate, parent_scale)
-        })
+        let r = Memo::get(&SRT, key, memo::hash(&key), || {
+            Mtx34::srt_rot_scale_uncached(scale, rotate, parent_scale)
+        });
+        Mtx34 {
+            m: [
+                [r[0][0], r[0][1], r[0][2], copy(translate.x)],
+                [r[1][0], r[1][1], r[1][2], copy(translate.y)],
+                [r[2][0], r[2][1], r[2][2], copy(translate.z)],
+            ],
+        }
     }
 
     /// [`Mtx34::srt`] without its memo.
+    #[cfg(test)]
     pub(crate) fn srt_uncached(
         scale: Vec3,
         rotate: Vec3,
         translate: Vec3,
         parent_scale: Option<Vec3>,
     ) -> Mtx34 {
-        let (sx, cx) = (reg(math::sin(rotate.x)), reg(math::cos(rotate.x)));
-        let (sy, cy) = (reg(math::sin(rotate.y)), reg(math::cos(rotate.y)));
-        let (sz, cz) = (reg(math::sin(rotate.z)), reg(math::cos(rotate.z)));
+        let r = Mtx34::srt_rot_scale_uncached(scale, rotate, parent_scale);
+        Mtx34 {
+            m: [
+                [r[0][0], r[0][1], r[0][2], copy(translate.x)],
+                [r[1][0], r[1][1], r[1][2], copy(translate.y)],
+                [r[2][0], r[2][1], r[2][2], copy(translate.z)],
+            ],
+        }
+    }
+
+    fn srt_rot_scale_uncached(
+        scale: Vec3,
+        rotate: Vec3,
+        parent_scale: Option<Vec3>,
+    ) -> [[f32; 3]; 3] {
+        let ((sx, cx), (sy, cy), (sz, cz)) = (
+            math::sincos(rotate.x),
+            math::sincos(rotate.y),
+            math::sincos(rotate.z),
+        );
+        let (sx, cx, sy, cy, sz, cz) = (reg(sx), reg(cx), reg(sy), reg(cy), reg(sz), reg(cz));
         // The scale each row uses: `s[r]` = (x, y, z) for row r.
         let base = [reg(scale.x), reg(scale.y), reg(scale.z)];
         let mut s = [base; 3];
@@ -326,40 +350,35 @@ impl Mtx34 {
             s[2][0] = fp::fmuls(s[2][0], fp::fmuls(p[0], inv[2]));
             s[2][1] = fp::fmuls(s[2][1], fp::fmuls(p[1], inv[2]));
         }
-        Mtx34 {
-            m: [
-                [
-                    mem(fp::fmuls(cz, fp::fmuls(s[0][0], cy))),
-                    mem(fp::fmuls(
-                        s[0][1],
-                        fp::fmsubs(cz, fp::fmuls(sx, sy), fp::fmuls(cx, sz)),
-                    )),
-                    mem(fp::fmuls(
-                        s[0][2],
-                        fp::fmadds(cz, fp::fmuls(cx, sy), fp::fmuls(sx, sz)),
-                    )),
-                    copy(translate.x),
-                ],
-                [
-                    mem(fp::fmuls(sz, fp::fmuls(s[1][0], cy))),
-                    mem(fp::fmuls(
-                        s[1][1],
-                        fp::fmadds(sz, fp::fmuls(sx, sy), fp::fmuls(cx, cz)),
-                    )),
-                    mem(fp::fmuls(
-                        s[1][2],
-                        fp::fmsubs(sz, fp::fmuls(cx, sy), fp::fmuls(sx, cz)),
-                    )),
-                    copy(translate.y),
-                ],
-                [
-                    mem(fp::fmuls(fp::fneg(s[2][0]), sy)),
-                    mem(fp::fmuls(cy, fp::fmuls(s[2][1], sx))),
-                    mem(fp::fmuls(cy, fp::fmuls(s[2][2], cx))),
-                    copy(translate.z),
-                ],
+        [
+            [
+                fp::fmuls_f32(cz, fp::fmuls(s[0][0], cy)),
+                fp::fmuls_f32(
+                    s[0][1],
+                    fp::fmsubs(cz, fp::fmuls(sx, sy), fp::fmuls(cx, sz)),
+                ),
+                fp::fmuls_f32(
+                    s[0][2],
+                    fp::fmadds(cz, fp::fmuls(cx, sy), fp::fmuls(sx, sz)),
+                ),
             ],
-        }
+            [
+                fp::fmuls_f32(sz, fp::fmuls(s[1][0], cy)),
+                fp::fmuls_f32(
+                    s[1][1],
+                    fp::fmadds(sz, fp::fmuls(sx, sy), fp::fmuls(cx, cz)),
+                ),
+                fp::fmuls_f32(
+                    s[1][2],
+                    fp::fmsubs(sz, fp::fmuls(cx, sy), fp::fmuls(sx, cz)),
+                ),
+            ],
+            [
+                fp::fmuls_f32(fp::fneg(s[2][0]), sy),
+                fp::fmuls_f32(cy, fp::fmuls(s[2][1], sx)),
+                fp::fmuls_f32(cy, fp::fmuls(s[2][2], cx)),
+            ],
+        ]
     }
 
     /// A joint's matrix from its scale, quaternion rotation and translation,

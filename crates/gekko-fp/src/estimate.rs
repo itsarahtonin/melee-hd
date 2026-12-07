@@ -40,7 +40,24 @@ const EXP_MASK: i64 = 0x7FF << 52;
 const MANTISSA_MASK: i64 = (1 << 52) - 1;
 
 /// `frsqrte`: the hardware's reciprocal square root estimate.
+#[inline]
 pub fn frsqrte(val: f64) -> f64 {
+    let bits = val.to_bits();
+    // Positive normal f64: sign == 0 and 1 <= exp <= 0x7FE.
+    if bits.wrapping_sub(1u64 << 52) < (0x7FEu64 << 52) {
+        let exponent = (bits & (0x7FFu64 << 52)) as i64;
+        let out_exp = ((0x3FF << 52) - ((exponent - (0x3FE << 52)) >> 1)) & EXP_MASK;
+        let i = ((bits & ((1u64 << 53) - 1)) >> 37) as usize;
+        let entry = &FRSQRTE_EXPECTED[i >> 11];
+        let result = out_exp | ((entry.base + entry.dec * (i & 2047) as i64) << 26);
+        return f64::from_bits(result as u64);
+    }
+    frsqrte_rare(val)
+}
+
+#[cold]
+#[inline(never)]
+fn frsqrte_rare(val: f64) -> f64 {
     let integral = val.to_bits() as i64;
     let mut mantissa = integral & MANTISSA_MASK;
     let sign = integral & i64::MIN;
@@ -85,7 +102,25 @@ pub fn frsqrte(val: f64) -> f64 {
 }
 
 /// `fres`: the hardware's reciprocal estimate.
+#[inline]
 pub fn fres(val: f64) -> f64 {
+    let bits = val.to_bits();
+    let abs_bits = bits & !(1u64 << 63);
+    // Normal in [2^-128, 2^126): 895 <= exp < 1149.
+    if abs_bits.wrapping_sub(895u64 << 52) < ((1149u64 - 895) << 52) {
+        let sign = bits & (1u64 << 63);
+        let out_exp = (0x7FDu64 << 52) - (abs_bits & (0x7FFu64 << 52));
+        let i = ((bits & ((1u64 << 52) - 1)) >> 37) as usize;
+        let entry = &FRES_EXPECTED[i >> 10];
+        let frac = (entry.base - ((entry.dec * (i & 1023) as i64 + 1) >> 1)) as u64;
+        return f64::from_bits(sign | out_exp | (frac << 29));
+    }
+    fres_rare(val)
+}
+
+#[cold]
+#[inline(never)]
+fn fres_rare(val: f64) -> f64 {
     let integral = val.to_bits() as i64;
     let mantissa = integral & MANTISSA_MASK;
     let sign = integral & i64::MIN;

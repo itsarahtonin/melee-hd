@@ -20,17 +20,47 @@ pub struct Vec3 {
 
 /// Componentwise single-precision arithmetic. `put` is how the result reaches memory: `stfs`
 /// keeps a subnormal result, `psq_st` flushes it to zero on hardware.
+#[inline]
 fn each(a: Vec3, b: Vec3, op: fn(f64, f64) -> f64, put: fn(f64) -> f32) -> Vec3 {
     let lane = |p: f32, q: f32| put(op(fp::lfs(p.to_bits()), fp::lfs(q.to_bits())));
     Vec3::new(lane(a.x, b.x), lane(a.y, b.y), lane(a.z, b.z))
+}
+
+/// Single-precision `a + b` matching `stfs(fadds(lfs(a), lfs(b)))` bit for bit: IEEE-754 double
+/// addition of two `f32` values never double-rounds when narrowed back to `f32`, so only NaN
+/// needs the Gekko fallback.
+#[inline]
+fn add_f32(a: f32, b: f32) -> f32 {
+    let r = a + b;
+    if r.is_nan() {
+        fp::fadds_f32(fp::lfs(a.to_bits()), fp::lfs(b.to_bits()))
+    } else {
+        r
+    }
+}
+
+/// Single-precision `a - b` matching `stfs(fsubs(lfs(a), lfs(b)))` bit for bit.
+#[inline]
+fn sub_f32(a: f32, b: f32) -> f32 {
+    let r = a - b;
+    if r.is_nan() {
+        fp::fsubs_f32(fp::lfs(a.to_bits()), fp::lfs(b.to_bits()))
+    } else {
+        r
+    }
 }
 
 /// C's component-by-component addition (`lbVector_Add` and inline code).
 impl Add for Vec3 {
     type Output = Vec3;
     #[doc(alias = "lbVector_Add")]
+    #[inline]
     fn add(self, b: Vec3) -> Vec3 {
-        each(self, b, fp::fadds, store)
+        Vec3::new(
+            add_f32(self.x, b.x),
+            add_f32(self.y, b.y),
+            add_f32(self.z, b.z),
+        )
     }
 }
 
@@ -39,16 +69,21 @@ impl Sub for Vec3 {
     type Output = Vec3;
     #[doc(alias = "lbVector_Sub")]
     #[doc(alias = "lbVector_Diff")]
+    #[inline]
     fn sub(self, b: Vec3) -> Vec3 {
-        each(self, b, fp::fsubs, store)
+        Vec3::new(
+            sub_f32(self.x, b.x),
+            sub_f32(self.y, b.y),
+            sub_f32(self.z, b.z),
+        )
     }
 }
 
 impl Neg for Vec3 {
     type Output = Vec3;
+    #[inline]
     fn neg(self) -> Vec3 {
-        let lane = |p: f32| store(fp::fneg(fp::lfs(p.to_bits())));
-        Vec3::new(lane(self.x), lane(self.y), lane(self.z))
+        Vec3::new(-self.x, -self.y, -self.z)
     }
 }
 
@@ -59,14 +94,17 @@ impl Vec3 {
         Vec3 { x, y, z }
     }
 
+    #[inline]
     fn xy(self) -> Ps {
         load2(self.x, self.y)
     }
 
+    #[inline]
     fn z1(self) -> Ps {
         load1(self.z)
     }
 
+    #[inline]
     fn from_lanes(xy: Ps, z: Ps) -> Vec3 {
         Vec3::new(
             store_paired(xy.ps0),
@@ -77,18 +115,21 @@ impl Vec3 {
 
     /// `PSVECAdd`: the sum, stored through `psq_st`.
     #[doc(alias = "PSVECAdd")]
+    #[inline]
     pub fn sdk_add(self, b: Vec3) -> Vec3 {
         each(self, b, fp::fadds, store_paired)
     }
 
     /// `PSVECSubtract`: the difference, stored through `psq_st`.
     #[doc(alias = "PSVECSubtract")]
+    #[inline]
     pub fn sdk_sub(self, b: Vec3) -> Vec3 {
         each(self, b, fp::fsubs, store_paired)
     }
 
     /// Every component times `s`, `PSVECScale`.
     #[doc(alias = "PSVECScale")]
+    #[inline]
     pub fn sdk_scale(self, s: f32) -> Vec3 {
         let s = splat(s);
         Vec3::from_lanes(fp::ps_muls0(self.xy(), s), fp::ps_muls0(self.z1(), s))
@@ -96,6 +137,7 @@ impl Vec3 {
 
     /// The dot product, `PSVECDotProduct`: (x·x' + y·y') + z·z'.
     #[doc(alias = "PSVECDotProduct")]
+    #[inline]
     pub fn sdk_dot(self, b: Vec3) -> f32 {
         let yz = fp::ps_mul(load2(self.y, self.z), load2(b.y, b.z));
         let sum = fp::ps_madd(self.xy(), b.xy(), yz);
@@ -104,6 +146,7 @@ impl Vec3 {
 
     /// The cross product, `PSVECCrossProduct`.
     #[doc(alias = "PSVECCrossProduct")]
+    #[inline]
     pub fn sdk_cross(self, b: Vec3) -> Vec3 {
         let (bxy, az, axy, bz) = (b.xy(), splat(self.z), self.xy(), splat(b.z));
         let byx = fp::ps_merge10(bxy, bxy);
@@ -154,6 +197,7 @@ impl Vec3 {
 }
 
 /// A float as a register holds it after `lfs`.
+#[inline]
 fn r(x: f32) -> f64 {
     fp::lfs(x.to_bits())
 }
@@ -161,62 +205,66 @@ fn r(x: f32) -> f64 {
 /// The game's own vector helpers (`melee/lb/lbvector.c` and its inline functions).
 impl Vec3 {
     /// The length as `lbVector_Len` computes it: sqrt(z² + (x² + y²)), nothing fused.
+    #[inline]
     pub fn length(self) -> f32 {
         let (x, y, z) = (r(self.x), r(self.y), r(self.z));
         let xy = fp::fadds(fp::fmuls(x, x), fp::fmuls(y, y));
-        math::sqrt(store(fp::fadds(fp::fmuls(z, z), xy)))
+        math::sqrt(fp::fadds_f32(fp::fmuls(z, z), xy))
     }
 
     /// The length with the squares fused, as other inline copies compute it:
     /// sqrt(z·z + (x·x + y·y)).
+    #[inline]
     pub fn length_fused(self) -> f32 {
         let (x, y, z) = (r(self.x), r(self.y), r(self.z));
-        let sq = fp::fmadds(z, z, fp::fmadds(x, x, fp::fmuls(y, y)));
-        math::sqrt(store(sq))
+        let sq = fp::fmadds_f32(z, z, fp::fmadds(x, x, fp::fmuls(y, y)));
+        math::sqrt(sq)
     }
 
     /// Scales to unit length and returns the old length, `lbVector_Normalize`; a zero vector
     /// stays as it is and returns 0.
     #[doc(alias = "lbVector_Normalize")]
+    #[inline]
     pub fn normalize(&mut self) -> f32 {
-        let len = r(self.length());
+        let len_f32 = self.length();
+        let len = r(len_f32);
         if len == 0.0 {
             return 0.0;
         }
         let inv = fp::fdivs(1.0, len);
-        self.x = store(fp::fmuls(r(self.x), inv));
-        self.y = store(fp::fmuls(r(self.y), inv));
-        self.z = store(fp::fmuls(r(self.z), inv));
-        store(len)
+        self.x = fp::fmuls_f32(r(self.x), inv);
+        self.y = fp::fmuls_f32(r(self.y), inv);
+        self.z = fp::fmuls_f32(r(self.z), inv);
+        len_f32
     }
 
     /// The same in the XY plane, `lbVector_NormalizeXY`; z is left alone.
     #[doc(alias = "lbVector_NormalizeXY")]
+    #[inline]
     pub fn normalize_xy(&mut self) -> f32 {
-        let len = r(self.length_xy_accurate());
+        let len_f32 = self.length_xy_accurate();
+        let len = r(len_f32);
         if len == 0.0 {
             return 0.0;
         }
         let inv = fp::fdivs(1.0, len);
-        self.x = store(fp::fmuls(r(self.x), inv));
-        self.y = store(fp::fmuls(r(self.y), inv));
-        store(len)
+        self.x = fp::fmuls_f32(r(self.x), inv);
+        self.y = fp::fmuls_f32(r(self.y), inv);
+        len_f32
     }
 
     /// sqrt(x² + y²) with `sqrtf_accurate`.
+    #[inline]
     fn length_xy_accurate(self) -> f32 {
         let (x, y) = (r(self.x), r(self.y));
-        math::sqrt_accurate(store(fp::fadds(fp::fmuls(x, x), fp::fmuls(y, y))))
+        math::sqrt_accurate(fp::fadds_f32(fp::fmuls(x, x), fp::fmuls(y, y)))
     }
 
     /// x and y summed, z kept, `lbVector_Add_xy`.
     #[doc(alias = "lbVector_Add_xy")]
+    #[inline]
     pub fn add_xy(self, b: Vec3) -> Vec3 {
-        Vec3::new(
-            store(fp::fadds(r(self.x), r(b.x))),
-            store(fp::fadds(r(self.y), r(b.y))),
-            self.z,
-        )
+        Vec3::new(add_f32(self.x, b.x), add_f32(self.y, b.y), self.z)
     }
 
     /// The normalized cross product, `lbVector_CrossprodNormalized`.
@@ -244,11 +292,19 @@ impl Vec3 {
     #[doc(alias = "lbVector_Angle")]
     pub fn angle(self, b: Vec3) -> f32 {
         let lb = r(b.length());
-        let lengths = fp::fmuls(r(self.length()), lb);
+        let la = r(self.length());
+        self.angle_with_lengths(la, b, lb)
+    }
+
+    /// [`Vec3::angle`] when the callers already hold `r(self.length())` and `r(b.length())`.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    #[inline]
+    pub(crate) fn angle_with_lengths(self, la: f64, b: Vec3, lb: f64) -> f32 {
+        let lengths = fp::fmuls(la, lb);
         if !(lengths > f64::from(1.0e-10_f32)) {
             return 0.0;
         }
-        let (a, b) = (self, b);
+        let a = self;
         let dot = fp::fmadds(
             r(a.z),
             r(b.z),

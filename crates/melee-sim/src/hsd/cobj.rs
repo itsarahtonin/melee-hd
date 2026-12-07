@@ -7,7 +7,6 @@
 //! `GXSetViewport`, `GXSetScissor` and `GXSetProjection`, and `HSD_CObjEraseScreen`) belongs to
 //! the display pass and isn't ported yet; [`setup_viewing_mtx`] is the state it computes.
 
-use std::cell::RefCell;
 use std::ops::{Index, IndexMut};
 
 use gekko_fp as fp;
@@ -549,7 +548,7 @@ fn roll_to_up(objs: &mut Objects, data: &Archives, c: CObjId, roll: f32) -> Opti
 /// fighter's place on screen.
 pub(crate) fn up_of_roll(eye: Vec3, roll: f32) -> Vec3 {
     thread_local! {
-        static UP: RefCell<Memo<[u32; 5], Vec3, 6>> = const { RefCell::new(Memo::new()) };
+        static UP: Memo<[u32; 5], Vec3, 6> = const { Memo::new() };
     }
     let key = [
         eye.x.to_bits(),

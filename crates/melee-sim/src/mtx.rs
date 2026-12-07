@@ -1,8 +1,6 @@
 //! 3×4 and 4×4 matrices, with the SDK's matrix routines (`dolphin/mtx/mtx.c`, `mtxvec.c`,
 //! `mtx44.c`). The paired-single ones follow their assembly lane by lane.
 
-use std::cell::RefCell;
-
 use gekko_fp::{self as fp, Ps};
 
 use crate::fpu::{copy, mem, reg};
@@ -99,6 +97,140 @@ impl Mtx34 {
             Some(m) => Mtx34 { m },
             None => self.concat_scalar(b),
         }
+    }
+
+    /// `self · Mtx34::translation(tx, ty, tz)`, bit-identical to [`Mtx34::concat`] while
+    /// avoiding the 3×3 identity multiply on normal/zero inputs.
+    #[inline]
+    pub fn concat_translation(&self, tx: f32, ty: f32, tz: f32) -> Mtx34 {
+        #[inline]
+        fn normal_or_zero(v: f32) -> bool {
+            let m = v.to_bits() & 0x7FFF_FFFF;
+            m == 0 || m.wrapping_sub(0x0080_0000) <= (0x7F7F_FFFF - 0x0080_0000)
+        }
+        let ok = normal_or_zero(tx)
+            && normal_or_zero(ty)
+            && normal_or_zero(tz)
+            && self.m.as_flattened().iter().all(|&v| normal_or_zero(v));
+        if !ok {
+            return self.concat(&Mtx34::translation(tx, ty, tz));
+        }
+        let (tx, ty, tz) = (reg(tx), reg(ty), reg(tz));
+        let mut out = Mtx34::default();
+        for (o, a) in out.m.iter_mut().zip(&self.m) {
+            let neg012 = (a[0].to_bits() & a[1].to_bits() & a[2].to_bits()) & 0x8000_0000;
+            o[0] = if a[0] == 0.0 {
+                f32::from_bits(neg012)
+            } else {
+                a[0]
+            };
+            o[1] = if a[1] == 0.0 {
+                f32::from_bits(neg012)
+            } else {
+                a[1]
+            };
+            o[2] = if a[2] == 0.0 {
+                f32::from_bits(neg012 & a[3].to_bits())
+            } else {
+                a[2]
+            };
+            let s1 = fp::fmuls(tx, reg(a[0]));
+            let s2 = fp::fmadds(ty, reg(a[1]), s1);
+            let s3 = fp::fmadds(tz, reg(a[2]), s2);
+            let s4 = fp::fmadds(1.0, reg(a[3]), s3);
+            o[3] = store_paired(s4);
+        }
+        out
+    }
+
+    /// `self · Mtx34::scale(sx, sy, sz)`, bit-identical to [`Mtx34::concat`] while avoiding
+    /// off-diagonal zero products on normal/zero inputs.
+    #[inline]
+    pub fn concat_scale(&self, sx: f32, sy: f32, sz: f32) -> Mtx34 {
+        #[inline]
+        fn normal_or_zero(v: f32) -> bool {
+            let m = v.to_bits() & 0x7FFF_FFFF;
+            m == 0 || m.wrapping_sub(0x0080_0000) <= (0x7F7F_FFFF - 0x0080_0000)
+        }
+        let ok = normal_or_zero(sx)
+            && normal_or_zero(sy)
+            && normal_or_zero(sz)
+            && self.m.as_flattened().iter().all(|&v| normal_or_zero(v));
+        if !ok {
+            return self.concat(&Mtx34::scale(sx, sy, sz));
+        }
+        const ONE: u32 = 0x3F80_0000;
+        let mut out = Mtx34::default();
+        if sx.to_bits() == ONE && sy.to_bits() == ONE && sz.to_bits() == ONE {
+            for (o, a) in out.m.iter_mut().zip(&self.m) {
+                let neg012 = (a[0].to_bits() & a[1].to_bits() & a[2].to_bits()) & 0x8000_0000;
+                let neg0123 = neg012 & a[3].to_bits();
+                o[0] = if a[0] == 0.0 {
+                    f32::from_bits(neg012)
+                } else {
+                    a[0]
+                };
+                o[1] = if a[1] == 0.0 {
+                    f32::from_bits(neg012)
+                } else {
+                    a[1]
+                };
+                o[2] = if a[2] == 0.0 {
+                    f32::from_bits(neg0123)
+                } else {
+                    a[2]
+                };
+                o[3] = if a[3] == 0.0 {
+                    f32::from_bits(neg0123)
+                } else {
+                    a[3]
+                };
+            }
+            return out;
+        }
+        let (sx_r, sy_r, sz_r) = (reg(sx), reg(sy), reg(sz));
+        for (o, a) in out.m.iter_mut().zip(&self.m) {
+            let s0 = a[0].to_bits() & 0x8000_0000;
+            let s1 = a[1].to_bits() & 0x8000_0000;
+            let s2 = a[2].to_bits() & 0x8000_0000;
+            let s3 = a[3].to_bits() & 0x8000_0000;
+            let p0 = fp::fmuls(sx_r, reg(a[0]));
+            o[0] = if p0 == 0.0 {
+                f32::from_bits(((p0.to_bits() >> 32) as u32) & s1 & s2)
+            } else {
+                store_paired(p0)
+            };
+            let p1 = fp::fmuls(sy_r, reg(a[1]));
+            o[1] = if p1 == 0.0 {
+                let sign = ((p1.to_bits() >> 32) as u32) & s2;
+                let sign = if sy == 0.0 || a[1] == 0.0 {
+                    sign & s0
+                } else {
+                    sign
+                };
+                f32::from_bits(sign)
+            } else {
+                store_paired(p1)
+            };
+            let p2 = fp::fmuls(sz_r, reg(a[2]));
+            o[2] = if p2 == 0.0 {
+                let sign = ((p2.to_bits() >> 32) as u32) & s3;
+                let sign = if sz == 0.0 || a[2] == 0.0 {
+                    sign & s0 & s1
+                } else {
+                    sign
+                };
+                f32::from_bits(sign)
+            } else {
+                store_paired(p2)
+            };
+            o[3] = if a[3] == 0.0 {
+                f32::from_bits(s0 & s1 & s2 & s3)
+            } else {
+                a[3]
+            };
+        }
+        out
     }
 
     /// [`Mtx34::concat`] lane by lane, as the routine's paired singles run.
@@ -276,7 +408,8 @@ impl Mtx34 {
     /// A rotation by `rad` radians about `axis`, `MTXRotRad`.
     #[doc(alias = "MTXRotRad")]
     pub fn rotation(axis: Axis, rad: f32) -> Mtx34 {
-        Mtx34::rotation_trig(axis, math::sin(rad), math::cos(rad))
+        let (s, c) = math::sincos(rad);
+        Mtx34::rotation_trig(axis, s, c)
     }
 
     /// A rotation by `rad` radians about `axis`, which needn't be a unit vector,
@@ -285,8 +418,8 @@ impl Mtx34 {
     pub fn rotation_about(axis: Vec3, rad: f32) -> Mtx34 {
         use fp::{ps_merge00, ps_muls0, ps_muls1, ps_neg, ps_sum0, ps_sum1};
         let zero = splat(0.0);
-        let s = reg(math::sin(rad));
-        let c = reg(math::cos(rad));
+        let (s, c) = math::sincos(rad);
+        let (s, c) = (reg(s), reg(c));
         let t = Ps::splat(fp::fsubs(1.0, c));
         let n = axis.sdk_normalize();
         let nxy = load2(n.x, n.y);
@@ -375,8 +508,7 @@ impl Mtx34 {
     #[doc(alias = "C_MTXLookAt")]
     pub fn look_at(eye: Vec3, up: Vec3, target: Vec3) -> Mtx34 {
         thread_local! {
-            static LOOK_AT: RefCell<Memo<[u32; 10], Mtx34, 6>> =
-                const { RefCell::new(Memo::new()) };
+            static LOOK_AT: Memo<[u32; 10], Mtx34, 6> = const { Memo::new() };
         }
         let key = [
             eye.x.to_bits(),
@@ -548,8 +680,7 @@ impl Mtx44 {
     #[doc(alias = "MTXPerspective")]
     pub fn perspective(fov_y: f32, aspect: f32, n: f32, f: f32) -> Mtx44 {
         thread_local! {
-            static PERSPECTIVE: RefCell<Memo<[u32; 5], Mtx44, 6>> =
-                const { RefCell::new(Memo::new()) };
+            static PERSPECTIVE: Memo<[u32; 5], Mtx44, 6> = const { Memo::new() };
         }
         let key = [
             fov_y.to_bits(),

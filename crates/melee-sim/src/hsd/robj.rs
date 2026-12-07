@@ -198,21 +198,22 @@ pub fn get_by_type(robjs: &RObjs, first: Option<RObjId>, ty: u32, subtype: u32) 
 pub fn anim_all(objs: &mut Objects, data: &Archives, first: Option<RObjId>) {
     let mut cur = first;
     while let Some(r) = cur {
-        let a = objs.robjs[r].aobj;
-        // RObjUpdateFunc.
-        let mut update = |objs: &mut Objects, ty: u8, v: Value| {
-            if ty != TYPE_ROBJ {
-                return;
-            }
-            let v = reg(v.or_address());
-            let o = &mut objs.robjs[r];
-            if v >= 0.5 {
-                o.flags |= ACTIVE;
-            } else {
-                o.flags &= !ACTIVE;
-            }
-        };
-        aobj::interpret(objs, data, a, Some(&mut update));
+        if let Some(a) = objs.robjs[r].aobj {
+            // RObjUpdateFunc.
+            let mut update = |objs: &mut Objects, ty: u8, v: Value| {
+                if ty != TYPE_ROBJ {
+                    return;
+                }
+                let v = reg(v.or_address());
+                let o = &mut objs.robjs[r];
+                if v >= 0.5 {
+                    o.flags |= ACTIVE;
+                } else {
+                    o.flags &= !ACTIVE;
+                }
+            };
+            aobj::interpret_fn(objs, data, a, &mut update);
+        }
         cur = objs.robjs[r].next;
     }
 }

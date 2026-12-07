@@ -17,8 +17,6 @@
 //! in both modes (`docs/performance.md`).
 
 use std::cell::Cell;
-#[cfg(target_arch = "x86_64")]
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod estimate;
@@ -151,6 +149,12 @@ pub(crate) fn round_c(c: f64) -> f64 {
         // (frC usually is one) is its own rounding.
         return c;
     }
+    round_c_slow(bits)
+}
+
+#[cold]
+#[inline(never)]
+fn round_c_slow(bits: u64) -> f64 {
     let (keep, round) = if bits & EXP == 0 && bits & FRAC != 0 && !slippi() {
         // Subnormals are normalized first, which moves the rounding bit.
         let shift = (bits & FRAC).leading_zeros() - 11;
@@ -164,24 +168,23 @@ pub(crate) fn round_c(c: f64) -> f64 {
     f64::from_bits((bits & keep).wrapping_add(bits & round))
 }
 
-/// Which fused multiply-add [`mul_add`] takes: [`UNDETECTED`] before the first, then
-/// [`HARDWARE`] or [`PORTABLE`], for every thread but those [`set_portable_fma`] sets.
+/// Packed FMA3 detection and per-thread portable override state:
+/// - `0`: FMA3 hardware available and zero threads requested portable FMA (single-load fast path).
+/// - bit 0 (`1`): CPU feature detection has not run yet.
+/// - bit 1 (`2`): CPU lacks FMA3 hardware.
+/// - bits 2.. (`+= 4` / `-= 4`): count of threads that currently have [`set_portable_fma`] on.
 #[cfg(target_arch = "x86_64")]
-const UNDETECTED: u8 = 0;
+const FMA_UNDETECTED: usize = 1;
 #[cfg(target_arch = "x86_64")]
-const HARDWARE: u8 = 1;
+const FMA_NO_HW: usize = 2;
 #[cfg(target_arch = "x86_64")]
-const PORTABLE: u8 = 2;
+const FMA_PORTABLE_ONE: usize = 4;
 #[cfg(target_arch = "x86_64")]
-static FMA_PATH: AtomicU8 = AtomicU8::new(UNDETECTED);
+static FMA_STATE: AtomicUsize = AtomicUsize::new(FMA_UNDETECTED);
 
 thread_local! {
     static PORTABLE_HERE: Cell<bool> = const { Cell::new(false) };
 }
-
-/// How many threads have [`set_portable_fma`] on (counted as [`SLIPPI_THREADS`] is), so the
-/// others need no thread-local read.
-static PORTABLE_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 /// Makes this thread's fused multiply-adds take the portable path (`f64::mul_add`) even where
 /// the hardware one is there, for checking the two against each other; `false` goes back to
@@ -189,11 +192,22 @@ static PORTABLE_THREADS: AtomicUsize = AtomicUsize::new(0);
 #[inline]
 pub fn set_portable_fma(portable: bool) {
     let old = PORTABLE_HERE.with(|p| p.replace(portable));
+    #[cfg(target_arch = "x86_64")]
     match (old, portable) {
-        (false, true) => PORTABLE_THREADS.fetch_add(1, Ordering::Relaxed),
-        (true, false) => PORTABLE_THREADS.fetch_sub(1, Ordering::Relaxed),
+        (false, true) => FMA_STATE.fetch_add(FMA_PORTABLE_ONE, Ordering::Relaxed),
+        (true, false) => FMA_STATE.fetch_sub(FMA_PORTABLE_ONE, Ordering::Relaxed),
         _ => 0,
     };
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = old;
+}
+
+/// IEEE-754 fused multiply-add `a * c + b` rounded once to double, using hardware FMA3 when
+/// available and not overridden by [`set_portable_fma`]. Callers are responsible for NaN and
+/// mode-specific sign semantics when bypassing [`fmadd`]/[`fnmsub`].
+#[inline]
+pub fn fma(a: f64, c: f64, b: f64) -> f64 {
+    mul_add(a, c, b)
 }
 
 /// `a * c + b` rounded once to double: IEEE 754's fusedMultiplyAdd, the same bits either way.
@@ -204,7 +218,7 @@ pub fn set_portable_fma(portable: bool) {
 pub(crate) fn mul_add(a: f64, c: f64, b: f64) -> f64 {
     #[cfg(target_arch = "x86_64")]
     if !portable_fma() {
-        // SAFETY: the processor has FMA3 (`detect_fma`).
+        // SAFETY: the processor has FMA3 (`portable_fma_slow` cleared `FMA_UNDETECTED` without `FMA_NO_HW`).
         return unsafe { mul_add_fma3(a, c, b) };
     }
     a.mul_add(c, b)
@@ -216,12 +230,10 @@ pub(crate) fn mul_add(a: f64, c: f64, b: f64) -> f64 {
 pub fn portable_fma() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        let mut path = FMA_PATH.load(Ordering::Relaxed);
-        if path == UNDETECTED {
-            path = detect_fma();
+        if FMA_STATE.load(Ordering::Relaxed) == 0 {
+            return false;
         }
-        path != HARDWARE
-            || (PORTABLE_THREADS.load(Ordering::Relaxed) != 0 && PORTABLE_HERE.with(Cell::get))
+        portable_fma_slow()
     }
     #[cfg(not(target_arch = "x86_64"))]
     true
@@ -230,14 +242,16 @@ pub fn portable_fma() -> bool {
 #[cfg(target_arch = "x86_64")]
 #[cold]
 #[inline(never)]
-fn detect_fma() -> u8 {
-    let path = if std::arch::is_x86_feature_detected!("fma") {
-        HARDWARE
-    } else {
-        PORTABLE
-    };
-    FMA_PATH.store(path, Ordering::Relaxed);
-    path
+fn portable_fma_slow() -> bool {
+    let mut state = FMA_STATE.load(Ordering::Relaxed);
+    if state & FMA_UNDETECTED != 0 {
+        if !std::arch::is_x86_feature_detected!("fma") {
+            // Set NO_HW before clearing UNDETECTED so state never transiently becomes 0.
+            FMA_STATE.fetch_or(FMA_NO_HW, Ordering::Relaxed);
+        }
+        state = FMA_STATE.fetch_and(!FMA_UNDETECTED, Ordering::Relaxed) & !FMA_UNDETECTED;
+    }
+    state & FMA_NO_HW != 0 || (state >= FMA_PORTABLE_ONE && PORTABLE_HERE.with(Cell::get))
 }
 
 /// FMA3's `vfmadd213sd`, written out so it inlines into code built without the feature.
@@ -272,23 +286,55 @@ fn madd_double(a: f64, c: f64, b: f64, negate_b: bool) -> f64 {
     }
 }
 
-/// `frA * frC ± frB` for single-precision fused ops, before the final rounding to single.
 #[inline]
-pub(crate) fn madd_single(a: f64, c: f64, b: f64, negate_b: bool) -> f64 {
+fn madd_double_neg(a: f64, c: f64, b: f64, negate_b: bool) -> f64 {
+    let r = mul_add(a, c, if negate_b { -b } else { b });
+    if r.is_nan() {
+        fused_nan_result(a, c, b)
+    } else {
+        -r
+    }
+}
+
+/// `frA * frC ± frB` for single-precision fused ops, rounded to single (`frsp`) and optionally
+/// negated unless NaN, avoiding redundant `is_nan` checks on the common path.
+#[inline]
+pub(crate) fn madd_single_frsp(a: f64, c: f64, b: f64, negate_b: bool, negate_res: bool) -> f64 {
     let c_round = round_c(c);
+    madd_single_rounded_frsp(a, c, c_round, b, negate_b, negate_res)
+}
+
+#[inline]
+pub(crate) fn madd_single_rounded_frsp(
+    a: f64,
+    c: f64,
+    c_round: f64,
+    b: f64,
+    negate_b: bool,
+    negate_res: bool,
+) -> f64 {
     let b_signed = if negate_b { -b } else { b };
     let r = mul_add(a, c_round, b_signed);
     if r.to_bits() & 0x1FFF_FFFF == 0x1000_0000 || r.is_nan() {
-        return madd_single_rare(a, c, b, c_round, b_signed, r);
+        return madd_single_rare_frsp(a, c, b, c_round, b_signed, r, negate_res);
     }
-    r
+    let s = f64::from(r as f32);
+    if negate_res { -s } else { s }
 }
 
-/// [`madd_single`]'s halfway and NaN results, out of line so the common path branches past
+/// [`madd_single_frsp`]'s halfway and NaN results, out of line so the common path branches past
 /// them instead of computing them.
 #[cold]
 #[inline(never)]
-fn madd_single_rare(a: f64, c: f64, b: f64, c_round: f64, b_signed: f64, mut r: f64) -> f64 {
+fn madd_single_rare_frsp(
+    a: f64,
+    c: f64,
+    b: f64,
+    c_round: f64,
+    b_signed: f64,
+    mut r: f64,
+    negate_res: bool,
+) -> f64 {
     // A double result exactly halfway between two singles may hide which way the exact
     // result lies; recover the double rounding error and nudge toward it.
     let bits = r.to_bits();
@@ -305,13 +351,14 @@ fn madd_single_rare(a: f64, c: f64, b: f64, c_round: f64, b_signed: f64, mut r: 
         }
     }
 
-    if r.is_nan() {
+    let s = if r.is_nan() {
         // Slippi's Dolphin picks the NaN after rounding frC, so it rounds a NaN's payload too.
         let c = if slippi() { c_round } else { c };
-        fused_nan_result(a, c, b)
+        frsp_nan(fused_nan_result(a, c, b))
     } else {
-        r
-    }
+        f64::from(r as f32)
+    };
+    if negate_res { negate_unless_nan(s) } else { s }
 }
 
 /// Slippi's `fnmadd`/`fnmsub`: x86's `-(a*c) - b` and `-(a*c) + b`, one rounding to double. The
@@ -324,6 +371,66 @@ pub(crate) fn nmadd_x86(a: f64, c: f64, b: f64, subtract: bool) -> f64 {
         fused_nan_result(a, c, b)
     } else {
         r
+    }
+}
+
+#[inline]
+pub(crate) fn nmadd_x86_frsp(a: f64, c_round: f64, b: f64, subtract: bool) -> f64 {
+    let addend = if subtract { b } else { -b };
+    let r = mul_add(-a, c_round, addend);
+    if r.is_nan() {
+        frsp_nan_fused(a, c_round, b)
+    } else {
+        f64::from(r as f32)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn frsp_nan_binop(a: f64, b: f64) -> f64 {
+    frsp_nan(nan_result(a, b))
+}
+
+#[cold]
+#[inline(never)]
+fn frsp_nan_fused(a: f64, c: f64, b: f64) -> f64 {
+    frsp_nan(fused_nan_result(a, c, b))
+}
+
+#[cold]
+#[inline(never)]
+fn stfs_nan_binop(a: f64, b: f64) -> f32 {
+    f32::from_bits(stfs(frsp_nan(nan_result(a, b))))
+}
+
+#[cold]
+#[inline(never)]
+fn stfs_nan_fused(a: f64, c: f64, b: f64) -> f32 {
+    f32::from_bits(stfs(frsp_nan(fused_nan_result(a, c, b))))
+}
+
+#[inline]
+fn madd_single_f32(a: f64, c: f64, b: f64, negate_b: bool, negate_res: bool) -> f32 {
+    let c_round = round_c(c);
+    let b_signed = if negate_b { -b } else { b };
+    let r = mul_add(a, c_round, b_signed);
+    if r.to_bits() & 0x1FFF_FFFF == 0x1000_0000 || r.is_nan() {
+        return f32::from_bits(stfs(madd_single_rare_frsp(
+            a, c, b, c_round, b_signed, r, negate_res,
+        )));
+    }
+    let s = r as f32;
+    if negate_res { -s } else { s }
+}
+
+#[inline]
+fn nmadd_x86_f32(a: f64, c_round: f64, b: f64, subtract: bool) -> f32 {
+    let addend = if subtract { b } else { -b };
+    let r = mul_add(-a, c_round, addend);
+    if r.is_nan() {
+        stfs_nan_fused(a, c_round, b)
+    } else {
+        r as f32
     }
 }
 
@@ -401,7 +508,7 @@ pub fn fnmadd(a: f64, c: f64, b: f64) -> f64 {
     if slippi() {
         return nmadd_x86(a, c, b, false);
     }
-    negate_unless_nan(madd_double(a, c, b, false))
+    madd_double_neg(a, c, b, false)
 }
 
 /// `fnmsub`: `-(a * c - b)`.
@@ -410,61 +517,161 @@ pub fn fnmsub(a: f64, c: f64, b: f64) -> f64 {
     if slippi() {
         return nmadd_x86(a, c, b, true);
     }
-    negate_unless_nan(madd_double(a, c, b, true))
+    madd_double_neg(a, c, b, true)
 }
 
 /// `fadds`
 #[inline]
 pub fn fadds(a: f64, b: f64) -> f64 {
-    frsp(add(a, b))
+    let r = a + b;
+    if r.is_nan() {
+        frsp_nan_binop(a, b)
+    } else {
+        f64::from(r as f32)
+    }
 }
 
 /// `fsubs`
 #[inline]
 pub fn fsubs(a: f64, b: f64) -> f64 {
-    frsp(sub(a, b))
+    let r = a - b;
+    if r.is_nan() {
+        frsp_nan_binop(a, b)
+    } else {
+        f64::from(r as f32)
+    }
 }
 
 /// `fmuls`: frC is first rounded to 25 mantissa bits, as on hardware.
 #[inline]
 pub fn fmuls(a: f64, c: f64) -> f64 {
-    frsp(mul(a, round_c(c)))
+    fmuls_rounded(a, round_c(c))
+}
+
+#[inline]
+pub(crate) fn fmuls_rounded(a: f64, c_round: f64) -> f64 {
+    let r = a * c_round;
+    if r.is_nan() {
+        frsp_nan_binop(a, c_round)
+    } else {
+        f64::from(r as f32)
+    }
 }
 
 /// `fdivs`
 #[inline]
 pub fn fdivs(a: f64, b: f64) -> f64 {
-    frsp(div(a, b))
+    let r = a / b;
+    if r.is_nan() {
+        frsp_nan_binop(a, b)
+    } else {
+        f64::from(r as f32)
+    }
 }
 
 /// `fmadds`: `a * c + b`, rounded once to single (see [`FpMode`]).
 #[inline]
 pub fn fmadds(a: f64, c: f64, b: f64) -> f64 {
-    frsp(madd_single(a, c, b, false))
+    madd_single_frsp(a, c, b, false, false)
 }
 
 /// `fmsubs`: `a * c - b`, rounded once to single.
 #[inline]
 pub fn fmsubs(a: f64, c: f64, b: f64) -> f64 {
-    frsp(madd_single(a, c, b, true))
+    madd_single_frsp(a, c, b, true, false)
 }
 
 /// `fnmadds`: `-(a * c + b)`, rounded once to single.
 #[inline]
 pub fn fnmadds(a: f64, c: f64, b: f64) -> f64 {
     if slippi() {
-        return frsp(nmadd_x86(a, round_c(c), b, false));
+        return nmadd_x86_frsp(a, round_c(c), b, false);
     }
-    negate_unless_nan(frsp(madd_single(a, c, b, false)))
+    madd_single_frsp(a, c, b, false, true)
 }
 
 /// `fnmsubs`: `-(a * c - b)`, rounded once to single.
 #[inline]
 pub fn fnmsubs(a: f64, c: f64, b: f64) -> f64 {
     if slippi() {
-        return frsp(nmadd_x86(a, round_c(c), b, true));
+        return nmadd_x86_frsp(a, round_c(c), b, true);
     }
-    negate_unless_nan(frsp(madd_single(a, c, b, true)))
+    madd_single_frsp(a, c, b, true, true)
+}
+
+/// `fadds` followed by `stfs`: bit-identical to `f32::from_bits(stfs(fadds(a, b)))`.
+#[inline]
+pub fn fadds_f32(a: f64, b: f64) -> f32 {
+    let r = a + b;
+    if r.is_nan() {
+        stfs_nan_binop(a, b)
+    } else {
+        r as f32
+    }
+}
+
+/// `fsubs` followed by `stfs`: bit-identical to `f32::from_bits(stfs(fsubs(a, b)))`.
+#[inline]
+pub fn fsubs_f32(a: f64, b: f64) -> f32 {
+    let r = a - b;
+    if r.is_nan() {
+        stfs_nan_binop(a, b)
+    } else {
+        r as f32
+    }
+}
+
+/// `fmuls` followed by `stfs`: bit-identical to `f32::from_bits(stfs(fmuls(a, c)))`.
+#[inline]
+pub fn fmuls_f32(a: f64, c: f64) -> f32 {
+    let c_round = round_c(c);
+    let r = a * c_round;
+    if r.is_nan() {
+        stfs_nan_binop(a, c_round)
+    } else {
+        r as f32
+    }
+}
+
+/// `fdivs` followed by `stfs`: bit-identical to `f32::from_bits(stfs(fdivs(a, b)))`.
+#[inline]
+pub fn fdivs_f32(a: f64, b: f64) -> f32 {
+    let r = a / b;
+    if r.is_nan() {
+        stfs_nan_binop(a, b)
+    } else {
+        r as f32
+    }
+}
+
+/// `fmadds` followed by `stfs`: bit-identical to `f32::from_bits(stfs(fmadds(a, c, b)))`.
+#[inline]
+pub fn fmadds_f32(a: f64, c: f64, b: f64) -> f32 {
+    madd_single_f32(a, c, b, false, false)
+}
+
+/// `fmsubs` followed by `stfs`: bit-identical to `f32::from_bits(stfs(fmsubs(a, c, b)))`.
+#[inline]
+pub fn fmsubs_f32(a: f64, c: f64, b: f64) -> f32 {
+    madd_single_f32(a, c, b, true, false)
+}
+
+/// `fnmadds` followed by `stfs`: bit-identical to `f32::from_bits(stfs(fnmadds(a, c, b)))`.
+#[inline]
+pub fn fnmadds_f32(a: f64, c: f64, b: f64) -> f32 {
+    if slippi() {
+        return nmadd_x86_f32(a, round_c(c), b, false);
+    }
+    madd_single_f32(a, c, b, false, true)
+}
+
+/// `fnmsubs` followed by `stfs`: bit-identical to `f32::from_bits(stfs(fnmsubs(a, c, b)))`.
+#[inline]
+pub fn fnmsubs_f32(a: f64, c: f64, b: f64) -> f32 {
+    if slippi() {
+        return nmadd_x86_f32(a, round_c(c), b, true);
+    }
+    madd_single_f32(a, c, b, true, true)
 }
 
 /// `fsel`: `c` if `a >= -0.0`, else `b` (NaN picks `b`).
@@ -592,17 +799,28 @@ fn lfs_special(bits: u32) -> f64 {
 #[inline]
 fn x86_to_single(x: f64, keep_snan: bool) -> u32 {
     if x.is_nan() {
-        let bits = x.to_bits();
-        let s =
-            ((bits >> 32) as u32 & 0x8000_0000) | 0x7FC0_0000 | ((bits >> 29) as u32 & 0x003F_FFFF);
-        if keep_snan && bits & QUIET == 0 {
-            s & !0x0040_0000
-        } else {
-            s
-        }
-    } else {
-        (x as f32).to_bits()
+        return x86_to_single_nan(x, keep_snan);
     }
+    (x as f32).to_bits()
+}
+
+#[cold]
+#[inline(never)]
+fn x86_to_single_nan(x: f64, keep_snan: bool) -> u32 {
+    let bits = x.to_bits();
+    let s = ((bits >> 32) as u32 & 0x8000_0000) | 0x7FC0_0000 | ((bits >> 29) as u32 & 0x003F_FFFF);
+    if keep_snan && bits & QUIET == 0 {
+        s & !0x0040_0000
+    } else {
+        s
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn stfs_subnormal(x: u64, exp: u64) -> u32 {
+    let t = (0x8000_0000 | ((x & FRAC) >> 21) as u32) >> (905 - exp);
+    t | ((x >> 32) & 0x8000_0000) as u32
 }
 
 /// `stfs`: narrows a register value for memory. Hardware truncates (round first with
@@ -614,13 +832,11 @@ pub fn stfs(x: f64) -> u32 {
     }
     let x = x.to_bits();
     let exp = (x >> 52) & 0x7FF;
-    if (874..=896).contains(&exp) && x & !SIGN != 0 {
-        let t = (0x8000_0000 | ((x & FRAC) >> 21) as u32) >> (905 - exp);
-        t | ((x >> 32) & 0x8000_0000) as u32
-    } else {
-        // Exponents below 874 are undefined; this matches hardware tests.
-        (((x >> 32) & 0xC000_0000) | ((x >> 29) & 0x3FFF_FFFF)) as u32
+    if exp.wrapping_sub(874) <= 22 {
+        return stfs_subnormal(x, exp);
     }
+    // Exponents below 874 are undefined; this matches hardware tests.
+    (((x >> 32) & 0xC000_0000) | ((x >> 29) & 0x3FFF_FFFF)) as u32
 }
 
 /// The float conversion `psq_st` uses: like [`stfs`], but single subnormals become zero

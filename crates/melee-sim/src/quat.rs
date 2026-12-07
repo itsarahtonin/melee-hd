@@ -1,6 +1,5 @@
 //! Quaternions, with HAL's quaternion library (`sysdolphin/baselib/quatlib.c`).
 
-use std::cell::RefCell;
 use std::ops::Mul;
 
 use gekko_fp as fp;
@@ -105,8 +104,8 @@ impl Quat {
         }
         let inv = fp::fdivs(1.0, len);
         let half = mem(fp::fmuls(0.5, reg(angle)));
-        let w = math::cos(half);
-        let s = reg(math::sin(half));
+        let (s, w) = math::sincos(half);
+        let s = reg(s);
         Some(Quat {
             x: mem(fp::fmuls(s, fp::fmuls(inv, x))),
             y: mem(fp::fmuls(s, fp::fmuls(inv, y))),
@@ -122,7 +121,7 @@ impl Quat {
     #[doc(alias = "EulerToQuat")]
     pub fn from_euler(angles: Vec3) -> Quat {
         thread_local! {
-            static EULER: RefCell<Memo<[u32; 4], Quat, 12>> = const { RefCell::new(Memo::new()) };
+            static EULER: Memo<[u32; 4], Quat, 12> = const { Memo::new() };
         }
         let key = [
             angles.x.to_bits(),
@@ -138,9 +137,12 @@ impl Quat {
     /// [`Quat::from_euler`] without its memo.
     pub(crate) fn from_euler_uncached(angles: Vec3) -> Quat {
         let half = |a: f32| mem(fp::fmuls(0.5, reg(a)));
-        let (hx, hy, hz) = (half(angles.x), half(angles.y), half(angles.z));
-        let (cx, cy, cz) = (reg(math::cos(hx)), reg(math::cos(hy)), reg(math::cos(hz)));
-        let (sx, sy, sz) = (reg(math::sin(hx)), reg(math::sin(hy)), reg(math::sin(hz)));
+        let ((sx, cx), (sy, cy), (sz, cz)) = (
+            math::sincos(half(angles.x)),
+            math::sincos(half(angles.y)),
+            math::sincos(half(angles.z)),
+        );
+        let (sx, cx, sy, cy, sz, cz) = (reg(sx), reg(cx), reg(sy), reg(cy), reg(sz), reg(cz));
         let ss = fp::fmuls(sy, sz);
         let cc = fp::fmuls(cy, cz);
         Quat {

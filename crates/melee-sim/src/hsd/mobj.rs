@@ -539,12 +539,14 @@ impl Clone for MObjs {
 
 impl Index<MObjId> for MObjs {
     type Output = MObj;
+    #[inline]
     fn index(&self, m: MObjId) -> &MObj {
         &self.pool[m.raw()]
     }
 }
 
 impl IndexMut<MObjId> for MObjs {
+    #[inline]
     fn index_mut(&mut self, m: MObjId) -> &mut MObj {
         &mut self.pool[m.raw()]
     }
@@ -655,10 +657,13 @@ pub fn update(mobjs: &mut MObjs, m: MObjId, ty: u8, value: Value) {
 #[doc(alias = "HSD_MObjAnim")]
 pub fn anim(objs: &mut Objects, data: &Archives, m: Option<MObjId>) {
     let Some(m) = m else { return };
-    let a = objs.mobjs[m].aobj;
-    let mut up = |objs: &mut Objects, ty: u8, v: Value| update(&mut objs.mobjs, m, ty, v);
-    aobj::interpret(objs, data, a, Some(&mut up));
-    tobj::anim_all(objs, data, objs.mobjs[m].tobj);
+    if let Some(a) = objs.mobjs[m].aobj {
+        let mut up = |objs: &mut Objects, ty: u8, v: Value| update(&mut objs.mobjs, m, ty, v);
+        aobj::interpret_fn(objs, data, a, &mut up);
+    }
+    if let Some(t) = objs.mobjs[m].tobj {
+        tobj::anim_all(objs, data, Some(t));
+    }
 }
 
 /// A new, empty MObj of HAL's class, `HSD_MObjAlloc`. Its addresses in the original come from

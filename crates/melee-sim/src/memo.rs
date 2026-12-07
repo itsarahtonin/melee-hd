@@ -4,24 +4,27 @@
 //! would. The tables are per thread, hold no game state, and nothing reads them but the
 //! function they serve (`docs/performance.md`).
 
-use std::cell::RefCell;
+use std::cell::UnsafeCell;
 use std::thread::LocalKey;
 
 /// A direct-mapped table of `2^BITS` slots: each key has one slot, and a new key there
-/// replaces the old.
+/// replaces the old. Uses `UnsafeCell` instead of `RefCell` since `lookup` and `insert` are
+/// thread-local and never invoke user code while accessing `slots`.
 pub(crate) struct Memo<K, V, const BITS: u32> {
-    slots: Vec<Option<(K, V)>>,
+    slots: UnsafeCell<Vec<Option<(K, V)>>>,
 }
 
 impl<K: Copy + Eq, V: Copy, const BITS: u32> Memo<K, V, BITS> {
     pub(crate) const fn new() -> Self {
-        Memo { slots: Vec::new() }
+        Memo {
+            slots: UnsafeCell::new(Vec::new()),
+        }
     }
 
     /// The value for `key`, from the table or from `f` (which then fills its slot).
     #[inline]
     pub(crate) fn get(
-        table: &'static LocalKey<RefCell<Self>>,
+        table: &'static LocalKey<Self>,
         key: K,
         hash: u64,
         f: impl FnOnce() -> V,
@@ -36,34 +39,118 @@ impl<K: Copy + Eq, V: Copy, const BITS: u32> Memo<K, V, BITS> {
 
     /// The value held for `key`, if its slot holds it.
     #[inline]
-    pub(crate) fn lookup(table: &'static LocalKey<RefCell<Self>>, key: &K, hash: u64) -> Option<V> {
+    pub(crate) fn lookup(table: &'static LocalKey<Self>, key: &K, hash: u64) -> Option<V> {
         let i = (hash >> (64 - BITS)) as usize;
-        table.with_borrow(|t| match t.slots.get(i) {
-            Some(Some((k, v))) if k == key => Some(*v),
-            _ => None,
+        table.with(|t| {
+            // SAFETY: thread-local only; no user code runs while reading `slots`.
+            let slots = unsafe { &*t.slots.get() };
+            if slots.is_empty() {
+                return None;
+            }
+            // SAFETY: `slots` is either empty or has length `1 << BITS`, and `i < 1 << BITS`.
+            match unsafe { slots.get_unchecked(i) } {
+                Some((k, v)) if k == key => Some(*v),
+                _ => None,
+            }
         })
     }
 
     /// Holds `v` for `key` in its slot, replacing what the slot held.
-    pub(crate) fn insert(table: &'static LocalKey<RefCell<Self>>, key: K, hash: u64, v: V) {
+    #[inline]
+    pub(crate) fn insert(table: &'static LocalKey<Self>, key: K, hash: u64, v: V) {
         let i = (hash >> (64 - BITS)) as usize;
-        table.with_borrow_mut(|t| {
-            if t.slots.is_empty() {
-                t.slots = vec![None; 1 << BITS];
+        table.with(|t| {
+            // SAFETY: thread-local only; no user code runs while writing `slots`.
+            let slots = unsafe { &mut *t.slots.get() };
+            if slots.is_empty() {
+                Self::init_slots(slots);
             }
-            t.slots[i] = Some((key, v));
+            // SAFETY: `slots.len() == 1 << BITS` and `i < 1 << BITS`.
+            unsafe {
+                *slots.get_unchecked_mut(i) = Some((key, v));
+            }
         });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_slots(slots: &mut Vec<Option<(K, V)>>) {
+        *slots = vec![None; 1 << BITS];
     }
 }
 
-/// A hash of the words of a key.
+/// Compact direct-mapped table keyed by a non-zero `u64` (0 marks an empty slot), avoiding
+/// `Option` discriminant padding on tight scalar memos (`sin`, `cos`, `sincos`).
+pub(crate) struct MemoU64<V, const BITS: u32> {
+    slots: UnsafeCell<Vec<(u64, V)>>,
+}
+
+impl<V: Copy + Default, const BITS: u32> MemoU64<V, BITS> {
+    pub(crate) const fn new() -> Self {
+        MemoU64 {
+            slots: UnsafeCell::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(table: &'static LocalKey<Self>, key: u64, f: impl FnOnce() -> V) -> V {
+        debug_assert!(key != 0, "MemoU64 reserves key 0 for empty slots");
+        let i = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BITS)) as usize;
+        let hit = table.with(|t| {
+            // SAFETY: thread-local only; no user code runs while reading `slots`.
+            let slots = unsafe { &*t.slots.get() };
+            if slots.is_empty() {
+                return None;
+            }
+            // SAFETY: `slots.len() == 1 << BITS` and `i < 1 << BITS`.
+            let &(k, v) = unsafe { slots.get_unchecked(i) };
+            (k == key).then_some(v)
+        });
+        if let Some(v) = hit {
+            return v;
+        }
+        let v = f();
+        table.with(|t| {
+            // SAFETY: thread-local only; no user code runs while writing `slots`.
+            let slots = unsafe { &mut *t.slots.get() };
+            if slots.is_empty() {
+                Self::init_slots(slots);
+            }
+            // SAFETY: `slots.len() == 1 << BITS` and `i < 1 << BITS`.
+            unsafe {
+                *slots.get_unchecked_mut(i) = (key, v);
+            }
+        });
+        v
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_slots(slots: &mut Vec<(u64, V)>) {
+        *slots = vec![(0, V::default()); 1 << BITS];
+    }
+}
+
+/// A hash of the words of a key, consuming two `u32` words per multiply.
 #[inline]
 pub(crate) fn hash(words: &[u32]) -> u64 {
+    const K: u64 = 0x517C_C1B7_2722_0A95;
     let mut h = 0u64;
-    for &w in words {
-        h = (h.rotate_left(5) ^ u64::from(w)).wrapping_mul(0x517C_C1B7_2722_0A95);
+    let (chunks, rem) = words.as_chunks::<2>();
+    for &[lo, hi] in chunks {
+        let pair = u64::from(lo) | (u64::from(hi) << 32);
+        h = (h.rotate_left(5) ^ pair).wrapping_mul(K);
+    }
+    if let Some(&last) = rem.first() {
+        h = (h.rotate_left(5) ^ u64::from(last)).wrapping_mul(K);
     }
     h
+}
+
+/// Non-zero `u64` key packing a `f32`'s bits and the current float mode for [`MemoU64`].
+#[inline]
+pub(crate) fn f32_key(x: f32) -> u64 {
+    u64::from(x.to_bits()) | ((u64::from(mode()) + 1) << 32)
 }
 
 /// The current float mode as a key word.
@@ -140,6 +227,12 @@ mod tests {
                             math::cos(y).to_bits(),
                             c.to_bits(),
                             "cos {y:?} {mode:?} {pass}"
+                        );
+                        let (sc_s, sc_c) = math::sincos(y);
+                        assert_eq!(
+                            (sc_s.to_bits(), sc_c.to_bits()),
+                            (s.to_bits(), c.to_bits()),
+                            "sincos {y:?} {mode:?} {pass}"
                         );
                     }
                 }
@@ -512,6 +605,214 @@ mod tests {
             bits(&made_uncached(mode_case)),
             "mode"
         );
+        set_fp_mode(FpMode::Hardware);
+    }
+
+    /// `Mtx34::concat_translation` and `Mtx34::concat_scale` match `Mtx34::concat_scalar`
+    /// bit for bit across game values, signed zeros, unit scale, subnormals, infinities, NaNs,
+    /// and halfway sums in both float modes.
+    #[test]
+    fn concat_translation_and_scale_match_concat() {
+        const EDGES: [u32; 14] = [
+            0x7FC0_0000,
+            0xFFC0_0001,
+            0x7F80_0001,
+            0x7FA5_5A5A,
+            0x7F80_0000,
+            0xFF80_0000,
+            0x0000_0000,
+            0x8000_0000,
+            0x0000_0001,
+            0x807F_FFFF,
+            0x0040_0000,
+            0x7F7F_FFFF,
+            0x0080_0000,
+            0x8080_0000,
+        ];
+        fn zero_one(rng: &mut Bits) -> f32 {
+            match rng.next() % 7 {
+                0 => 0.0,
+                1 => -0.0,
+                2 => 1.0,
+                3 => -1.0,
+                _ => rng.game(),
+            }
+        }
+        fn edge(rng: &mut Bits) -> f32 {
+            f32::from_bits(EDGES[rng.next() as usize % EDGES.len()])
+        }
+        fn some_edges(rng: &mut Bits) -> f32 {
+            if rng.next().is_multiple_of(8) {
+                edge(rng)
+            } else {
+                zero_one(rng)
+            }
+        }
+        fn tiny_and_zero(rng: &mut Bits) -> f32 {
+            match rng.next() % 8 {
+                0 => 0.0,
+                1 => -0.0,
+                2 => 1.0,
+                3 => -1.0,
+                4 => 1e-30,
+                5 => -1e-30,
+                6 => 1e-20,
+                _ => -1e-20,
+            }
+        }
+        for mode in MODES {
+            set_fp_mode(mode);
+            let mut rng = Bits(0xA076_1D64_78BD_642F ^ mode as u64);
+            for i in 0..100_000 {
+                let f: fn(&mut Bits) -> f32 = match i % 6 {
+                    0 => Bits::game,
+                    1 => zero_one,
+                    2 => Bits::float,
+                    3 => some_edges,
+                    4 => tiny_and_zero,
+                    _ => edge,
+                };
+                let a = mtx(&mut rng, f);
+                let (x, y, z) = if i % 7 == 0 {
+                    (1.0, 1.0, 1.0)
+                } else {
+                    (f(&mut rng), f(&mut rng), f(&mut rng))
+                };
+                assert_eq!(
+                    bits(&a.concat_translation(x, y, z)),
+                    bits(&a.concat_scalar(&Mtx34::translation(x, y, z))),
+                    "concat_translation {mode:?} {i} {a:?} ({x:?},{y:?},{z:?})"
+                );
+                assert_eq!(
+                    bits(&a.concat_scale(x, y, z)),
+                    bits(&a.concat_scalar(&Mtx34::scale(x, y, z))),
+                    "concat_scale {mode:?} {i} {a:?} ({x:?},{y:?},{z:?})"
+                );
+            }
+        }
+        set_fp_mode(FpMode::Hardware);
+    }
+
+    #[test]
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    fn sqrt_and_vec_fast_paths_match_reference() {
+        use gekko_fp as fp;
+        fn ref_sqrt_reg(xr: f64, steps: usize) -> f64 {
+            if !(xr > 0.0) {
+                return xr;
+            }
+            let mut g = fp::frsqrte(xr);
+            for _ in 0..steps {
+                let gg = fp::fmul(g, g);
+                let half = fp::fmul(0.5, g);
+                g = fp::fmul(half, fp::fnmsub(xr, gg, 3.0));
+            }
+            fp::frsp(fp::fmul(xr, g))
+        }
+        const EDGES: [u32; 16] = [
+            0x0000_0000,
+            0x8000_0000,
+            0x0000_0001,
+            0x007F_FFFF,
+            0x0080_0000,
+            0x3F80_0000,
+            0x7F7F_FFFF,
+            0x7F80_0000,
+            0xFF80_0000,
+            0x7FC0_0000,
+            0x7FC0_0001,
+            0x7F80_0001,
+            0xFFC0_0001,
+            0xBF80_0000,
+            0x8000_0001,
+            0x8080_0000,
+        ];
+        for mode in MODES {
+            set_fp_mode(mode);
+            let mut rng = Bits(0x9E37_79B9_7F4A_7C15 ^ mode as u64);
+            for &b in &EDGES {
+                let x = f32::from_bits(b);
+                let xr = fp::lfs(b);
+                assert_eq!(
+                    math::sqrt(x).to_bits(),
+                    if !(xr > 0.0) {
+                        b
+                    } else {
+                        fp::stfs(ref_sqrt_reg(xr, 3))
+                    },
+                    "sqrt edge {mode:?} {b:08X}"
+                );
+                assert_eq!(
+                    math::sqrt_accurate(x).to_bits(),
+                    if !(xr > 0.0) {
+                        b
+                    } else {
+                        fp::stfs(ref_sqrt_reg(xr, 4))
+                    },
+                    "sqrt_accurate edge {mode:?} {b:08X}"
+                );
+                assert_eq!(
+                    math::sqrt_reg(xr).to_bits(),
+                    ref_sqrt_reg(xr, 3).to_bits(),
+                    "sqrt_reg edge {mode:?} {b:08X}"
+                );
+            }
+            for i in 0..50_000 {
+                let b1 = if i % 4 == 0 {
+                    EDGES[rng.next() as usize % EDGES.len()]
+                } else {
+                    rng.next()
+                };
+                let b2 = if i % 4 == 0 {
+                    EDGES[rng.next() as usize % EDGES.len()]
+                } else {
+                    rng.next()
+                };
+                let x = f32::from_bits(b1);
+                let y = f32::from_bits(b2);
+                let xr = fp::lfs(b1);
+                let yr = fp::lfs(b2);
+                assert_eq!(
+                    math::sqrt(x).to_bits(),
+                    if !(xr > 0.0) {
+                        b1
+                    } else {
+                        fp::stfs(ref_sqrt_reg(xr, 3))
+                    },
+                    "sqrt {mode:?} {i} {b1:08X}"
+                );
+                assert_eq!(
+                    math::sqrt_accurate(x).to_bits(),
+                    if !(xr > 0.0) {
+                        b1
+                    } else {
+                        fp::stfs(ref_sqrt_reg(xr, 4))
+                    },
+                    "sqrt_accurate {mode:?} {i} {b1:08X}"
+                );
+                assert_eq!(
+                    math::sqrt_reg(xr).to_bits(),
+                    ref_sqrt_reg(xr, 3).to_bits(),
+                    "sqrt_reg {mode:?} {i} {b1:08X}"
+                );
+                let v1 = Vec3::new(x, y, x);
+                let v2 = Vec3::new(y, x, y);
+                let add = v1 + v2;
+                let sub = v1 - v2;
+                let neg = -v1;
+                assert_eq!(
+                    add.x.to_bits(),
+                    fp::stfs(fp::fadds(xr, yr)),
+                    "add {mode:?} {i}"
+                );
+                assert_eq!(
+                    sub.x.to_bits(),
+                    fp::stfs(fp::fsubs(xr, yr)),
+                    "sub {mode:?} {i}"
+                );
+                assert_eq!(neg.x.to_bits(), fp::stfs(fp::fneg(xr)), "neg {mode:?} {i}");
+            }
+        }
         set_fp_mode(FpMode::Hardware);
     }
 

@@ -141,9 +141,13 @@ fn sign_ops_only_touch_the_sign_bit() {
 #[test]
 fn lfs_then_stfs_round_trips_every_single() {
     let strided = (0..=u32::MAX).step_by(0x1_0001);
-    for bits in SINGLE_TEST_VALUES.into_iter().chain(strided) {
-        assert_eq!(stfs(lfs(bits)), bits, "{bits:08X}");
+    for mode in [FpMode::Hardware, FpMode::Slippi] {
+        set_fp_mode(mode);
+        for bits in SINGLE_TEST_VALUES.into_iter().chain(strided.clone()) {
+            assert_eq!(stfs(lfs(bits)), bits, "{mode:?} {bits:08X}");
+        }
     }
+    set_fp_mode(FpMode::Hardware);
 }
 
 #[test]
@@ -167,4 +171,96 @@ fn stfs_ftz_flushes_single_subnormals() {
     assert_eq!(stfs_ftz(tiny), 0);
     assert_eq!(stfs_ftz(-tiny), 0x8000_0000);
     assert_eq!(stfs_ftz(1.0), 0x3F80_0000);
+}
+
+#[test]
+fn lfs_fneg_stfs_flips_sign_bit_only() {
+    let strided = (0..=u32::MAX).step_by(0x1_0001);
+    for mode in [FpMode::Hardware, FpMode::Slippi] {
+        set_fp_mode(mode);
+        for bits in SINGLE_TEST_VALUES.into_iter().chain(strided.clone()) {
+            assert_eq!(
+                stfs(fneg(lfs(bits))),
+                bits ^ 0x8000_0000,
+                "{mode:?} {bits:08X}"
+            );
+        }
+    }
+    set_fp_mode(FpMode::Hardware);
+}
+
+#[test]
+fn single_f32_ops_match_stfs_of_register_ops() {
+    let mut state = 0xD1B5_4A32_D192_ED03_u64;
+    let mut next_u64 = || {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+    let mut vals: Vec<f64> = SINGLE_TEST_VALUES.into_iter().map(lfs).collect();
+    vals.extend([
+        f64::from_bits(0x7FF0_0000_0000_0001),
+        f64::from_bits(0xFFF8_0000_0000_0005),
+        f64::from_bits(0x3FF0_0000_1000_0000),
+        f64::from_bits(0xBFF0_0000_1000_0000),
+        1.0 + 2f64.powi(-24),
+        1.0 + 2f64.powi(-24) + 2f64.powi(-50),
+        2f64.powi(-140),
+        -2f64.powi(-140),
+    ]);
+    for _ in 0..256 {
+        let bits = next_u64();
+        vals.push(f64::from_bits(bits));
+        vals.push(lfs(bits as u32));
+    }
+    for mode in [FpMode::Hardware, FpMode::Slippi] {
+        set_fp_mode(mode);
+        for i in 0..40_000 {
+            let a = vals[(next_u64() as usize) % vals.len()];
+            let b = vals[(next_u64() as usize) % vals.len()];
+            let c = vals[(next_u64() as usize) % vals.len()];
+            assert_eq!(
+                fadds_f32(a, b).to_bits(),
+                stfs(fadds(a, b)),
+                "fadds {mode:?} {i}"
+            );
+            assert_eq!(
+                fsubs_f32(a, b).to_bits(),
+                stfs(fsubs(a, b)),
+                "fsubs {mode:?} {i}"
+            );
+            assert_eq!(
+                fmuls_f32(a, c).to_bits(),
+                stfs(fmuls(a, c)),
+                "fmuls {mode:?} {i}"
+            );
+            assert_eq!(
+                fdivs_f32(a, b).to_bits(),
+                stfs(fdivs(a, b)),
+                "fdivs {mode:?} {i}"
+            );
+            assert_eq!(
+                fmadds_f32(a, c, b).to_bits(),
+                stfs(fmadds(a, c, b)),
+                "fmadds {mode:?} {i}"
+            );
+            assert_eq!(
+                fmsubs_f32(a, c, b).to_bits(),
+                stfs(fmsubs(a, c, b)),
+                "fmsubs {mode:?} {i}"
+            );
+            assert_eq!(
+                fnmadds_f32(a, c, b).to_bits(),
+                stfs(fnmadds(a, c, b)),
+                "fnmadds {mode:?} {i}"
+            );
+            assert_eq!(
+                fnmsubs_f32(a, c, b).to_bits(),
+                stfs(fnmsubs(a, c, b)),
+                "fnmsubs {mode:?} {i}"
+            );
+        }
+    }
+    set_fp_mode(FpMode::Hardware);
 }

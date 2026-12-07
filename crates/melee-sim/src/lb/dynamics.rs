@@ -71,7 +71,7 @@ fn sqrt_inline(x: f64) -> f64 {
         let half = fp::fmul(0.5, g);
         g = fp::fmul(half, fp::fnmsub(x, gg, 3.0));
     }
-    reg(mem(fp::frsp(fp::fmul(x, g))))
+    fp::frsp(fp::fmul(x, g))
 }
 
 /// `fabsf` as the branches compile it: anything not at least zero (a NaN too) negated.
@@ -219,53 +219,50 @@ impl Game {
             let (t, s) = (o.translate, o.scale);
             let euler = Vec3::new(o.rotate.x, o.rotate.y, o.rotate.z);
             let child = o.child.expect("a link's joint without a child");
-            let trans = Mtx34::translation(t.x, t.y, t.z);
-            let base = parent_mtx.concat(&trans);
+            let base = parent_mtx.concat_translation(t.x, t.y, t.z);
             let link = &self.fighter_dynamics[cur.0].desc;
             let rest = Vec3::new(
                 link.rest_rotation.x,
                 link.rest_rotation.y,
                 link.rest_rotation.z,
             );
-            let rest_mtx = base.concat(&Mtx34::from_euler_approx(rest));
-            let scale = Mtx34::scale(s.x, s.y, s.z);
-            let bone_mtx = base.concat(&Mtx34::from_euler_approx(euler)).concat(&scale);
-            let rest_mtx = rest_mtx.concat(&scale);
+            let rest_mtx = base
+                .concat(&Mtx34::from_euler_approx(rest))
+                .concat_scale(s.x, s.y, s.z);
+            let bone_mtx = base
+                .concat(&Mtx34::from_euler_approx(euler))
+                .concat_scale(s.x, s.y, s.z);
             let pos = Vec3::new(bone_mtx.m[0][3], bone_mtx.m[1][3], bone_mtx.m[2][3]);
             self.fighter_dynamics[cur.0].desc.joint_pos = pos;
             let child_t = self.objs.jobjs[child].translate;
-            let sub = |a: Vec3, b: Vec3| {
-                Vec3::new(
-                    mem(fp::fsubs(reg(a.x), reg(b.x))),
-                    mem(fp::fsubs(reg(a.y), reg(b.y))),
-                    mem(fp::fsubs(reg(a.z), reg(b.z))),
-                )
-            };
-            let mut natural = sub(rest_mtx.transform(child_t), pos);
-            let mut current = sub(bone_mtx.transform(child_t), pos);
+            let mut natural = rest_mtx.transform(child_t) - pos;
+            let mut current = bone_mtx.transform(child_t) - pos;
             let next_pos = self.fighter_dynamics[next.0].desc.joint_pos;
-            let mut dir = sub(next_pos, pos);
+            let mut dir = next_pos - pos;
             natural.normalize();
             current.normalize();
             dir.normalize();
+            let natural_len = reg(natural.length());
+            let current_len = reg(current.length());
             let saved = dir;
+            let saved_len = reg(saved.length());
             let l = self.fighter_dynamics[cur.0].desc.clone();
             // Stiffness: toward where the animation points it.
             let stiff = fp::fmuls(reg(l.stiffness), reg(desc.pos.x));
             if !(stiff >= 1.0) {
                 // The original's `fabsf` macro takes the angle up to three times; it's a pure
                 // function of the same two vectors, so once gives the same bits.
-                let a = reg(dir.angle(current));
+                let a = reg(dir.angle_with_lengths(saved_len, current, current_len));
                 let a = if !(a >= 0.0) { fp::fneg(a) } else { a };
                 if 0.0 != a {
                     let mut axis = dir.sdk_cross(current);
                     axis.normalize();
                     let k = fp::frsp(fp::fsub(1.0, fp::fmuls(reg(l.stiffness), reg(desc.pos.x))));
-                    dir.rotate_about(axis, mem(fp::fmuls(a, k)));
+                    dir.rotate_about(axis, fp::fmuls_f32(a, k));
                 }
             }
-            // Gravity.
-            let a = dir.angle(DOWN);
+            // Gravity (`DOWN` = (0, -1, 0) has exact length 1.0 in both float modes).
+            let a = dir.angle_with_lengths(reg(dir.length()), DOWN, 1.0);
             if 0.0 != reg(a) {
                 let turn = abs(fp::fmuls(reg(l.gravity), reg(math::sin(a))));
                 let mut axis = dir.sdk_cross(DOWN);
@@ -295,7 +292,9 @@ impl Game {
             // The swing's limit in a frame, unless the wind is stronger.
             if !(force >= fp::fmuls(reg(l.gravity), reg(l.length))) {
                 let mut clamp = saved;
-                if !(reg(clamp.angle(dir)) <= reg(l.max_swing)) {
+                if !(reg(clamp.angle_with_lengths(saved_len, dir, reg(dir.length())))
+                    <= reg(l.max_swing))
+                {
                     let mut axis = clamp.sdk_cross(dir);
                     axis.normalize();
                     clamp.rotate_about(axis, l.max_swing);
@@ -304,7 +303,9 @@ impl Game {
             }
             // Back toward the animation's direction.
             if !(reg(l.return_rate) <= 0.0) {
-                if !(reg(natural.angle(dir)) >= reg(l.return_rate)) {
+                if !(reg(natural.angle_with_lengths(natural_len, dir, reg(dir.length())))
+                    >= reg(l.return_rate))
+                {
                     dir = natural;
                 } else {
                     let mut axis = dir.sdk_cross(natural);
@@ -313,11 +314,11 @@ impl Game {
                 }
             }
             // At most so far from it.
-            let a = reg(natural.angle(dir));
+            let a = reg(natural.angle_with_lengths(natural_len, dir, reg(dir.length())));
             if !(a <= reg(l.max_angle)) {
                 let mut axis = dir.sdk_cross(natural);
                 axis.normalize();
-                dir.rotate_about(axis, mem(fp::fsubs(a, reg(l.max_angle))));
+                dir.rotate_about(axis, fp::fsubs_f32(a, reg(l.max_angle)));
             }
             if !colliders.is_empty() {
                 dir.normalize();
@@ -328,13 +329,17 @@ impl Game {
             if ground_check {
                 on_ground = self.probe_floor(&probe, &l, on_ground, &mut dir);
             }
-            let turn = current.angle(dir);
+            let turn = current.angle_with_lengths(current_len, dir, reg(dir.length()));
             let mut axis = current.sdk_cross(dir);
             axis.normalize();
             let mut turned = current;
             turned.rotate_about(axis, turn);
             dir = turned;
-            let spin = if on_ground { 0.0 } else { saved.angle(dir) };
+            let spin = if on_ground {
+                0.0
+            } else {
+                saved.angle_with_lengths(saved_len, dir, reg(dir.length()))
+            };
             let d = &mut self.fighter_dynamics[cur.0].desc;
             d.spin = spin;
             if !(abs(reg(d.spin)) <= 0.0) {
@@ -346,9 +351,9 @@ impl Game {
             if 0.0 != v {
                 let damp = reg(d.spin_damping);
                 d.spin = if !(v <= damp) {
-                    mem(fp::fsubs(v, damp))
+                    fp::fsubs_f32(v, damp)
                 } else if !(v >= fp::fneg(damp)) {
-                    mem(fp::fadds(v, damp))
+                    fp::fadds_f32(v, damp)
                 } else {
                     0.0
                 };
@@ -378,7 +383,9 @@ impl Game {
             let o = &self.objs.jobjs[j];
             let euler = Vec3::new(o.rotate.x, o.rotate.y, o.rotate.z);
             // `parent_mtx · trans` is `base`, made above from the same two matrices.
-            parent_mtx = base.concat(&Mtx34::from_euler_approx(euler)).concat(&scale);
+            parent_mtx = base
+                .concat(&Mtx34::from_euler_approx(euler))
+                .concat_scale(s.x, s.y, s.z);
             j = child;
             index += 1;
             cur = next;
@@ -387,9 +394,9 @@ impl Game {
         let (t, s) = (o.translate, o.scale);
         let euler = Vec3::new(o.rotate.x, o.rotate.y, o.rotate.z);
         let m = parent_mtx
-            .concat(&Mtx34::translation(t.x, t.y, t.z))
+            .concat_translation(t.x, t.y, t.z)
             .concat(&Mtx34::from_euler_approx(euler))
-            .concat(&Mtx34::scale(s.x, s.y, s.z));
+            .concat_scale(s.x, s.y, s.z);
         self.fighter_dynamics[cur.0].desc.joint_pos = Vec3::new(m.m[0][3], m.m[1][3], m.m[2][3]);
     }
 
