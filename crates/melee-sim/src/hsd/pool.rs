@@ -1335,9 +1335,22 @@ impl<T: Clone, const K: u8> Clone for RecyclingPool<T, K> {
 
     #[inline]
     fn clone_from(&mut self, other: &Self) {
+        /// Cap non-state spares so repeated snapshot restores never accumulate unbounded buffers.
+        const MAX_SPARES: usize = 64;
         let keep = other.pool.store.len();
         if self.pool.store.len() > keep {
-            self.spares.extend(self.pool.store.drain(keep..));
+            for item in self.pool.store.drain(keep..) {
+                if self.spares.len() < MAX_SPARES {
+                    self.spares.push(item);
+                }
+            }
+        } else if self.pool.store.len() < keep {
+            while self.pool.store.len() < keep {
+                let Some(spare) = self.spares.pop() else {
+                    break;
+                };
+                self.pool.store.push(spare);
+            }
         }
         self.pool.clone_from(&other.pool);
     }
@@ -1847,5 +1860,18 @@ mod tests {
         assert_eq!(s1_replayed, s1);
         assert_eq!(live[s1_replayed].as_ptr(), ptr_before);
         assert!(live[s1_replayed].iter().all(|&b| b == 0));
+
+        // Repeatedly alternating `clone_from` between 1-slot and 2-slot snapshots must reuse the
+        // harvested spare buffer in place without allocating or growing `spares` unboundedly.
+        let snap2 = live.clone();
+        for _ in 0..20 {
+            live.clone_from(&snap);
+            assert_eq!(live.len(), 1);
+            assert!(live.spares.len() <= 1);
+            live.clone_from(&snap2);
+            assert_eq!(live.len(), 2);
+            assert_eq!(live.spares.len(), 0);
+            assert_eq!(live[s1].as_ptr(), ptr_before);
+        }
     }
 }

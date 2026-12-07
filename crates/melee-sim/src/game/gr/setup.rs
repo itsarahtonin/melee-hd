@@ -614,51 +614,66 @@ fn new_ground(game: &mut Game, data: &Archives, gobj: GObjId, init_stage_data: b
     game.grounds.set_addr(id.0, addr);
     // After the menus the block holds what they left, where Slippi's Init Stage Data
     // (`801C154C`) doesn't zero it (docs/engine.md, a session's heap leftovers).
-    game.gr.render_leftovers.remove(&id.0);
     if init_stage_data && game.rules.inits_stage_data() {
+        game.gr.render_leftovers.remove(&id.0);
         let g = &mut game.grounds[id.0];
         g.pass_flags.rest = Some(0);
         g.u.left = Some([0; super::vars::SIZE]);
     } else if let Some(left) = crate::game::leftovers::import(data, addr, true) {
         game.grounds[id.0] = left;
-        // What the image didn't know of the block, and where it held the GPU's pixels (which
-        // the comparer takes as ours while they hold the image's fill): the flag byte's unused
-        // bits and the union's runs there stay out of the comparison (`GroundX11Flags`,
-        // `GroundUnion`).
-        let mut runs: Vec<(u32, u32)> =
-            crate::hsd::heap::with(|h| h.image.unlaid(addr).map(|u| u.runs.clone()))
-                .flatten()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(a, b, _)| (a, b))
-                .collect();
-        runs.extend(crate::game::leftovers::render_target_runs(
-            addr,
-            GROUND_SIZE,
-        ));
-        let g = &mut game.grounds[id.0];
-        if runs.iter().any(|&(a, b)| a <= 0x11 && 0x11 < b) {
-            g.pass_flags.rest = None;
-        }
-        const UNION: u32 = 0xC4;
-        g.u.unknown = runs
-            .iter()
-            .filter(|&&(a, b)| b > UNION && a < UNION + super::vars::SIZE as u32)
-            .map(|&(a, b)| {
-                let lo = a.max(UNION) - UNION;
-                let hi = b.min(UNION + super::vars::SIZE as u32) - UNION;
-                (lo as u16, hi as u16)
-            })
-            .collect();
         // Where the block held the GPU's pixels (the results screen's images under a later
         // match's stage), which the comparer leaves out while they hold the image's fill
-        // (docs/engine.md, "Uninitialized values").
+        // (docs/engine.md, "Uninitialized values"). Compute once into retained per-slot storage
+        // and reuse that slice for both unknown-bit masking and `render_leftovers`.
         crate::game::leftovers::set_render_target_runs(
             &mut game.gr.render_leftovers,
             id.0,
             addr,
             GROUND_SIZE,
         );
+        let rt_runs = game
+            .gr
+            .render_leftovers
+            .get(&id.0)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        // What the image didn't know of the block, and where it held the GPU's pixels: the flag
+        // byte's unused bits and the union's runs there stay out of the comparison
+        // (`GroundX11Flags`, `GroundUnion`).
+        const UNION: u32 = 0xC4;
+        let union_end = UNION + super::vars::SIZE as u32;
+        let mut flag_unknown = rt_runs.iter().any(|&(a, b)| a <= 0x11 && 0x11 < b);
+        let mut unknown = Vec::new();
+        crate::hsd::heap::with(|h| {
+            if let Some(u) = h.image.unlaid(addr) {
+                for &(a, b, _) in &u.runs {
+                    if a <= 0x11 && 0x11 < b {
+                        flag_unknown = true;
+                    }
+                    if b > UNION && a < union_end {
+                        unknown.push((
+                            (a.max(UNION) - UNION) as u16,
+                            (b.min(union_end) - UNION) as u16,
+                        ));
+                    }
+                }
+            }
+        });
+        for &(a, b) in rt_runs {
+            if b > UNION && a < union_end {
+                unknown.push((
+                    (a.max(UNION) - UNION) as u16,
+                    (b.min(union_end) - UNION) as u16,
+                ));
+            }
+        }
+        let g = &mut game.grounds[id.0];
+        if flag_unknown {
+            g.pass_flags.rest = None;
+        }
+        g.u.unknown = unknown;
+    } else {
+        game.gr.render_leftovers.remove(&id.0);
     }
     game.world
         .init_user_data(gobj, USER_DATA_GROUND, UserData::Ground(id));
