@@ -18,14 +18,15 @@
 # runner folder.
 #
 # Run by hand (Actions, Release, Run workflow) it only builds, without a profile, and keeps the
-# archive as the run's artifact (melee-hd-linux-x86_64-not-pgo), without touching any release.
+# Linux and Windows builds as run artifacts (melee-hd-linux-x86_64-not-pgo and
+# melee-hd-windows-not-pgo), without touching any release.
 #
 # The macOS job builds melee-hd.app for Apple Silicon and Intel in one bundle, signed ad hoc and
 # not notarized (milestone 7's design call 5), and keeps it as the run's artifact for testers
 # (melee-hd-macos-not-pgo), on a tag and by hand alike. It's never attached to a release: a
 # release's Apple Silicon PGO build (melee-hd-macos-arm64.zip) is trained on a Mac with the disc
-# (`cargo run --locked --release -p dist -- --app --pgo`) and uploaded by hand beside Windows
-# (design call 6, revised 2026-12-06). Its job can only read the repository.
+# (`cargo run --locked --release -p dist -- --app --pgo`) and uploaded by hand once CI attaches
+# Linux and Windows (design call 6, revised 2026-12-06). Its job can only read the repository.
 name: Release
 
 on:
@@ -123,9 +124,9 @@ jobs:
           name: ${{ github.event_name == 'push' && 'melee-hd-linux-x86_64' || 'melee-hd-linux-x86_64-not-pgo' }}
           path: ${{ runner.temp }}/melee-hd-linux-x86_64.tar.gz
 
-      # Adds the archive to the tag's release, the one the profile came from; an archive of the
+      # Adds the archive to the tag's draft release, the one the profile came from; an archive of the
       # same name already there is replaced. Other assets are left alone, but for the profile's,
-      # which are removed.
+      # which are removed if still present.
       - name: Attach to the release
         if: github.event_name == 'push'
         env:
@@ -133,9 +134,18 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -eu
+          is_draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+          if [ "$is_draft" != "true" ]; then
+            echo "::error::release $TAG is not a draft (isDraft=$is_draft); refusing to modify a published release"
+            exit 1
+          fi
           gh release upload "$TAG" "$RUNNER_TEMP/melee-hd-linux-x86_64.tar.gz" --clobber
-          gh release delete-asset "$TAG" "$PROFILE.profdata" --yes
-          gh release delete-asset "$TAG" "$PROFILE.txt" --yes
+          assets=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          for asset in "$PROFILE.profdata" "$PROFILE.txt"; do
+            if printf '%s\n' "$assets" | grep -Fxq "$asset"; then
+              gh release delete-asset "$TAG" "$asset" --yes
+            fi
+          done
 
   macos:
     runs-on: macos-latest
@@ -198,6 +208,7 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
 
@@ -332,10 +343,19 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $isDraft = (gh release view $env:TAG --json isDraft --jq .isDraft).Trim()
+          if ($LASTEXITCODE -ne 0 -or $isDraft -ne 'true') {
+            Write-Error "release $($env:TAG) is not a draft (isDraft=$isDraft); refusing to modify a published release"
+            exit 1
+          }
           $outExe = Join-Path $env:RUNNER_TEMP 'release\melee-hd.exe'
           gh release upload $env:TAG $outExe --clobber
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          gh release delete-asset $env:TAG "$($env:WINDOWS_PROFILE).profdata" --yes
+          $assets = gh release view $env:TAG --json assets --jq '.assets[].name'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          gh release delete-asset $env:TAG "$($env:WINDOWS_PROFILE).txt" --yes
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($asset in @("$($env:WINDOWS_PROFILE).profdata", "$($env:WINDOWS_PROFILE).txt")) {
+            if ($assets -contains $asset) {
+              gh release delete-asset $env:TAG $asset --yes
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }

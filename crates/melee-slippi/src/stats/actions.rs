@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Ported from @slippi/slippi-js (LGPL-3.0, v9.1.3): src/stats/actions.ts.
+// Ported from @slippi/slippi-js (LGPL-3.0-or-later, v9.1.3): src/stats/actions.ts.
 
 //! Action counters (rolls, air dodges, spot dodges, wavedashes, wavelands, dash dances,
 //! ledgegrabs, L-cancels, edge cancels, attacks, grabs, throws, and techs) matching

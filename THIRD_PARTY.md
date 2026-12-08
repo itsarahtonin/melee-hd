@@ -28,7 +28,7 @@ Floating-point behavior, the DSP's AX mixing and the GPU's formats and rendering
 
 - [slippi-ssbm-asm](https://github.com/project-slippi/slippi-ssbm-asm) (GPL-3.0): the Slippi ruleset's codes, UCF 0.84 and the determinism fixes (`crates/melee-sim/src/game/ucf.rs`, `game/slippi.rs`), and the playback codes (`game/playback.rs`), are ported from these codes' machine code. `tools/bench` embeds its Boot to Playback Scene, Init Player Data, Init Stage Data and ExtendPlayerBlock codes (`src/matches.rs`, `src/gecko_words.rs`).
 - [project-slippi/dolphin](https://github.com/project-slippi/dolphin) (GPL-2.0-or-later): the replay format follows its `SlippiGame`, and the playback denylist is generated from its injection lists at `41a7a3a1` (`crates/melee-slippi`); the playback codes are the set it ships.
-- [@slippi/slippi-js](https://github.com/project-slippi/slippi-js) (LGPL-3.0, v9.1.3): `crates/melee-slippi/src/stats/` ports its match-statistics calculators (inputs, actions, stocks, combos, conversions, overall metrics), Melee move table, and aerial landing-lag data under GPL-3.0-or-later.
+- [@slippi/slippi-js](https://github.com/project-slippi/slippi-js) (LGPL-3.0-or-later, v9.1.3): `crates/melee-slippi/src/stats/` ports its match-statistics calculators (inputs, actions, stocks, combos, conversions, overall metrics), Melee move table, and aerial landing-lag data under GPL-3.0-or-later.
 
 ## slpz
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Ported from @slippi/slippi-js (LGPL-3.0, v9.1.3): src/stats/inputs.ts.
+// Ported from @slippi/slippi-js (LGPL-3.0-or-later, v9.1.3): src/stats/inputs.ts.
 
 //! Digital and analog controller input counting matching `@slippi/slippi-js`.
 
@@ -54,7 +54,7 @@ impl InputComputer {
         if frame_num < FIRST_PLAYABLE_FRAME {
             return;
         }
-        let Some(prev_frame) = all_frames.get(&(frame_num - 1)) else {
+        let Some(prev_frame) = frame_num.checked_sub(1).and_then(|p| all_frames.get(&p)) else {
             return;
         };
         for &port in &self.ports {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Ported from @slippi/slippi-js (LGPL-3.0, v9.1.3): src/stats/combos.ts.
+// Ported from @slippi/slippi-js (LGPL-3.0-or-later, v9.1.3): src/stats/combos.ts.
 
 //! Combo string tracking matching `@slippi/slippi-js`'s `ComboComputer`.
 
@@ -65,7 +65,7 @@ impl ComboComputer {
         frame: &Frame,
         all_frames: &BTreeMap<i32, Frame>,
     ) {
-        let prev_frame = all_frames.get(&(frame_num - 1));
+        let prev_frame = frame_num.checked_sub(1).and_then(|p| all_frames.get(&p));
         for (pair, state) in self.pairs.iter().zip(self.states.iter_mut()) {
             let (Some(player), Some(opp)) = (
                 frame.post[pair.player_index],

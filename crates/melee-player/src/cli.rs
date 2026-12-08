@@ -233,6 +233,12 @@ pub(crate) fn parse_args_os(args: Vec<std::ffi::OsString>) -> Result<Args, Strin
     while let Some(arg) = it.next() {
         if arg == "--replay" {
             let path = it.next().ok_or("--replay expects a value")?;
+            if replay_override.is_some() {
+                return Err(format!(
+                    "replay already given before {}",
+                    path.to_string_lossy()
+                ));
+            }
             replay_override = Some(std::path::PathBuf::from(path));
             continue;
         }
@@ -241,6 +247,12 @@ pub(crate) fn parse_args_os(args: Vec<std::ffi::OsString>) -> Result<Args, Strin
             std::os::unix::ffi::OsStrExt::as_bytes(arg.as_os_str()).strip_prefix(b"--replay=")
         {
             let rest: &std::ffi::OsStr = std::os::unix::ffi::OsStrExt::from_bytes(rest);
+            if replay_override.is_some() {
+                return Err(format!(
+                    "replay already given before {}",
+                    rest.to_string_lossy()
+                ));
+            }
             replay_override = Some(std::path::PathBuf::from(rest));
             continue;
         }
@@ -1777,5 +1789,12 @@ mod tests {
         assert!(parse(&["a.slp", "--replay", "b.slp"]).is_err());
         assert!(parse(&["notes.txt"]).is_err());
         assert!(parse(&["--bogus.slp"]).is_err());
+
+        // `parse_args_os` itself must also reject duplicate `--replay` options.
+        let os = |xs: &[&str]| parse_args_os(xs.iter().map(std::ffi::OsString::from).collect());
+        assert!(os(&["--replay", "a.slp", "--replay", "b.slp"]).is_err());
+        assert!(os(&["--replay=a.slp", "--replay=b.slp"]).is_err());
+        assert!(os(&["--replay", "a.slp", "b.slp"]).is_err());
+        assert!(os(&["a.slp", "--replay", "b.slp"]).is_err());
     }
 }

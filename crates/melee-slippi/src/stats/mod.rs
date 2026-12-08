@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Stats calculators, action-state predicates, move table, and aerial landing-lag data are ported
-// from @slippi/slippi-js (LGPL-3.0, v9.1.3).
+// from @slippi/slippi-js (LGPL-3.0-or-later, v9.1.3).
 
 //! Full `@slippi/slippi-js`-compatible match statistics computed directly from a parsed
 //! [`Replay`]: overall offense/defense/neutral/general metrics, per-player action counts,
@@ -15,6 +15,8 @@ pub mod inputs;
 pub mod moves;
 pub mod overall;
 pub mod stocks;
+
+use std::collections::HashMap;
 
 use melee_sim::game::slippi::{CodeSet, parse_codes};
 use melee_sim::game::state::Rules;
@@ -185,17 +187,11 @@ impl MatchStats {
             .next()
             .copied()
             .unwrap_or(GAME_FIRST_FRAME);
-        let last_frame = replay
-            .frames
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(first_frame);
-        let playable_frames = if replay.frames.is_empty() || last_frame < FIRST_PLAYABLE_FRAME {
-            0
-        } else {
-            (last_frame - FIRST_PLAYABLE_FRAME) as u32
-        };
+        // For unfinished replays with Slippi 3.7+ bookend finalization, stop at the latest
+        // finalized frame so provisional rollback frames never leak into stats.
+        let max_frame = (!replay.game_ended)
+            .then_some(replay.latest_finalized_frame)
+            .flatten();
 
         let rules = summarize_rules(replay);
         let lras_initiator = replay.lras_initiator;
@@ -272,13 +268,20 @@ impl MatchStats {
         let mut damage_taken = [0.0f64; 4];
         let mut ffa_damage_done = [0.0f64; 4];
         let mut ffa_kills = [0u32; 4];
-        let mut ffa_last_hit_on_death: Vec<(i32, u8, Option<u8>, Option<u8>)> = Vec::new();
+        let mut ffa_last_hit: [Option<(u8, u8)>; 4] = [None; 4];
+        let mut ffa_last_hit_on_death: HashMap<(i32, u8), (Option<u8>, Option<u8>)> =
+            HashMap::new();
+        let mut last_processed_frame: Option<i32> = None;
 
         if is_singles {
             // Walk sequential completed frames starting at `first_frame` (normally -123),
-            // matching `@slippi/slippi-js`'s `Stats.process()`.
+            // matching `@slippi/slippi-js`'s `Stats.process()`, stopping at the finalization
+            // boundary on unfinished replays or at the first missing/incomplete frame.
             let mut idx = first_frame;
-            while let Some(frame) = replay.frames.get(&idx) {
+            while max_frame.is_none_or(|fin| idx <= fin) {
+                let Some(frame) = replay.frames.get(&idx) else {
+                    break;
+                };
                 if !active_ports.iter().all(|&p| frame.post[p].is_some()) {
                     break;
                 }
@@ -303,38 +306,88 @@ impl MatchStats {
                         prev_post[port] = Some(cur);
                     }
                 }
-                idx = idx.saturating_add(1);
+                last_processed_frame = Some(idx);
+                let Some(next) = idx.checked_add(1) else {
+                    break;
+                };
+                idx = next;
             }
         } else {
             // Non-singles (1P / 3P / 4P): still compute inputs, stocks, actions, damage, and KOs.
             for (&idx, frame) in &replay.frames {
+                if max_frame.is_some_and(|fin| idx > fin) {
+                    break;
+                }
+                if !active_ports.iter().any(|&p| frame.post[p].is_some()) {
+                    continue;
+                }
                 actions_comp.process_frame(frame);
                 input_comp.process_frame(idx, frame, &replay.frames);
                 stock_comp.process_frame(idx, frame, &replay.frames);
 
                 for &port in &active_ports {
                     if let Some(cur) = frame.post[port] {
+                        let cur_att = resolve_attacker(cur.last_hit_by, port, &active);
+                        if cur_att.is_none() {
+                            ffa_last_hit[port] = None;
+                        }
                         if let Some(prev) = prev_post[port] {
-                            if cur.stocks == prev.stocks && cur.percent > prev.percent {
+                            let took_damage =
+                                cur.stocks == prev.stocks && cur.percent > prev.percent;
+                            if took_damage {
                                 let delta = f64::from(cur.percent) - f64::from(prev.percent);
                                 damage_taken[port] += delta;
-                                if let Some(att) = resolve_attacker(cur.last_hit_by, port, &active)
-                                {
+                                if let Some(att) = cur_att {
                                     ffa_damage_done[usize::from(att)] += delta;
                                 }
                             }
+                            let in_hit_state = common::is_damaged(cur.action_state_id)
+                                || common::is_grabbed(cur.action_state_id)
+                                || common::is_command_grabbed(cur.action_state_id);
+                            let entered_hit = in_hit_state
+                                && (cur.action_state_id != prev.action_state_id
+                                    || cur.last_hit_by != prev.last_hit_by
+                                    || (cur.has_action_state_counter
+                                        && prev.has_action_state_counter
+                                        && cur.action_state_counter < prev.action_state_counter));
+                            if cur.stocks == prev.stocks
+                                && (took_damage || entered_hit)
+                                && let Some(att) = cur_att
+                            {
+                                let hit_move = frame.post[usize::from(att)]
+                                    .map(|kp| kp.last_attack_landed)
+                                    .filter(|&m| m != 0);
+                                if let Some(m) = hit_move {
+                                    ffa_last_hit[port] = Some((att, m));
+                                } else if ffa_last_hit[port]
+                                    .is_some_and(|(old_att, _)| old_att != att)
+                                {
+                                    ffa_last_hit[port] = None;
+                                }
+                            }
                             if cur.stocks < prev.stocks {
-                                let killer = resolve_attacker(cur.last_hit_by, port, &active);
-                                let kill_move = killer.and_then(|k| {
-                                    frame.post[usize::from(k)]
-                                        .map(|kp| kp.last_attack_landed)
-                                        .filter(|&m| m != 0)
+                                let kill_move = cur_att.and_then(|k| {
+                                    ffa_last_hit[port]
+                                        .filter(|&(att, _)| att == k)
+                                        .map(|(_, m)| m)
                                 });
-                                if let Some(k) = killer {
+                                if let Some(k) = cur_att {
                                     ffa_kills[usize::from(k)] += 1;
                                 }
-                                ffa_last_hit_on_death.push((idx, port as u8, killer, kill_move));
+                                ffa_last_hit_on_death
+                                    .entry((idx, port as u8))
+                                    .or_insert((cur_att, kill_move));
+                                ffa_last_hit[port] = None;
                             }
+                        } else if let Some(att) = cur_att
+                            && (common::is_damaged(cur.action_state_id)
+                                || common::is_grabbed(cur.action_state_id)
+                                || common::is_command_grabbed(cur.action_state_id))
+                            && let Some(m) = frame.post[usize::from(att)]
+                                .map(|kp| kp.last_attack_landed)
+                                .filter(|&m| m != 0)
+                        {
+                            ffa_last_hit[port] = Some((att, m));
                         }
                         if let Some(ps) = &mut players_by_port[port] {
                             ps.end_stocks = cur.stocks;
@@ -343,8 +396,19 @@ impl MatchStats {
                         prev_post[port] = Some(cur);
                     }
                 }
+                last_processed_frame = Some(idx);
             }
         }
+
+        // Use the exact last processed frame endpoint for duration, playable frames, and IPM/APM.
+        let last_frame = last_processed_frame.unwrap_or(first_frame);
+        let playable_frames = match last_processed_frame {
+            Some(lf) if lf >= FIRST_PLAYABLE_FRAME => {
+                (i64::from(lf) - i64::from(FIRST_PLAYABLE_FRAME)).clamp(0, i64::from(u32::MAX))
+                    as u32
+            }
+            _ => 0,
+        };
 
         let mut stocks = stock_comp.finish();
         let conversions = conversion_comp.finish();
@@ -363,28 +427,39 @@ impl MatchStats {
             playable_frames,
         );
 
-        // Enrich ended stocks with killer port, finishing move ID, and self-destruct flag.
+        // Enrich ended stocks with killer port, finishing move ID, and self-destruct flag in O(S + C).
+        let singles_kill_map: HashMap<(i32, u8), (u8, Option<u8>)> = if is_singles {
+            let mut map = HashMap::with_capacity(conversions.len());
+            for c in &conversions {
+                if c.did_kill
+                    && let Some(ef) = c.end_frame
+                {
+                    map.entry((ef, c.victim_port))
+                        .or_insert_with(|| (c.attacker_port, c.moves.last().map(|m| m.move_id)));
+                }
+            }
+            map
+        } else {
+            HashMap::new()
+        };
         for stock in &mut stocks {
             let Some(end_frame) = stock.end_frame else {
                 continue;
             };
             if is_singles {
-                if let Some(conv) = conversions.iter().find(|c| {
-                    c.did_kill
-                        && c.victim_port == stock.victim_port
-                        && c.end_frame == Some(end_frame)
-                }) {
-                    stock.killer_port = Some(conv.attacker_port);
-                    stock.kill_move_id = conv.moves.last().map(|m| m.move_id);
+                if let Some(&(attacker_port, kill_move_id)) =
+                    singles_kill_map.get(&(end_frame, stock.victim_port))
+                {
+                    stock.killer_port = Some(attacker_port);
+                    stock.kill_move_id = kill_move_id;
                     stock.self_destruct = false;
                 } else {
                     stock.killer_port = None;
                     stock.kill_move_id = None;
                     stock.self_destruct = true;
                 }
-            } else if let Some(&(_, _, killer, kill_move)) = ffa_last_hit_on_death
-                .iter()
-                .find(|&&(f, v, _, _)| f == end_frame && v == stock.victim_port)
+            } else if let Some(&(killer, kill_move)) =
+                ffa_last_hit_on_death.get(&(end_frame, stock.victim_port))
             {
                 stock.killer_port = killer;
                 stock.kill_move_id = kill_move;
@@ -1047,5 +1122,551 @@ mod tests {
         }
         out.push(']');
         println!("STATS_JSON:{out}");
+    }
+
+    fn make_header(active_ports: &[(usize, u8, u8)]) -> Vec<u32> {
+        let mut header = vec![0u32; 78];
+        header[3] = 31; // Battlefield
+        for port in 0..4usize {
+            // Default to empty slot (slot_type = 3).
+            header[(0x60 + 0x24 * port) / 4] = u32::from_be_bytes([0, 3, 0, 0]);
+        }
+        for &(port, character, stocks) in active_ports {
+            header[(0x60 + 0x24 * port) / 4] = u32::from_be_bytes([character, 0, stocks, 0]);
+        }
+        header
+    }
+
+    #[test]
+    fn boundary_frame_indices_never_hang_or_overflow() {
+        let post = |stocks: u8| PostFrame {
+            internal_char_id: 0x01,
+            action_state_id: 0x0E,
+            stocks,
+            ..Default::default()
+        };
+
+        // Frame at i32::MAX with both players' post-frames present must terminate immediately
+        // and compute playable_frames without overflowing i32.
+        let mut r_max = Replay {
+            version: [3, 20, 0, 0],
+            header: make_header(&[(0, 2, 4), (1, 9, 4)]),
+            game_ended: true,
+            ..Default::default()
+        };
+        r_max.frames.insert(
+            i32::MAX,
+            Frame {
+                players: [
+                    Some(PlayerFrame::default()),
+                    Some(PlayerFrame::default()),
+                    None,
+                    None,
+                ],
+                post: [Some(post(4)), Some(post(4)), None, None],
+                complete: true,
+                ..Default::default()
+            },
+        );
+        let stats_max = MatchStats::from_replay(&r_max);
+        assert_eq!(stats_max.first_frame, i32::MAX);
+        assert_eq!(stats_max.last_frame, i32::MAX);
+        assert_eq!(
+            stats_max.playable_frames,
+            (i64::from(i32::MAX) - i64::from(FIRST_PLAYABLE_FRAME)) as u32
+        );
+
+        // Consecutive i32::MAX - 1 and i32::MAX frames.
+        let mut r_pair = r_max.clone();
+        r_pair.frames.insert(
+            i32::MAX - 1,
+            Frame {
+                players: [
+                    Some(PlayerFrame::default()),
+                    Some(PlayerFrame::default()),
+                    None,
+                    None,
+                ],
+                post: [Some(post(4)), Some(post(4)), None, None],
+                complete: true,
+                ..Default::default()
+            },
+        );
+        let stats_pair = MatchStats::from_replay(&r_pair);
+        assert_eq!(stats_pair.first_frame, i32::MAX - 1);
+        assert_eq!(stats_pair.last_frame, i32::MAX);
+        assert_eq!(
+            stats_pair.playable_frames,
+            (i64::from(i32::MAX) - i64::from(FIRST_PLAYABLE_FRAME)) as u32
+        );
+
+        // Negative-only countdown frames before FIRST_PLAYABLE_FRAME (-39): playable_frames == 0.
+        let mut r_neg = Replay {
+            version: [3, 20, 0, 0],
+            header: make_header(&[(0, 2, 4), (1, 9, 4)]),
+            game_ended: true,
+            ..Default::default()
+        };
+        for f in -123..=-50 {
+            r_neg.frames.insert(
+                f,
+                Frame {
+                    players: [
+                        Some(PlayerFrame::default()),
+                        Some(PlayerFrame::default()),
+                        None,
+                        None,
+                    ],
+                    post: [Some(post(4)), Some(post(4)), None, None],
+                    complete: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let stats_neg = MatchStats::from_replay(&r_neg);
+        assert_eq!(stats_neg.first_frame, -123);
+        assert_eq!(stats_neg.last_frame, -50);
+        assert_eq!(stats_neg.playable_frames, 0);
+        assert_eq!(stats_neg.players[0].inputs_per_minute, 0.0);
+
+        // Programmatic i32::MIN frame must not panic on frame_num - 1 lookup.
+        let mut r_min = Replay {
+            version: [3, 20, 0, 0],
+            header: make_header(&[(0, 2, 4), (1, 9, 4)]),
+            game_ended: true,
+            ..Default::default()
+        };
+        r_min.frames.insert(
+            i32::MIN,
+            Frame {
+                players: [
+                    Some(PlayerFrame::default()),
+                    Some(PlayerFrame::default()),
+                    None,
+                    None,
+                ],
+                post: [Some(post(4)), Some(post(4)), None, None],
+                complete: true,
+                ..Default::default()
+            },
+        );
+        let stats_min = MatchStats::from_replay(&r_min);
+        assert_eq!(stats_min.first_frame, i32::MIN);
+        assert_eq!(stats_min.last_frame, i32::MIN);
+        assert_eq!(stats_min.playable_frames, 0);
+    }
+
+    #[test]
+    fn thousands_of_stock_transitions_enrich_in_linear_time() {
+        let mut r = Replay {
+            version: [3, 20, 0, 0],
+            header: make_header(&[(0, 2, 200), (1, 9, 200)]),
+            game_ended: true,
+            ..Default::default()
+        };
+        let idle = |stocks: u8| PostFrame {
+            internal_char_id: 0x01,
+            action_state_id: 0x0E,
+            stocks,
+            ..Default::default()
+        };
+
+        // 2,500 stock losses (1,250 each) = 10,000 sequential frames.
+        const ROUNDS: usize = 2_500;
+        let mut f = 0i32;
+        let mut s0: u8 = 255;
+        let mut s1: u8 = 255;
+        for round in 0..ROUNDS {
+            let p0_kills = round % 2 == 0;
+            // Respawn / alive frame.
+            r.frames.insert(
+                f,
+                Frame {
+                    post: [Some(idle(s0)), Some(idle(s1)), None, None],
+                    complete: true,
+                    ..Default::default()
+                },
+            );
+            f += 1;
+            // Hit frame.
+            let (p0_hit, p1_hit) = if p0_kills {
+                (
+                    PostFrame {
+                        internal_char_id: 0x01,
+                        action_state_id: 0x0E,
+                        last_attack_landed: 11, // Up Smash
+                        stocks: s0,
+                        ..Default::default()
+                    },
+                    PostFrame {
+                        internal_char_id: 0x01,
+                        action_state_id: state::DAMAGE_START,
+                        percent: 80.0,
+                        stocks: s1,
+                        ..Default::default()
+                    },
+                )
+            } else {
+                (
+                    PostFrame {
+                        internal_char_id: 0x01,
+                        action_state_id: state::DAMAGE_START,
+                        percent: 80.0,
+                        stocks: s0,
+                        ..Default::default()
+                    },
+                    PostFrame {
+                        internal_char_id: 0x01,
+                        action_state_id: 0x0E,
+                        last_attack_landed: 14, // Fair
+                        stocks: s1,
+                        ..Default::default()
+                    },
+                )
+            };
+            r.frames.insert(
+                f,
+                Frame {
+                    post: [Some(p0_hit), Some(p1_hit), None, None],
+                    complete: true,
+                    ..Default::default()
+                },
+            );
+            f += 1;
+            // Stock loss frame (cycles stock counter 255 -> 254 -> 255 across rounds).
+            let (next_s0, next_s1) = if p0_kills {
+                (s0, s1.saturating_sub(1))
+            } else {
+                (s0.saturating_sub(1), s1)
+            };
+            let (p0_ko, p1_ko) = if p0_kills {
+                (
+                    idle(next_s0),
+                    PostFrame {
+                        internal_char_id: 0x01,
+                        action_state_id: 0x07, // Up KO
+                        stocks: next_s1,
+                        ..Default::default()
+                    },
+                )
+            } else {
+                (
+                    PostFrame {
+                        internal_char_id: 0x01,
+                        action_state_id: 0x02, // Right KO
+                        stocks: next_s0,
+                        ..Default::default()
+                    },
+                    idle(next_s1),
+                )
+            };
+            r.frames.insert(
+                f,
+                Frame {
+                    post: [Some(p0_ko), Some(p1_ko), None, None],
+                    complete: true,
+                    ..Default::default()
+                },
+            );
+            f += 1;
+            // Reset high stock count on respawn frame so every round triggers a fresh stock loss.
+            s0 = 255;
+            s1 = 255;
+        }
+
+        let start = std::time::Instant::now();
+        let stats = MatchStats::from_replay(&r);
+        let elapsed = start.elapsed();
+        assert_eq!(stats.stock_losses.len(), ROUNDS);
+        assert_eq!(stats.players[0].kills as usize, ROUNDS / 2);
+        assert_eq!(stats.players[1].kills as usize, ROUNDS / 2);
+        for (i, loss) in stats.stock_losses.iter().enumerate() {
+            if i % 2 == 0 {
+                assert_eq!(loss.victim_port, 1);
+                assert_eq!(loss.killer_port, Some(0));
+                assert_eq!(loss.kill_move_id, Some(11));
+                assert!(!loss.self_destruct);
+            } else {
+                assert_eq!(loss.victim_port, 0);
+                assert_eq!(loss.killer_port, Some(1));
+                assert_eq!(loss.kill_move_id, Some(14));
+                assert!(!loss.self_destruct);
+            }
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "linear KO enrichment took unexpectedly long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn truncated_partial_tail_does_not_depress_ipm_or_duration() {
+        let mut r = Replay {
+            version: [3, 20, 0, 0],
+            header: make_header(&[(0, 2, 4), (1, 9, 4)]),
+            game_ended: true,
+            ..Default::default()
+        };
+        let idle = PostFrame {
+            internal_char_id: 0x01,
+            action_state_id: 0x0E,
+            stocks: 4,
+            ..Default::default()
+        };
+        // 600 complete frames (-39..=560) with 10 button presses by P0.
+        for f in FIRST_PLAYABLE_FRAME..=560 {
+            let buttons = if (0..20).contains(&f) && f % 2 == 0 {
+                0x0100
+            } else {
+                0
+            };
+            r.frames.insert(
+                f,
+                Frame {
+                    players: [
+                        Some(PlayerFrame {
+                            physical_buttons: buttons,
+                            ..Default::default()
+                        }),
+                        Some(PlayerFrame::default()),
+                        None,
+                        None,
+                    ],
+                    post: [Some(idle), Some(idle), None, None],
+                    complete: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let baseline = MatchStats::from_replay(&r);
+
+        // Append 3,600 trailing frames missing P1's post-frame (simulating truncated partial tail).
+        for f in 561..=4160 {
+            r.frames.insert(
+                f,
+                Frame {
+                    players: [
+                        Some(PlayerFrame::default()),
+                        Some(PlayerFrame::default()),
+                        None,
+                        None,
+                    ],
+                    post: [Some(idle), None, None, None],
+                    complete: false,
+                    ..Default::default()
+                },
+            );
+        }
+        let with_partial_tail = MatchStats::from_replay(&r);
+        assert_eq!(with_partial_tail.last_frame, baseline.last_frame);
+        assert_eq!(with_partial_tail.playable_frames, baseline.playable_frames);
+        assert_eq!(with_partial_tail.duration_text(), baseline.duration_text());
+        assert_eq!(
+            with_partial_tail.players[0].inputs_per_minute,
+            baseline.players[0].inputs_per_minute
+        );
+        assert_eq!(
+            with_partial_tail.players[0].digital_inputs_per_minute,
+            baseline.players[0].digital_inputs_per_minute
+        );
+    }
+
+    #[test]
+    fn unfinished_replay_ignores_provisional_frames_past_finalized_frame() {
+        let mut r = Replay {
+            version: [3, 20, 0, 0],
+            header: make_header(&[(0, 2, 4), (1, 9, 4)]),
+            game_ended: false,
+            has_bookend_finalization: true,
+            latest_finalized_frame: Some(100),
+            ..Default::default()
+        };
+        let idle = |stocks: u8| PostFrame {
+            internal_char_id: 0x01,
+            action_state_id: 0x0E,
+            stocks,
+            ..Default::default()
+        };
+        // Finalized frames 0..=100: both alive with 4 stocks.
+        for f in 0..=100 {
+            r.frames.insert(
+                f,
+                Frame {
+                    players: [
+                        Some(PlayerFrame::default()),
+                        Some(PlayerFrame::default()),
+                        None,
+                        None,
+                    ],
+                    post: [Some(idle(4)), Some(idle(4)), None, None],
+                    complete: true,
+                    ..Default::default()
+                },
+            );
+        }
+        // Provisional rollback frames 101..=103: P0 hits P1 and P1 loses a stock at 102.
+        r.frames.insert(
+            101,
+            Frame {
+                players: [
+                    Some(PlayerFrame::default()),
+                    Some(PlayerFrame::default()),
+                    None,
+                    None,
+                ],
+                post: [
+                    Some(PostFrame {
+                        internal_char_id: 0x01,
+                        action_state_id: 0x0E,
+                        last_attack_landed: 11,
+                        stocks: 4,
+                        ..Default::default()
+                    }),
+                    Some(PostFrame {
+                        internal_char_id: 0x01,
+                        action_state_id: state::DAMAGE_START,
+                        percent: 90.0,
+                        stocks: 4,
+                        ..Default::default()
+                    }),
+                    None,
+                    None,
+                ],
+                complete: true,
+                ..Default::default()
+            },
+        );
+        r.frames.insert(
+            102,
+            Frame {
+                players: [
+                    Some(PlayerFrame::default()),
+                    Some(PlayerFrame::default()),
+                    None,
+                    None,
+                ],
+                post: [
+                    Some(idle(4)),
+                    Some(PostFrame {
+                        internal_char_id: 0x01,
+                        action_state_id: 0x07,
+                        stocks: 3,
+                        ..Default::default()
+                    }),
+                    None,
+                    None,
+                ],
+                complete: true,
+                ..Default::default()
+            },
+        );
+
+        let provisional = MatchStats::from_replay(&r);
+        assert_eq!(provisional.last_frame, 100);
+        assert_eq!(
+            provisional.playable_frames,
+            (100 - FIRST_PLAYABLE_FRAME) as u32
+        );
+        assert!(provisional.stock_losses.is_empty());
+        assert_eq!(provisional.players[0].kills, 0);
+        assert_eq!(provisional.players[1].deaths, 0);
+
+        // Once FRAME_BOOKEND finalizes past 102, the stock loss is counted.
+        r.latest_finalized_frame = Some(102);
+        let finalized = MatchStats::from_replay(&r);
+        assert_eq!(finalized.last_frame, 102);
+        assert_eq!(
+            finalized.playable_frames,
+            (102 - FIRST_PLAYABLE_FRAME) as u32
+        );
+        assert_eq!(finalized.stock_losses.len(), 1);
+        assert_eq!(finalized.players[0].kills, 1);
+        assert_eq!(finalized.players[1].deaths, 1);
+    }
+
+    #[test]
+    fn multiplayer_ko_attributes_victims_hit_move_not_later_third_player_hit() {
+        let mut r = Replay {
+            version: [3, 20, 0, 0],
+            header: make_header(&[(0, 0, 4), (1, 2, 4), (2, 9, 4)]),
+            game_ended: true,
+            ..Default::default()
+        };
+        let post = |anim: u16, pct: f32, attack: u8, hit_by: u8, stocks: u8| PostFrame {
+            internal_char_id: 0x00,
+            action_state_id: anim,
+            percent: pct,
+            last_attack_landed: attack,
+            last_hit_by: hit_by,
+            stocks,
+            ..Default::default()
+        };
+
+        // Frame 0: P0, P1, P2 all idle at 0%, 4 stocks.
+        r.frames.insert(
+            0,
+            Frame {
+                post: [
+                    Some(post(0x0E, 0.0, 0, 6, 4)),
+                    Some(post(0x0E, 0.0, 0, 6, 4)),
+                    Some(post(0x0E, 0.0, 0, 6, 4)),
+                    None,
+                ],
+                complete: true,
+                ..Default::default()
+            },
+        );
+        // Frame 1: P0 hits P1 with Forward Air (Knee, move 14) for 18%.
+        r.frames.insert(
+            1,
+            Frame {
+                post: [
+                    Some(post(0x0E, 0.0, 14, 6, 4)),
+                    Some(post(state::DAMAGE_START, 18.0, 0, 0, 4)),
+                    Some(post(0x0E, 0.0, 0, 6, 4)),
+                    None,
+                ],
+                complete: true,
+                ..Default::default()
+            },
+        );
+        // Frame 2: While P1 is flying toward the blast zone, P0 hits P2 with Jab (move 2) for 3%.
+        r.frames.insert(
+            2,
+            Frame {
+                post: [
+                    Some(post(0x0E, 0.0, 2, 6, 4)),
+                    Some(post(state::DAMAGE_START, 18.0, 0, 0, 4)),
+                    Some(post(state::DAMAGE_START, 3.0, 0, 0, 4)),
+                    None,
+                ],
+                complete: true,
+                ..Default::default()
+            },
+        );
+        // Frame 3: P1 crosses the right blast zone (stocks 4 -> 3, last_hit_by = 0).
+        // P0's current `last_attack_landed` is 2 (Jab), NOT 14 (Knee).
+        r.frames.insert(
+            3,
+            Frame {
+                post: [
+                    Some(post(0x0E, 0.0, 2, 6, 4)),
+                    Some(post(0x02, 0.0, 0, 0, 3)),
+                    Some(post(0x0E, 3.0, 0, 0, 4)),
+                    None,
+                ],
+                complete: true,
+                ..Default::default()
+            },
+        );
+
+        let stats = MatchStats::from_replay(&r);
+        assert_eq!(stats.stock_losses.len(), 1);
+        let loss = stats.stock_losses[0];
+        assert_eq!(loss.victim_port, 1);
+        assert_eq!(loss.killer_port, Some(0));
+        assert_eq!(loss.kill_move_id, Some(14));
+        assert_eq!(move_name(loss.kill_move_id.unwrap()), Some("Forward Air"));
+        assert!(!loss.self_destruct);
     }
 }

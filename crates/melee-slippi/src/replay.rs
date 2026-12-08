@@ -35,8 +35,10 @@ const GAME_SHEIK_INTERNAL: u8 = 0x07;
 /// Maximum distinct frame entries retained from one replay (~4.6 hours at 60 Hz, well above the
 /// 99-minute VS timer), while [`MIN_BYTES_PER_FRAME`] prevents sparse-event memory amplification.
 const MAX_FRAMES: usize = 1_000_000;
-/// Minimum event bytes expected per distinct frame beyond `MIN_FREE_FRAMES` so a crafted stream
-/// of 9-byte `FRAME_START`-only events cannot amplify memory ~55x into hundreds of MiB.
+/// Minimum event bytes expected per distinct frame beyond `MIN_FREE_FRAMES` (`size_of::<Frame>()`
+/// is ~640 bytes, so a crafted stream of 9-byte `FRAME_START`-only events would otherwise amplify
+/// memory ~70x; `MIN_BYTES_PER_FRAME = 32` caps worst-case amplification to ~20x without affecting
+/// real replays).
 const MIN_BYTES_PER_FRAME: usize = 32;
 const MIN_FREE_FRAMES: usize = 4096;
 /// Bounded read chunk size for [`LiveParser::extend_file`] (strictly larger than the maximum
@@ -122,8 +124,11 @@ pub struct Frame {
 }
 
 impl PlayerFrame {
-    /// Bitwise equality across all fields (including floats via `to_bits`), so byte-identical
-    /// frames carrying a `NaN` sentinel (such as pre-frames without `percent`) compare equal.
+    /// Bitwise equality across simulation-input fields (including floats via `to_bits`), so
+    /// byte-identical frames carrying a `NaN` sentinel (such as pre-frames without `percent`)
+    /// compare equal. Stats-only physical inputs (`physical_buttons`, `physical_l_trigger`,
+    /// `physical_r_trigger`) are excluded like [`Frame::post`] so `--comm` live-mirror integrity
+    /// checks aren't perturbed by fields that never reach playback.
     pub fn bit_eq(&self, other: &Self) -> bool {
         self.random_seed == other.random_seed
             && self.animation == other.animation
@@ -136,9 +141,6 @@ impl PlayerFrame {
             && self.cstick_y.to_bits() == other.cstick_y.to_bits()
             && self.trigger.to_bits() == other.trigger.to_bits()
             && self.buttons == other.buttons
-            && self.physical_buttons == other.physical_buttons
-            && self.physical_l_trigger.to_bits() == other.physical_l_trigger.to_bits()
-            && self.physical_r_trigger.to_bits() == other.physical_r_trigger.to_bits()
             && self.joystick_x_raw == other.joystick_x_raw
             && self.percent.to_bits() == other.percent.to_bits()
             && self.joystick_y_raw == other.joystick_y_raw
@@ -3109,5 +3111,49 @@ mod tests {
         assert!(parser.metadata_done());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frame_bit_eq_ignores_stats_only_physical_inputs() {
+        let base_player = PlayerFrame {
+            random_seed: 0x1234_5678,
+            animation: 14,
+            joystick_x: 0.5,
+            trigger: 0.25,
+            buttons: 0x0100,
+            physical_buttons: 0x0100,
+            physical_l_trigger: 0.25,
+            physical_r_trigger: 0.0,
+            percent: f32::NAN,
+            ..Default::default()
+        };
+        let mut stats_diff = base_player;
+        stats_diff.physical_buttons = 0x0FFF;
+        stats_diff.physical_l_trigger = 1.0;
+        stats_diff.physical_r_trigger = 0.75;
+
+        let f1 = Frame {
+            random_seed: Some(0x1234_5678),
+            players: [Some(base_player), None, None, None],
+            complete: true,
+            ..Default::default()
+        };
+        let f2 = Frame {
+            random_seed: Some(0x1234_5678),
+            players: [Some(stats_diff), None, None, None],
+            complete: true,
+            ..Default::default()
+        };
+        assert!(f1.bit_eq(&f2));
+
+        let mut sim_diff = base_player;
+        sim_diff.buttons ^= 0x0200;
+        let f3 = Frame {
+            random_seed: Some(0x1234_5678),
+            players: [Some(sim_diff), None, None, None],
+            complete: true,
+            ..Default::default()
+        };
+        assert!(!f1.bit_eq(&f3));
     }
 }

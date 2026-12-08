@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Ported from @slippi/slippi-js (LGPL-3.0, v9.1.3): src/melee/moves.json and src/melee/framedata.json.
+// Ported from @slippi/slippi-js (LGPL-3.0-or-later, v9.1.3): src/melee/moves.json and src/melee/framedata.json.
 
 //! Melee move names and per-character aerial landing lag data used by stats calculators and UI.
 

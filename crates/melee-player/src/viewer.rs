@@ -67,8 +67,6 @@ pub const SEEK_SLICE: Duration = Duration::from_millis(40);
 pub const BAR_SHOWS: Duration = Duration::from_secs(3);
 /// How long a dragged seek-bar pointer pauses on one tick before firing a mid-drag seek.
 pub const SCRUB_SETTLE: Duration = Duration::from_millis(200);
-/// Grace window after gaining window focus so a focusing click never triggers click-to-pause.
-pub const FOCUS_CLICK_GRACE: Duration = Duration::from_millis(150);
 /// How far a seek key moves: five seconds.
 pub const SEEK_STEP: i64 = 300;
 /// About a match's state's size (docs/milestone-7.md's survey: 1.45 MB), for the keyframes'
@@ -159,8 +157,11 @@ pub enum Control {
     /// The next speed faster or slower.
     Faster,
     Slower,
-    /// The settings panel opens (a controller's Start).
+    /// Opens the settings panel on its last tab (a controller's Start).
     Settings,
+    /// Opens the settings panel directly to the Recordings / Match Stats tab (the bar's Stats
+    /// button).
+    Stats,
     /// The replay is left as Esc and Back to Melee leave it (or Esc without the panel):
     /// `--viewer-script`'s only.
     Leave,
@@ -1710,6 +1711,9 @@ const MARKER_HOVER_RADIUS: f32 = 8.0;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScrubState {
     active: Option<ActiveScrub>,
+    /// Set when [`ScrubState::cancel`] interrupts an active scrub so re-entering the window
+    /// without a fresh primary button press can never restart a scrub.
+    cancelled_until_release: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1733,6 +1737,7 @@ impl ScrubState {
     /// Starts a click or drag on the seek track at `tick`, immediately returning `Some(tick)` so
     /// single clicks seek without delay.
     pub fn on_press(&mut self, tick: u64, now: Instant) -> Option<u64> {
+        self.cancelled_until_release = false;
         self.active = Some(ActiveScrub {
             target: tick,
             changed_at: now,
@@ -1773,23 +1778,38 @@ impl ScrubState {
 
     /// Ends the drag and returns `Some(tick)` if the final target has not yet been committed.
     pub fn on_release(&mut self) -> Option<u64> {
+        self.cancelled_until_release = false;
         let a = self.active.take()?;
         (a.committed != Some(a.target)).then_some(a.target)
     }
 
     /// Cancels any active scrub without emitting a seek (focus loss, panel open, replay switch).
     pub fn cancel(&mut self) {
-        self.active = None;
+        if self.active.take().is_some() {
+            self.cancelled_until_release = true;
+        }
+    }
+
+    /// Clears the post-cancellation guard once the primary button is observed up or freshly
+    /// pressed.
+    fn note_pointer_up(&mut self) {
+        self.cancelled_until_release = false;
+    }
+
+    /// Whether a previously cancelled scrub is still awaiting a fresh press.
+    fn awaiting_fresh_press(&self) -> bool {
+        self.cancelled_until_release
     }
 }
 
-/// Focus-aware guard for the `click_video_to_pause` canvas click action so clicking an unfocused
-/// window to focus it never accidentally toggles pause.
+/// Deterministic focus-aware guard for the `click-video-to-pause` canvas click action so clicking
+/// an unfocused window to focus it never accidentally toggles pause, regardless of OS event
+/// ordering or delivery latency.
 #[derive(Clone, Copy, Debug)]
 pub struct CanvasClickGuard {
     focused: bool,
-    focus_gained_at: Option<Instant>,
-    absorbed_focus_click: bool,
+    suppress_next_press: bool,
+    absorbed_unfocused_press: bool,
 }
 
 impl Default for CanvasClickGuard {
@@ -1802,49 +1822,57 @@ impl CanvasClickGuard {
     pub fn new(focused: bool) -> Self {
         Self {
             focused,
-            focus_gained_at: None,
-            absorbed_focus_click: false,
+            suppress_next_press: false,
+            absorbed_unfocused_press: false,
         }
     }
 
-    /// Records window focus transitions. Gaining focus opens a brief [`FOCUS_CLICK_GRACE`] window
-    /// to absorb OS-delivered `Focused(true)` -> `MouseInput(Pressed)` focusing-click pairs.
-    pub fn on_focus(&mut self, focused: bool, now: Instant) {
+    /// Records window focus transitions.
+    ///
+    /// - If a press already arrived while unfocused (`absorbed_unfocused_press`), gaining focus
+    ///   consumes that flag so the next deliberate click works immediately.
+    /// - Otherwise, gaining focus arms `suppress_next_press` so the first ambiguous click after
+    ///   `Focused(true)` is ignored regardless of delivery delay.
+    pub fn on_focus(&mut self, focused: bool) {
         if !focused {
             self.focused = false;
-            self.focus_gained_at = None;
-            self.absorbed_focus_click = false;
+            self.suppress_next_press = false;
+            self.absorbed_unfocused_press = false;
         } else if !self.focused {
             self.focused = true;
-            self.focus_gained_at = Some(now);
-            self.absorbed_focus_click = false;
+            self.suppress_next_press = !std::mem::take(&mut self.absorbed_unfocused_press);
         }
     }
 
-    /// Evaluates a left mouse button press at `now`; returns `true` iff `click_video_to_pause`
-    /// should toggle `Control::PlayPause`.
-    pub fn on_left_press(&mut self, enabled: bool, on_bar: bool, now: Instant) -> bool {
+    /// Clears `suppress_next_press` when a keyboard key press arrives while focused, so focusing
+    /// via Alt+Tab and pressing a shortcut key never swallows a subsequent deliberate click.
+    pub fn on_key_input(&mut self) {
+        if self.focused {
+            self.suppress_next_press = false;
+        }
+    }
+
+    /// Records a left press consumed by the interactive seek bar so a focusing click on the bar
+    /// does not leave `suppress_next_press` armed for a later canvas click.
+    pub fn on_bar_press(&mut self) {
         if !self.focused {
-            self.absorbed_focus_click = true;
-            return false;
+            self.absorbed_unfocused_press = true;
+        } else {
+            self.suppress_next_press = false;
         }
-        if self
-            .focus_gained_at
-            .is_some_and(|t| now.saturating_duration_since(t) < FOCUS_CLICK_GRACE)
-        {
-            self.absorbed_focus_click = true;
-            return false;
-        }
-        self.focus_gained_at = None;
-        enabled && !on_bar
     }
 
-    /// Records left mouse button release so a deliberate second click after an absorbed focusing
-    /// click works immediately without waiting for [`FOCUS_CLICK_GRACE`].
-    pub fn on_left_release(&mut self) {
-        if std::mem::take(&mut self.absorbed_focus_click) {
-            self.focus_gained_at = None;
+    /// Evaluates a left mouse button press; returns `true` iff `click-video-to-pause` should
+    /// toggle `Control::PlayPause`.
+    pub fn on_left_press(&mut self, enabled: bool, on_bar: bool) -> bool {
+        if !self.focused {
+            self.absorbed_unfocused_press = true;
+            return false;
         }
+        if std::mem::take(&mut self.suppress_next_press) {
+            return false;
+        }
+        enabled && !on_bar
     }
 }
 
@@ -1852,6 +1880,8 @@ impl CanvasClickGuard {
 #[derive(Default)]
 pub struct BarInput {
     pointer_px: Option<(f32, f32)>,
+    last_px: (f32, f32),
+    left_pressed: bool,
     events: Vec<BarPointerEvent>,
     started: Option<Instant>,
 }
@@ -1864,31 +1894,77 @@ enum BarPointerEvent {
 }
 
 impl BarInput {
-    /// Records pointer movement in physical window pixels.
+    /// Records pointer movement in physical window pixels, skipping unchanged coordinates and
+    /// coalescing consecutive trailing moves so hidden/idle repeats never queue unboundedly.
     pub fn on_cursor_moved(&mut self, x: f32, y: f32) {
+        if self.pointer_px == Some((x, y)) {
+            return;
+        }
         self.pointer_px = Some((x, y));
-        self.events.push(BarPointerEvent::Moved(x, y));
-    }
-
-    /// Records left mouse press/release at the latest pointer coordinates.
-    pub fn on_left_button(&mut self, pressed: bool) {
-        if let Some((x, y)) = self.pointer_px {
-            self.events
-                .push(BarPointerEvent::LeftButton { x, y, pressed });
+        self.last_px = (x, y);
+        if let Some(BarPointerEvent::Moved(px, py)) = self.events.last_mut() {
+            *px = x;
+            *py = y;
+        } else {
+            self.events.push(BarPointerEvent::Moved(x, y));
         }
     }
 
-    /// Records the pointer leaving the window.
+    /// Records left mouse press/release. Releases always emit at `pointer_px.unwrap_or(last_px)`
+    /// so releases arriving after `CursorLeft` are never dropped.
+    pub fn on_left_button(&mut self, pressed: bool) {
+        if pressed {
+            let Some((x, y)) = self.pointer_px else {
+                return;
+            };
+            self.left_pressed = true;
+            self.last_px = (x, y);
+            self.events.push(BarPointerEvent::LeftButton {
+                x,
+                y,
+                pressed: true,
+            });
+        } else {
+            self.left_pressed = false;
+            let (x, y) = self.pointer_px.unwrap_or(self.last_px);
+            self.events.push(BarPointerEvent::LeftButton {
+                x,
+                y,
+                pressed: false,
+            });
+        }
+    }
+
+    /// Records the pointer leaving the window, synthesizing a primary release first if the left
+    /// button was held so egui never retains a stale drag across re-entry.
     pub fn on_cursor_left(&mut self) {
+        if self.left_pressed {
+            let (x, y) = self.pointer_px.unwrap_or(self.last_px);
+            self.events.push(BarPointerEvent::LeftButton {
+                x,
+                y,
+                pressed: false,
+            });
+            self.left_pressed = false;
+        }
         self.pointer_px = None;
         self.events.push(BarPointerEvent::Gone);
     }
 
     /// Clears queued pointer events and notifies egui that the pointer is gone (focus loss, panel
-    /// open, replay switch).
+    /// open, replay switch), synthesizing a primary release first if the left button was held.
     pub fn clear(&mut self) {
-        self.pointer_px = None;
         self.events.clear();
+        if self.left_pressed {
+            let (x, y) = self.pointer_px.unwrap_or(self.last_px);
+            self.events.push(BarPointerEvent::LeftButton {
+                x,
+                y,
+                pressed: false,
+            });
+            self.left_pressed = false;
+        }
+        self.pointer_px = None;
         self.events.push(BarPointerEvent::Gone);
     }
 
@@ -2172,7 +2248,9 @@ fn bar_ui(
     scrub: &mut ScrubState,
     now: Instant,
 ) -> (egui::Rect, Option<Control>, egui::FullOutput) {
-    ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.0);
+    if ctx.global_style().interaction.tooltip_delay != 0.0 {
+        ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.0);
+    }
     let size = input.screen_rect.expect("overlay screen rect").size();
     let mut area_rect = egui::Rect::NOTHING;
     let mut control = None;
@@ -2203,12 +2281,18 @@ fn bar_ui(
                                 ((x - hit_rect.left()) / hit_rect.width().max(1.0)).clamp(0.0, 1.0);
                             tick_at_fraction(text.position.end, frac)
                         });
-                        let primary_down = ui.input(|i| i.pointer.primary_down());
+                        let (primary_down, primary_pressed) =
+                            ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_pressed()));
+                        if !primary_down || primary_pressed {
+                            scrub.note_pointer_up();
+                        }
 
-                        if !scrub.is_dragging()
+                        let fresh_press_on_track = !scrub.awaiting_fresh_press()
+                            && primary_pressed
                             && (track_resp.is_pointer_button_down_on()
-                                || track_resp.drag_started_by(egui::PointerButton::Primary))
-                        {
+                                || track_resp.drag_started_by(egui::PointerButton::Primary));
+
+                        if !scrub.is_dragging() && fresh_press_on_track {
                             if let Some(tick) = pointer_tick
                                 && let Some(seek_tick) = scrub.on_press(tick, now)
                             {
@@ -2399,7 +2483,7 @@ fn bar_ui(
                                     .on_hover_text(crate::text::Text::ViewerBarStatsHover.get())
                                     .clicked()
                             {
-                                control = Some(Control::Settings);
+                                control = Some(Control::Stats);
                             }
 
                             ui.add_space(4.0);
@@ -3329,40 +3413,55 @@ mod tests {
     }
 
     #[test]
-    fn canvas_click_guard_blocks_unfocused_and_focus_gaining_clicks() {
-        let t0 = Instant::now();
-        let ms = |n| t0 + Duration::from_millis(n);
-
+    fn canvas_click_guard_is_deterministic_without_focus_timers() {
         let mut g = CanvasClickGuard::new(true);
         // Setting disabled: never toggles.
-        assert!(!g.on_left_press(false, false, t0));
+        assert!(!g.on_left_press(false, false));
         // Clicking on the visible bar: never toggles canvas pause.
-        assert!(!g.on_left_press(true, true, t0));
+        assert!(!g.on_left_press(true, true));
         // Focused click outside bar (or bar hidden): toggles.
-        assert!(g.on_left_press(true, false, t0));
-        g.on_left_release();
+        assert!(g.on_left_press(true, false));
 
-        // Focus lost -> focusing click where Focused(true) precedes MouseInput(Pressed) by 1 ms.
-        g.on_focus(false, ms(100));
-        assert!(!g.on_left_press(true, false, ms(120)));
-        g.on_focus(true, ms(200));
+        // Case 1: Unfocused press arrives BEFORE Focused(true).
+        // The unfocused press is absorbed, and the paired Focused(true) does NOT suppress the
+        // next deliberate click.
+        g.on_focus(false);
+        assert!(!g.on_left_press(true, false));
+        g.on_focus(true);
         assert!(
-            !g.on_left_press(true, false, ms(201)),
-            "focus-gaining click must not toggle pause"
+            g.on_left_press(true, false),
+            "deliberate click after already-absorbed unfocused press must toggle"
         );
-        // Releasing the absorbed focusing click unlocks the next deliberate click immediately.
-        g.on_left_release();
-        assert!(g.on_left_press(true, false, ms(260)));
-        g.on_left_release();
 
-        // Alt+Tab in without a click: clicks after FOCUS_CLICK_GRACE toggle normally.
-        g.on_focus(false, ms(500));
-        g.on_focus(true, ms(600));
-        assert!(!g.on_left_press(true, false, ms(650)));
-        g.on_left_release();
-        g.on_focus(false, ms(700));
-        g.on_focus(true, ms(800));
-        assert!(g.on_left_press(true, false, ms(800) + FOCUS_CLICK_GRACE));
+        // Case 2: Focused(true) arrives BEFORE MouseInput(Pressed) (even arbitrarily late, e.g. >500ms).
+        // First ambiguous click is absorbed; deliberate second click toggles immediately.
+        g.on_focus(false);
+        g.on_focus(true);
+        assert!(
+            !g.on_left_press(true, false),
+            "first ambiguous click after focus gain must not toggle pause"
+        );
+        assert!(
+            g.on_left_press(true, false),
+            "deliberate second click after absorbed focus click must toggle"
+        );
+
+        // Case 3: Alt+Tab in (Focused(true)) followed by a keyboard press clears suppression so
+        // the next deliberate click toggles pause immediately.
+        g.on_focus(false);
+        g.on_key_input(); // ignored while unfocused
+        g.on_focus(true);
+        g.on_key_input();
+        assert!(
+            g.on_left_press(true, false),
+            "click after Alt+Tab + key press must toggle pause"
+        );
+
+        // Case 4: Focusing click lands on the interactive bar -> next canvas click toggles.
+        g.on_focus(false);
+        g.on_focus(true);
+        g.on_bar_press();
+        assert!(g.on_left_press(true, false));
     }
 
     #[test]
@@ -3530,5 +3629,268 @@ mod tests {
             t0 + Duration::from_millis(100),
         );
         assert_eq!(ctrl, Some(Control::PlayPause));
+    }
+
+    #[test]
+    fn bar_input_deduplicates_moves_and_cancelled_scrub_never_restarts_on_reentry() {
+        // Deduplication & coalescing: repeated identical or consecutive moves stay bounded.
+        let mut bi = BarInput::default();
+        bi.on_cursor_moved(100.0, 200.0);
+        bi.on_cursor_moved(100.0, 200.0);
+        for i in 0..50 {
+            bi.on_cursor_moved(100.0 + i as f32, 200.0);
+        }
+        let t0 = Instant::now();
+        let (drained, _) = bi.drain_for_egui(1.0, t0);
+        assert_eq!(drained.len(), 1, "consecutive moves must coalesce into one");
+
+        // End-to-end C-F7 regression: press on track -> paint -> CursorLeft (cancel) -> release
+        // outside -> re-enter -> move (must NOT restart scrub until a fresh press).
+        let ctx = crate::ui::context();
+        let text = BarText {
+            status: "Paused".into(),
+            time: "0:05 (frame 177) / 0:20".into(),
+            progress: 0.25,
+            meter: None,
+            markers: Vec::new(),
+            position: Position {
+                tick: 300,
+                frame: 177,
+                offset: 124,
+                end: 1200,
+                first: -123,
+                last: 1076,
+            },
+            paused: true,
+            speed: Speed::Normal,
+            has_panel: true,
+        };
+        let mut scrub = ScrubState::default();
+        let mut bar_input = BarInput::default();
+        let paint = |bar_input: &mut BarInput, scrub: &mut ScrubState, ms: u64| {
+            let now = t0 + Duration::from_millis(ms);
+            let (mut inp, ppp) = crate::present::overlay_input(&ctx, 1920, 1080, 1.0);
+            let (events, secs) = bar_input.drain_for_egui(ppp, now);
+            inp.events = events;
+            inp.time = Some(secs);
+            bar_ui(&ctx, inp, &text, scrub, now)
+        };
+
+        // Warm up layout.
+        let _ = paint(&mut bar_input, &mut scrub, 0);
+        let (area, _, out) = paint(&mut bar_input, &mut scrub, 16);
+        let ppp = out.pixels_per_point;
+        let track_y = (area.top() + 8.0 + 9.0) * ppp;
+        let mid_x = area.center().x * ppp;
+
+        // 1. Press on track -> starts scrub and seeks immediately.
+        bar_input.on_cursor_moved(mid_x, track_y);
+        bar_input.on_left_button(true);
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 32);
+        assert!(matches!(ctrl, Some(Control::SeekTo(_))));
+        assert!(scrub.is_dragging());
+
+        // 2. Cursor leaves window while button is held -> cancels scrub and synthesizes release.
+        bar_input.on_cursor_left();
+        scrub.cancel();
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 48);
+        assert_eq!(ctrl, None);
+        assert!(!scrub.is_dragging());
+
+        // 3. Release outside (even if OS drops or delivers it while pointer_px is None).
+        bar_input.on_left_button(false);
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 64);
+        assert_eq!(ctrl, None);
+
+        // 4. Re-enter and move across the track WITHOUT pressing -> must NOT restart scrub.
+        let drag_x = (area.left() + area.width() * 0.75) * ppp;
+        bar_input.on_cursor_moved(drag_x, track_y);
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 80);
+        assert_eq!(
+            ctrl, None,
+            "re-entry move must not restart a cancelled scrub"
+        );
+        assert!(!scrub.is_dragging());
+
+        bar_input.on_cursor_moved(drag_x + 40.0 * ppp, track_y);
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 96);
+        assert_eq!(ctrl, None);
+        assert!(!scrub.is_dragging());
+
+        // 5. Fresh press on track -> starts a new scrub normally.
+        bar_input.on_left_button(true);
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 112);
+        assert!(matches!(ctrl, Some(Control::SeekTo(_))));
+        assert!(scrub.is_dragging());
+    }
+
+    #[test]
+    fn bar_stats_button_emits_stats_distinct_from_controller_start_settings() {
+        // Controller Start emits Control::Settings (preserving last tab).
+        let mut pads = Pads::default();
+        let mut p = [PadStatus {
+            err: ERR_NO_CONTROLLER,
+            ..PadStatus::default()
+        }; 4];
+        p[0] = PadStatus {
+            button: BUTTON_START,
+            ..PadStatus::default()
+        };
+        assert_eq!(pads.read(&p, Instant::now()), vec![Control::Settings]);
+
+        // Bar Stats button emits Control::Stats (opening Recordings / Match Stats).
+        let ctx = crate::ui::context();
+        let text = BarText {
+            status: "Paused".into(),
+            time: "0:05 (frame 177) / 0:20".into(),
+            progress: 0.25,
+            meter: None,
+            markers: Vec::new(),
+            position: Position {
+                tick: 300,
+                frame: 177,
+                offset: 124,
+                end: 1200,
+                first: -123,
+                last: 1076,
+            },
+            paused: true,
+            speed: Speed::Normal,
+            has_panel: true,
+        };
+        let mut scrub = ScrubState::default();
+        let t0 = Instant::now();
+        let make_input = |events: Vec<egui::Event>, secs: f64| {
+            let (mut inp, _) = crate::present::overlay_input(&ctx, 1920, 1080, 1.0);
+            inp.events = events;
+            inp.time = Some(secs);
+            inp
+        };
+        let _ = bar_ui(&ctx, make_input(Vec::new(), 0.0), &text, &mut scrub, t0);
+        let (area, _, _) = bar_ui(&ctx, make_input(Vec::new(), 0.016), &text, &mut scrub, t0);
+
+        // Scan across row 2 buttons to find and click the Stats button reliably.
+        let btn_y = area.bottom() - 8.0 - 11.0;
+        let mut saw_stats = false;
+        let mut step = 0usize;
+        let mut x = area.left() + 14.0;
+        while x < area.left() + 260.0 {
+            let secs = 0.05 + step as f64 * 0.02;
+            let (_, ctrl, _) = bar_ui(
+                &ctx,
+                make_input(
+                    vec![
+                        egui::Event::PointerMoved(egui::pos2(x, btn_y)),
+                        egui::Event::PointerButton {
+                            pos: egui::pos2(x, btn_y),
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                        egui::Event::PointerButton {
+                            pos: egui::pos2(x, btn_y),
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    secs,
+                ),
+                &text,
+                &mut scrub,
+                t0 + Duration::from_millis(50 + step as u64 * 20),
+            );
+            if ctrl == Some(Control::Stats) {
+                saw_stats = true;
+                break;
+            }
+            assert_ne!(
+                ctrl,
+                Some(Control::Settings),
+                "bar buttons must never emit Control::Settings"
+            );
+            x += 12.0;
+            step += 1;
+        }
+        assert!(
+            saw_stats,
+            "clicking the bar's Stats button must emit Control::Stats"
+        );
+    }
+
+    #[test]
+    fn stationary_hover_over_help_and_track_settles_without_busy_spin() {
+        let ctx = crate::ui::context();
+        let text = BarText {
+            status: "Paused".into(),
+            time: "0:05 (frame 177) / 0:20".into(),
+            progress: 0.25,
+            meter: None,
+            markers: Vec::new(),
+            position: Position {
+                tick: 300,
+                frame: 177,
+                offset: 124,
+                end: 1200,
+                first: -123,
+                last: 1076,
+            },
+            paused: true,
+            speed: Speed::Normal,
+            has_panel: true,
+        };
+        let mut scrub = ScrubState::default();
+        let t0 = Instant::now();
+        let make_input = |events: Vec<egui::Event>, secs: f64| {
+            let (mut inp, _) = crate::present::overlay_input(&ctx, 1920, 1080, 1.0);
+            inp.events = events;
+            inp.time = Some(secs);
+            inp
+        };
+        let _ = bar_ui(&ctx, make_input(Vec::new(), 0.0), &text, &mut scrub, t0);
+        let (area, _, _) = bar_ui(&ctx, make_input(Vec::new(), 0.016), &text, &mut scrub, t0);
+
+        // Hover stationary over the `?` badge (rightmost button on row 2) and over the seek track.
+        let targets = [
+            (
+                "help badge",
+                area.right() - 12.0 - 11.0,
+                area.bottom() - 8.0 - 11.0,
+            ),
+            ("seek track", area.center().x, area.top() + 8.0 + 9.0),
+        ];
+        let mut secs = 0.05;
+        for (name, x, y) in targets {
+            let _ = bar_ui(
+                &ctx,
+                make_input(vec![egui::Event::PointerMoved(egui::pos2(x, y))], secs),
+                &text,
+                &mut scrub,
+                t0 + Duration::from_secs_f64(secs),
+            );
+            let mut settled = false;
+            for _ in 0..16 {
+                secs += 0.02;
+                let (_, _, out) = bar_ui(
+                    &ctx,
+                    make_input(Vec::new(), secs),
+                    &text,
+                    &mut scrub,
+                    t0 + Duration::from_secs_f64(secs),
+                );
+                let delay = out
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map_or(Duration::MAX, |v| v.repaint_delay);
+                if delay >= Duration::from_secs(60) {
+                    settled = true;
+                    break;
+                }
+            }
+            assert!(
+                settled,
+                "stationary hover over {name} must settle to idle without busy-spinning"
+            );
+        }
     }
 }

@@ -863,7 +863,7 @@ impl Settings {
             on(self.update_check),
             self.language.key()
         ) + &*format!(
-            "no-screen-shake = {}\npal-stock-icons = {}\nhide-cursor = {}\npause-on-settings = {}\nclick_video_to_pause = {}\nsim-delay = {:.2}\npanel-lag-ms = {}\nreflex = {}\n",
+            "no-screen-shake = {}\npal-stock-icons = {}\nhide-cursor = {}\npause-on-settings = {}\nclick-video-to-pause = {}\nsim-delay = {:.2}\npanel-lag-ms = {}\nreflex = {}\n",
             on(self.no_screen_shake),
             on(self.pal_stock_icons),
             on(self.hide_cursor),
@@ -1035,7 +1035,7 @@ impl Settings {
                         self.pause_on_settings = b;
                     }
                 }
-                "click_video_to_pause" => {
+                "click-video-to-pause" => {
                     if let Some(b) = on(v) {
                         self.click_video_to_pause = b;
                     }
@@ -3645,17 +3645,17 @@ mod tests {
         assert!(legacy.hide_cursor);
     }
 
-    /// `click_video_to_pause` defaults to off, round-trips `on` and `off`, and stays off when
+    /// `click-video-to-pause` defaults to off, round-trips `on` and `off`, and stays off when
     /// absent from an older `settings.txt` file or given an unrecognized value.
     #[test]
     fn click_video_to_pause_defaults_off_and_round_trips() {
         let mut s = Settings::default();
         assert!(!s.click_video_to_pause);
-        assert!(s.save().contains("click_video_to_pause = off\n"));
+        assert!(s.save().contains("click-video-to-pause = off\n"));
 
         s.click_video_to_pause = true;
         let saved_on = s.save();
-        assert!(saved_on.contains("click_video_to_pause = on\n"));
+        assert!(saved_on.contains("click-video-to-pause = on\n"));
         let mut back = Settings::default();
         back.restore(&saved_on, &Given::default());
         assert!(back.click_video_to_pause);
@@ -3669,7 +3669,7 @@ mod tests {
         back2.restore(&saved_off, &Given::default());
         assert!(!back2.click_video_to_pause);
 
-        // Older settings file without `click_video_to_pause` keeps default false.
+        // Older settings file without `click-video-to-pause` keeps default false.
         let mut legacy = Settings::default();
         legacy.restore(
             "fullscreen = true\nsettings-version = 2\n",
@@ -3678,7 +3678,7 @@ mod tests {
         assert!(!legacy.click_video_to_pause);
 
         // Unrecognized value leaves the setting untouched.
-        legacy.restore("click_video_to_pause = maybe\n", &Given::default());
+        legacy.restore("click-video-to-pause = maybe\n", &Given::default());
         assert!(!legacy.click_video_to_pause);
     }
 

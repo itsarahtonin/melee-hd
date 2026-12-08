@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Ported from @slippi/slippi-js (LGPL-3.0, v9.1.3): src/stats/overall.ts.
+// Ported from @slippi/slippi-js (LGPL-3.0-or-later, v9.1.3): src/stats/overall.ts.
 
 //! Aggregate per-player overall stats derived from inputs and conversions.
 

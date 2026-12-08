@@ -6,8 +6,9 @@ use std::path::Path;
 use melee_sim::game::playback::{Frame as PlaybackFrame, Source};
 use melee_slippi::metadata;
 use melee_slippi::playback::{self, Device};
-use melee_slippi::replay::{self, Frame, PlayerFrame, Replay, event};
+use melee_slippi::replay::{self, Frame, PlayerFrame, PostFrame, Replay, event};
 use melee_slippi::slpz;
+use melee_slippi::stats::MatchStats;
 
 struct Rng(u64);
 
@@ -75,7 +76,8 @@ fn minimal_valid_slp() -> Vec<u8> {
 #[test]
 fn fuzz_replay_parse_and_events() {
     let min = minimal_valid_slp();
-    assert!(Replay::parse(&min).is_ok());
+    let parsed_min = Replay::parse(&min).expect("minimal valid slp");
+    let _ = MatchStats::from_replay(&parsed_min);
 
     // Load a real benchmark replay prefix to mutate realistic streams.
     let bench_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/bench/fox-fox-fd.slp");
@@ -87,7 +89,9 @@ fn fuzz_replay_parse_and_events() {
 
     // Every truncation prefix of minimal replay.
     for cut in 0..min.len() {
-        let _ = Replay::parse(&min[..cut]);
+        if let Ok(r) = Replay::parse(&min[..cut]) {
+            let _ = MatchStats::from_replay(&r);
+        }
         let _ = replay::raw_events(&min[..cut]);
         let _ = replay::parse_events(&min[..cut]);
     }
@@ -147,12 +151,16 @@ fn fuzz_replay_parse_and_events() {
             let cut = rng.usize(buf.len());
             buf.truncate(cut);
         }
-        let _ = Replay::parse(&buf);
+        if let Ok(r) = Replay::parse(&buf) {
+            let _ = MatchStats::from_replay(&r);
+        }
     }
     for _ in 0..600 {
         let len = rng.usize(1024);
         let blob = rng.bytes(len);
-        let _ = Replay::parse(&blob);
+        if let Ok(r) = Replay::parse(&blob) {
+            let _ = MatchStats::from_replay(&r);
+        }
         let _ = replay::parse_events(&blob);
     }
 }
@@ -334,10 +342,16 @@ fn fuzz_playback_device_and_gecko_codes() {
                 None,
             ],
             followers: [None; 4],
-            post: [None; 4],
+            post: [
+                Some(PostFrame::default()),
+                Some(PostFrame::default()),
+                None,
+                None,
+            ],
             complete: true,
         },
     );
+    let _ = MatchStats::from_replay(&replay);
     let mut dev = Device(&replay);
     assert_eq!(dev.frame(i32::MIN), PlaybackFrame::terminate());
     assert_eq!(dev.frame(-123), PlaybackFrame::terminate());

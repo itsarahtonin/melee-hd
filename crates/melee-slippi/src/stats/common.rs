@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Ported from @slippi/slippi-js (LGPL-3.0, v9.1.3): src/stats/common.ts.
+// Ported from @slippi/slippi-js (LGPL-3.0-or-later, v9.1.3): src/stats/common.ts.
 
 //! Action state constants, timers, and state-classification helpers shared by the Slippi stats
 //! calculators.

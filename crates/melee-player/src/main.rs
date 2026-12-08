@@ -709,6 +709,7 @@ struct App {
     bar_painter: Option<ui::Painter>,
     bar_input: viewer::BarInput,
     bar_repaint_at: Option<Instant>,
+    bar_zero_repaints: u8,
     pending_viewer_controls: VecDeque<viewer::Control>,
     /// `--viewer-script`'s controls still to come, and when the replay started.
     script: VecDeque<(Duration, viewer::Control)>,
@@ -3024,6 +3025,7 @@ impl App {
             }
         }
         self.bar_repaint_at = bar_repaint_after.and_then(|d| bar_now.checked_add(d));
+        self.bar_zero_repaints = 0;
         if let Some(c) = emitted_bar_control {
             self.pending_viewer_controls.push_back(c);
         }
@@ -3472,6 +3474,7 @@ impl App {
         }
         self.bar_input.clear();
         self.bar_repaint_at = None;
+        self.bar_zero_repaints = 0;
         self.pending_viewer_controls.clear();
         // What the controllers hold as it opens (the Z that opened it) does nothing in it, and
         // any delayed inputs already queued for Melee are replaced with connected-port neutral.
@@ -4753,6 +4756,7 @@ impl App {
         self.cursor.set_bar_rect(None);
         self.bar_input.clear();
         self.bar_repaint_at = None;
+        self.bar_zero_repaints = 0;
         self.pending_viewer_controls.clear();
         if let Some(v) = self.viewer.take() {
             eprintln!("{}", v.summary());
@@ -4858,14 +4862,23 @@ impl App {
         }
         if let Some(delay) = bar_repaint_after {
             if delay.is_zero() {
-                self.bar_repaint_at = None;
-                if let Some(s) = &self.shown {
-                    s.window.request_redraw();
+                if self.bar_zero_repaints == 0 {
+                    // Allow a single immediate layout-settle pass; pace any further
+                    // `Duration::ZERO` animation ticks at ~60 Hz so Mailbox never busy-spins.
+                    self.bar_zero_repaints = 1;
+                    self.bar_repaint_at = None;
+                    if let Some(s) = &self.shown {
+                        s.window.request_redraw();
+                    }
+                } else {
+                    self.bar_repaint_at = bar_now.checked_add(Duration::from_millis(16));
                 }
             } else {
+                self.bar_zero_repaints = 0;
                 self.bar_repaint_at = bar_now.checked_add(delay);
             }
         } else {
+            self.bar_zero_repaints = 0;
             self.bar_repaint_at = None;
         }
         if let Some(c) = emitted_bar_control {
@@ -4978,6 +4991,12 @@ impl App {
             Control::Faster => v.speed = v.speed.step(1),
             Control::Slower => v.speed = v.speed.step(-1),
             Control::Settings => {
+                self.pending_step = false;
+                v.cancel_scrub();
+                self.open_panel();
+                return;
+            }
+            Control::Stats => {
                 self.pending_step = false;
                 v.cancel_scrub();
                 if let Some(f) = &mut self.front {
@@ -5492,6 +5511,9 @@ impl ApplicationHandler for App {
             self.surface_format = Some(shown.format());
             self.cursor.on_focus(shown.window.has_focus());
             self.canvas_click = viewer::CanvasClickGuard::new(shown.window.has_focus());
+            if self.front.as_ref().is_some_and(|f| f.panel.open) {
+                shown.window.request_redraw();
+            }
             self.shown = Some(shown);
             self.start_clock();
             if self.args.latency_overlay {
@@ -5526,6 +5548,17 @@ impl ApplicationHandler for App {
             )
         {
             return;
+        }
+        if let WindowEvent::KeyboardInput {
+            event:
+                KeyEvent {
+                    state: ElementState::Pressed,
+                    ..
+                },
+            ..
+        } = &event
+        {
+            self.canvas_click.on_key_input();
         }
         // F11 and Alt+Enter toggle fullscreen, in Melee and with the settings open alike.
         if let WindowEvent::KeyboardInput {
@@ -5670,7 +5703,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(focused) => {
                 let now = Instant::now();
                 self.cursor.on_focus(focused);
-                self.canvas_click.on_focus(focused, now);
+                self.canvas_click.on_focus(focused);
                 if focused {
                     self.update_refresh();
                 } else {
@@ -5687,6 +5720,7 @@ impl ApplicationHandler for App {
                     }
                     self.bar_input.clear();
                     self.bar_repaint_at = None;
+                    self.bar_zero_repaints = 0;
                 }
                 self.sync_cursor(now);
             }
@@ -5743,6 +5777,7 @@ impl ApplicationHandler for App {
                             || self.viewer.as_ref().is_some_and(|v| v.scrub.is_dragging()));
                     if pressed {
                         if bar_active && on_bar {
+                            self.canvas_click.on_bar_press();
                             self.bar_input.on_left_button(true);
                             if let Some(v) = &mut self.viewer {
                                 v.show_bar_at(now);
@@ -5752,23 +5787,25 @@ impl ApplicationHandler for App {
                                     s.window.request_redraw();
                                 }
                             }
-                        } else if self.canvas_click.on_left_press(
-                            self.click_video_to_pause,
-                            on_bar,
-                            now,
-                        ) {
+                        } else if !self.args.hide_seekbar
+                            && self.canvas_click.on_left_press(
+                                canvas_click_pause_enabled(
+                                    self.click_video_to_pause,
+                                    self.args.hide_seekbar,
+                                ),
+                                on_bar,
+                            )
+                        {
                             self.viewer_control(viewer::Control::PlayPause);
                         }
-                    } else {
-                        self.canvas_click.on_left_release();
-                        if bar_active {
-                            self.bar_input.on_left_button(false);
-                            if let Some(v) = &self.viewer
-                                && !v.plays()
-                                && let Some(s) = &self.shown
-                            {
-                                s.window.request_redraw();
-                            }
+                    } else if !self.args.hide_seekbar {
+                        self.bar_input.on_left_button(false);
+                        if bar_active
+                            && let Some(v) = &self.viewer
+                            && !v.plays()
+                            && let Some(s) = &self.shown
+                        {
+                            s.window.request_redraw();
                         }
                     }
                 }
@@ -6534,8 +6571,8 @@ fn sync_window_size(current: (u32, u32), inner: (u32, u32)) -> (u32, u32) {
 }
 
 /// Whether a command-line replay launch is an interactive viewing session (double-clicking a
-/// `.slp`/`.slpz` or running `--replay FILE` without automation/comm/bench flags), so it loads
-/// saved user settings and attaches the Esc settings/pause panel.
+/// `.slp`/`.slpz` or running `--replay FILE` without automation/comm/bench/batch/dump flags), so
+/// it loads saved user settings and attaches the Esc settings/pause panel.
 fn is_interactive_replay(args: &Args) -> bool {
     !args.front
         && args.replay.is_some()
@@ -6545,7 +6582,27 @@ fn is_interactive_replay(args: &Args) -> bool {
         && args.shot.is_none()
         && args.ticks.is_none()
         && args.perf_report.is_none()
+        && !args.batch
+        && args.output_dir.is_none()
+        && args.output_base.is_none()
         && !args.hidden
+}
+
+/// Whether canvas click-to-pause is active (requires both the setting and a visible seekbar, so
+/// `--hide-seekbar` suppresses interactive canvas click-to-pause along with the bar).
+fn canvas_click_pause_enabled(click_video_to_pause: bool, hide_seekbar: bool) -> bool {
+    click_video_to_pause && !hide_seekbar
+}
+
+/// Routes an initial replay-open failure on an interactive direct replay launch to the halted
+/// Recordings recovery panel so the user sees the error and can pick another replay or quit.
+fn apply_initial_replay_error(panel: &mut front::Panel, error: &str) {
+    panel.tab = front::Tab::Recordings;
+    panel.standalone_replay = true;
+    panel.message = Some(text::Text::ReplayFailed.with(&[("error", &error)]));
+    panel.message_ok = false;
+    panel.halted = true;
+    panel.open = true;
 }
 
 /// The player, with the NKit image the player said yes to restoring, if any ([`restore`]), which
@@ -6639,7 +6696,7 @@ fn run(
     // settings/pause panel on the Replays tab so settings and match stats are available live.
     let interactive_replay = is_interactive_replay(&args);
     let has_front = args.front || interactive_replay;
-    let front = has_front.then(|| {
+    let mut front = has_front.then(|| {
         let settings = settings_of(&args);
         let save_dir = args
             .saves
@@ -6705,6 +6762,7 @@ fn run(
         )),
         _ => None,
     };
+    let mut initial_replay_failed = false;
     let session = if args.front || cli_console {
         None
     } else {
@@ -6714,6 +6772,14 @@ fn run(
             Ok(s) => {
                 progress::mark("the match loaded");
                 Some(s)
+            }
+            Err(e) if interactive_replay => {
+                eprintln!("{e}");
+                if let Some(f) = &mut front {
+                    apply_initial_replay_error(&mut f.panel, &e);
+                }
+                initial_replay_failed = true;
+                None
             }
             Err(e) => {
                 console::fatal(&e);
@@ -6821,7 +6887,7 @@ fn run(
         .join()
         .unwrap_or_else(|p| std::panic::resume_unwind(p));
     let initial_modified_disc = session.as_ref().is_some_and(|s| s.modified_disc);
-    let initial_replay = interactive_replay.then(|| {
+    let initial_replay = (interactive_replay && !initial_replay_failed).then(|| {
         args.replay.as_ref().map_or_else(String::new, |p| {
             p.file_name().map_or_else(
                 || p.display().to_string(),
@@ -6968,6 +7034,7 @@ fn run(
         bar_painter: None,
         bar_input: viewer::BarInput::default(),
         bar_repaint_at: None,
+        bar_zero_repaints: 0,
         pending_viewer_controls: VecDeque::new(),
         script: VecDeque::new(),
         script_from: None,
@@ -7561,6 +7628,45 @@ mod unit_tests {
             "out.png"
         ])));
         assert!(!is_interactive_replay(&parse(&["match.slp", "--hidden"])));
+        assert!(!is_interactive_replay(&parse(&["match.slp", "--batch"])));
+        assert!(!is_interactive_replay(&parse(&[
+            "match.slp",
+            "-i",
+            "comm.json"
+        ])));
+        assert!(!is_interactive_replay(&parse(&[
+            "match.slp",
+            "--output-directory",
+            "dumps"
+        ])));
+    }
+
+    #[test]
+    fn initial_replay_load_error_opens_halted_recordings_recovery_panel() {
+        let mut panel = front::Panel::new(front::Settings::default(), String::new());
+        panel.tab = front::Tab::Settings;
+        panel.open = false;
+        panel.halted = false;
+        apply_initial_replay_error(&mut panel, "replay is truncated");
+        assert_eq!(panel.tab, front::Tab::Recordings);
+        assert!(panel.standalone_replay);
+        assert!(panel.halted);
+        assert!(panel.open);
+        assert!(!panel.message_ok);
+        assert!(
+            panel
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("replay is truncated"))
+        );
+    }
+
+    #[test]
+    fn hide_seekbar_suppresses_canvas_click_to_pause() {
+        let mut guard = viewer::CanvasClickGuard::new(true);
+        assert!(guard.on_left_press(canvas_click_pause_enabled(true, false), false));
+        assert!(!guard.on_left_press(canvas_click_pause_enabled(true, true), false));
+        assert!(!guard.on_left_press(canvas_click_pause_enabled(false, false), false));
     }
 
     #[test]

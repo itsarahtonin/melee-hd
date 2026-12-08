@@ -188,7 +188,7 @@ Two renderers (Fast by default, Exact the reference), MSAA 4x, any internal scal
 
 ### Platforms and releases
 
-CI builds and tests on Linux, Windows and macOS (`.github/workflows/ci.yml`). Releases carry the Windows exe (PGO-built on this PC by the coordinator) and the Linux archive (`release.yml`, Ubuntu 22.04, from a profile trained on the worker). No macOS asset, nothing signed, no update check: the window's title names the build (`crate::channel`). On macOS the settings folder falls back to `~/.config/melee-hd` (`settings::folder_of`), not Apple's `~/Library/Application Support`.
+CI builds and tests on Linux, Windows and macOS (`.github/workflows/ci.yml`). Releases carry the Windows exe (`release.yml`, `windows-latest`, built from an uploaded Windows PGO profile and signed via SignPath Foundation when configured), the Linux archive (`release.yml`, Ubuntu 22.04, from a profile trained on the worker), and the Apple Silicon macOS bundle (`melee-hd-macos-arm64.zip`, PGO-built on Apple Silicon and uploaded by hand; see [Releases](player.md#playing-it)). No update check originally (now added in M7); the window's title names the build (`crate::channel`). On macOS the settings folder falls back to `~/.config/melee-hd` (`settings::folder_of`), not Apple's `~/Library/Application Support` (fixed in task 11).
 
 ## Proposed tasks
 

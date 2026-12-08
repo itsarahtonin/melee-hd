@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Ported from @slippi/slippi-js (LGPL-3.0, v9.1.3): src/stats/stocks.ts and src/melee/animationUtils.ts.
+// Ported from @slippi/slippi-js (LGPL-3.0-or-later, v9.1.3): src/stats/stocks.ts and src/melee/animationUtils.ts.
 
 //! Stock lifetime tracking and KO blast-zone direction classification.
 
@@ -89,7 +89,7 @@ impl StockComputer {
         frame: &Frame,
         all_frames: &BTreeMap<i32, Frame>,
     ) {
-        let prev_frame = all_frames.get(&(frame_num - 1));
+        let prev_frame = frame_num.checked_sub(1).and_then(|p| all_frames.get(&p));
         for &port in &self.ports {
             let Some(cur) = frame.post[port] else {
                 continue;
