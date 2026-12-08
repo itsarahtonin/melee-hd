@@ -84,12 +84,25 @@ pub struct PlayerFrame {
     pub cstick_y_raw: u8,
 }
 
+/// Compact post-frame leader snapshot captured during parsing so tier-1 match stats work
+/// identically on [`Replay::parse`], [`Replay::parse_playback`], and [`LiveParser`] without
+/// retaining raw [`Event`] buffers.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PostFrame {
+    pub percent: f32,
+    pub last_hit_by: u8,
+    pub stocks: u8,
+    pub l_cancel: u8,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Frame {
     pub random_seed: Option<u32>,
     /// Leaders and followers (Nana) by port.
     pub players: [Option<PlayerFrame>; 4],
     pub followers: [Option<PlayerFrame>; 4],
+    /// Compact leader `POST_FRAME` summary by port, cleared on rollback retry (`FRAME_START`).
+    pub post: [Option<PostFrame>; 4],
     /// A post-frame update arrived, so every input of the frame is known.
     pub complete: bool,
 }
@@ -118,7 +131,9 @@ impl PlayerFrame {
 }
 
 impl Frame {
-    /// Bitwise equality across all fields (including floats via `to_bits`).
+    /// Bitwise equality across simulation-input fields (including floats via `to_bits`). Display-only
+    /// [`Frame::post`] snapshots are excluded so live-mirror input-integrity checks aren't perturbed
+    /// if a second port's `POST_FRAME` arrives after `complete` was already set.
     pub fn bit_eq(&self, other: &Self) -> bool {
         let opt_eq = |a: Option<PlayerFrame>, b: Option<PlayerFrame>| match (a, b) {
             (Some(x), Some(y)) => x.bit_eq(&y),
@@ -168,6 +183,8 @@ pub struct Replay {
     pub latest_finalized_frame: Option<i32>,
     /// The first byte of the last `GAME_END` event, if one was present.
     pub game_end_method: Option<u8>,
+    /// The port (`0..4`) that initiated LRAS in the last `GAME_END` event, if recorded.
+    pub lras_initiator: Option<u8>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1436,12 +1453,28 @@ impl Replay {
                     return Ok(());
                 }
                 let frame = r.u32() as i32;
-                let port = usize::from(r.u8() & 3);
-                let _follower = r.u8();
+                let raw_port = r.u8();
+                let port = usize::from(raw_port & 3);
+                let follower = r.u8() != 0;
                 if frame == GAME_FIRST_FRAME && r.u8() == GAME_SHEIK_INTERNAL {
                     self.sheik_start[port] = true;
                 }
-                self.frame_mut(frame, limit)?.complete = true;
+                let slot = self.frame_mut(frame, limit)?;
+                slot.complete = true;
+                if !follower && raw_port < 4 && payload.len() >= 33 {
+                    let percent =
+                        f32::from_be_bytes([payload[21], payload[22], payload[23], payload[24]]);
+                    slot.post[port] = Some(PostFrame {
+                        percent: if percent.is_finite() && percent >= 0.0 {
+                            percent
+                        } else {
+                            0.0
+                        },
+                        last_hit_by: payload[31],
+                        stocks: payload[32],
+                        l_cancel: payload.get(50).copied().unwrap_or(0),
+                    });
+                }
             }
             event::FRAME_BOOKEND => {
                 if payload.len() >= 8 {
@@ -1456,6 +1489,10 @@ impl Replay {
             event::GAME_END => {
                 self.game_ended = true;
                 self.game_end_method = payload.first().copied();
+                self.lras_initiator = payload.get(1).and_then(|&b| {
+                    let raw = b as i8;
+                    (0..4).contains(&raw).then_some(raw as u8)
+                });
             }
             _ => {}
         }
@@ -2699,6 +2736,7 @@ mod tests {
             random_seed: Some(7),
             players: [Some(p1), None, None, None],
             followers: [None; 4],
+            post: [None; 4],
             complete: true,
         };
         let f2 = Frame {

@@ -24,14 +24,21 @@
 //!   Whispy's blow direction, Nana's inputs and the star KO's physics.
 //! - **The Ice Climbers' freeze glitch fix** (`External/FreezeGlitchFix`).
 //!
-//! Three versions of the set are known ([`CodeSet`]): Slippi 3.19's; 3.16's, which 3.17 keeps
-//! word for word and 3.15 already has; and 3.14's, 3.16's without WhispyBlowDirFix. 3.19's and
-//! 3.16's differ only in some determinism fixes: Final Destination's background
-//! (3.16 skips the scene's timer, 3.19 runs it with the random seed kept), Nana's DI (3.19 also
-//! clears the stick X register) and Pokémon Stadium's transformations (3.16 freezes the stage,
-//! with codes to load the next transformation ahead that the freeze leaves unreached; 3.19
-//! loads it when it's due, synchronously). A replay's version is what its codes say: each code is known in the versions
-//! that ship it, and a list must be all of one version. Either UCF goes with any version.
+//! Four versions of the set are known ([`CodeSet`]): Slippi 3.20's; 3.19's; 3.16's, which 3.17
+//! keeps word for word and 3.15 already has; and 3.14's, 3.16's without WhispyBlowDirFix. 3.19's
+//! and 3.16's differ only in some determinism fixes: Final Destination's background (3.16 skips
+//! the scene's timer, 3.19 runs it with the random seed kept), Nana's DI (3.19 also clears the
+//! stick X register) and Pokémon Stadium's transformations (3.16 freezes the stage, with codes to
+//! load the next transformation ahead that the freeze leaves unreached; 3.19+ checks an inline
+//! `is_frozen` flag in `IngameCheckIfFrozen.asm` at `0x801D457C` to either freeze Stadium or load
+//! transformations synchronously when due). 3.20 adds two stage-static resets on match entry
+//! (`Reset Castle Wind` at `0x801CD37C` restoring `step` to 1° and `gusts` to 1, and `Reset Kongo
+//! Log Bridge` at `0x801D69B0` zeroing all 15 plank speeds); on a fresh boot those statics
+//! already start at those initial values, so single-match fresh-boot replays do not differ while
+//! `Rules::SLIPPI_ONLINE` stays at 3.19. `libmelee`'s `SendMenuFrame.asm` (`0x801A4FA4`) is also
+//! recognized as inert during replay playback. A replay's version is what its codes say: each code
+//! is known in the versions that ship it, and a list must be all of one version. Either UCF goes
+//! with any version.
 
 // NaN takes the original's branches, which negated comparisons spell out.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
@@ -42,7 +49,7 @@ use super::ucf::Ucf;
 
 /// One code of the ruleset: its type, where it injects, its first line's second word (its
 /// length for `C2`), the FNV-1a hash of its words with its data and final branch zeroed, and
-/// the versions of the set that ship it ([`V3_19`], [`V3_16`], [`V3_14`]).
+/// the versions of the set that ship it ([`V3_20`], [`V3_19`], [`V3_16`], [`V3_14`]).
 struct Known {
     kind: u8,
     addr: u32,

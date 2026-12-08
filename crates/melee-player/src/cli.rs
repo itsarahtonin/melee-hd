@@ -182,12 +182,6 @@ pub(crate) struct Args {
     pub(crate) hidden: bool,
 }
 
-/// Whether `path` has a Slippi replay extension (`.slp` or `.slpz`, case-insensitive).
-pub(crate) fn is_replay_path(path: &std::path::Path) -> bool {
-    path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("slp") || e.eq_ignore_ascii_case("slpz"))
-}
-
 /// The command line's usage, with the characters and stages melee-sim has ported.
 pub(crate) fn usage() -> String {
     let names = |keys: Vec<&str>| keys.join("|");
@@ -248,7 +242,7 @@ pub(crate) fn parse_args_os(args: Vec<std::ffi::OsString>) -> Result<Args, Strin
             Ok(s) => utf8_args.push(s),
             Err(raw) => {
                 if !raw.to_string_lossy().starts_with('-')
-                    && is_replay_path(std::path::Path::new(&raw))
+                    && crate::recordings::is_replay(std::path::Path::new(&raw))
                 {
                     if replay_override.is_some() {
                         return Err(format!(
@@ -683,7 +677,10 @@ fn parse_args_from_inner(
                 a.special = Some(Special::from_key(&v).ok_or("--special MODE")?);
             }
             "-h" | "--help" => return Err(String::new()),
-            other if !other.starts_with('-') && is_replay_path(std::path::Path::new(&other)) => {
+            other
+                if !other.starts_with('-')
+                    && crate::recordings::is_replay(std::path::Path::new(&other)) =>
+            {
                 if a.replay.is_some() {
                     return Err(format!("replay already given before {other}"));
                 }

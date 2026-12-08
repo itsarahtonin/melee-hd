@@ -551,6 +551,67 @@ fn viewer_controls(
     out
 }
 
+/// Formats a [`melee_slippi::stats::EndMethod`] using localized [`crate::text::Text`] entries.
+fn end_method_label(method: melee_slippi::stats::EndMethod, lras_port: Option<u8>) -> String {
+    use crate::text::Text;
+    use melee_slippi::stats::EndMethod;
+    match method {
+        EndMethod::Unresolved => Text::StatsEndUnresolved.get().to_owned(),
+        EndMethod::Time => Text::StatsEndTime.get().to_owned(),
+        EndMethod::Game => Text::StatsEndGame.get().to_owned(),
+        EndMethod::Resolved => Text::StatsEndResolved.get().to_owned(),
+        EndMethod::NoContest => match lras_port {
+            Some(p) => Text::StatsEndNoContestLras.with(&[("port", &(p + 1))]),
+            None => Text::StatsEndNoContest.get().to_owned(),
+        },
+        EndMethod::Unfinished => Text::StatsEndUnfinished.get().to_owned(),
+        EndMethod::Unknown(code) => Text::StatsEndUnknown.with(&[("code", &code)]),
+    }
+}
+
+/// Formats [`melee_slippi::stats::MatchRules`] into a readable, localized badge string.
+fn match_rules_label(rules: melee_slippi::stats::MatchRules) -> String {
+    use crate::text::Text;
+    use melee_slippi::stats::MatchRules;
+    match rules {
+        MatchRules::Vanilla => Text::StatsRulesVanilla.get().to_owned(),
+        MatchRules::Recognized {
+            slippi_version,
+            ucf,
+            frozen_ps,
+            player_codes,
+            pal,
+        } => {
+            let mut parts = Vec::new();
+            match slippi_version {
+                Some(v) => parts.push(Text::StatsRulesSlippi.with(&[("version", &v)])),
+                None => parts.push(Text::StatsRulesCodes.get().to_owned()),
+            }
+            if let Some(u) = ucf {
+                parts.push(Text::StatsRulesUcf.with(&[("ucf", &u)]));
+            }
+            if frozen_ps {
+                parts.push(Text::StatsRulesFrozenPs.get().to_owned());
+            }
+            if player_codes {
+                parts.push(Text::StatsRulesPlayerCodes.get().to_owned());
+            }
+            if pal {
+                parts.push(Text::StatsRulesPal.get().to_owned());
+            }
+            parts.join(" · ")
+        }
+        MatchRules::SlippiVersion { version, pal } => {
+            let v = format!("{}.{}.{}", version[0], version[1], version[2]);
+            let mut parts = vec![Text::StatsRulesSlippi.with(&[("version", &v)])];
+            if pal {
+                parts.push(Text::StatsRulesPal.get().to_owned());
+            }
+            parts.join(" · ")
+        }
+    }
+}
+
 /// Compact Tier 1 match summary and clickable stock-loss timeline shown inside the Replays tab
 /// while a replay is active. Clicking any stock loss seeks 3 seconds before that KO.
 fn match_stats_card(
@@ -558,6 +619,7 @@ fn match_stats_card(
     stats: &melee_slippi::stats::MatchStats,
     pos: &crate::viewer::Position,
 ) -> Option<crate::viewer::Control> {
+    use crate::text::Text;
     let mut seek = None;
     ui.add_space(6.0);
     egui::Frame::group(ui.style())
@@ -568,9 +630,9 @@ fn match_stats_card(
                 ui.weak("·");
                 ui.label(stats.duration_text());
                 ui.weak("·");
-                ui.label(stats.end_method.label(stats.lras_initiator));
+                ui.label(end_method_label(stats.end_method, stats.lras_initiator));
                 ui.weak("·");
-                ui.weak(&stats.rules_label);
+                ui.weak(match_rules_label(stats.rules));
             });
             if !stats.players.is_empty() {
                 ui.add_space(6.0);
@@ -580,15 +642,15 @@ fn match_stats_card(
                     .striped(true)
                     .show(ui, |ui| {
                         for h in [
-                            "Player",
-                            "Stocks",
-                            "Damage",
-                            "K / D / SD",
-                            "Avg KO %",
-                            "L-Cancel",
-                            "IPM",
+                            Text::StatsColPlayer,
+                            Text::StatsColStocks,
+                            Text::StatsColDamage,
+                            Text::StatsColKdsd,
+                            Text::StatsColAvgKo,
+                            Text::StatsColLCancel,
+                            Text::StatsColIpm,
                         ] {
-                            ui.strong(h);
+                            ui.strong(h.get());
                         }
                         ui.end_row();
                         for ps in &stats.players {
@@ -603,7 +665,8 @@ fn match_stats_card(
                                 if !ps.display_name.is_empty() {
                                     name.push_str(&format!(" ({})", ps.display_name));
                                 } else if let Some(lvl) = ps.cpu_level {
-                                    name.push_str(&format!(" (CPU {lvl})"));
+                                    let cpu = Text::StatsCpuLevel.with(&[("level", &lvl)]);
+                                    name.push_str(&format!(" ({cpu})"));
                                 }
                                 ui.label(name);
                             });
@@ -638,7 +701,7 @@ fn match_stats_card(
             if !stats.stock_losses.is_empty() {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.weak("Stocks (jump 3 s before KO):");
+                    ui.weak(Text::StatsStocksJump.get());
                     for loss in &stats.stock_losses {
                         let elapsed =
                             (i64::from(loss.frame) - i64::from(stats.first_frame)).max(0) / 60;
@@ -651,20 +714,20 @@ fn match_stats_card(
                         let color = crate::viewer::port_color(loss.victim_port);
                         let btn = egui::Button::new(egui::RichText::new(tag).small())
                             .stroke(egui::Stroke::new(1.0, color));
+                        let pct = format!("{:.0}", loss.percent);
+                        let victim = loss.victim_port + 1;
                         let hover = match loss.killer_port {
-                            Some(k) => format!(
-                                "P{} KO'd by P{} at {:.0}% (frame {}; click to seek 3 s earlier)",
-                                loss.victim_port + 1,
-                                k + 1,
-                                loss.percent,
-                                loss.frame
-                            ),
-                            None => format!(
-                                "P{} self-destruct at {:.0}% (frame {}; click to seek 3 s earlier)",
-                                loss.victim_port + 1,
-                                loss.percent,
-                                loss.frame
-                            ),
+                            Some(k) => Text::StatsKoHover.with(&[
+                                ("victim", &victim),
+                                ("killer", &(k + 1)),
+                                ("percent", &pct),
+                                ("frame", &loss.frame),
+                            ]),
+                            None => Text::StatsSdHover.with(&[
+                                ("victim", &victim),
+                                ("percent", &pct),
+                                ("frame", &loss.frame),
+                            ]),
                         };
                         if ui.add(btn).on_hover_text(hover).clicked() {
                             const LEAD_IN_FRAMES: i32 = 180;
@@ -680,7 +743,7 @@ fn match_stats_card(
     seek
 }
 
-fn is_replay(path: &Path) -> bool {
+pub(crate) fn is_replay(path: &Path) -> bool {
     path.extension().is_some_and(|x| {
         x.eq_ignore_ascii_case("slp") || x.eq_ignore_ascii_case(melee_slippi::slpz::EXTENSION)
     })
@@ -1725,7 +1788,7 @@ impl Recordings {
         ui: &mut egui::Ui,
         folder: &Path,
         custom: bool,
-        playing: Option<&str>,
+        playing: Option<(&str, bool)>,
         viewer: Option<&crate::front::ViewerView>,
         busy: bool,
     ) -> Option<Action> {
@@ -1735,11 +1798,16 @@ impl Recordings {
         if self.wants_all() {
             self.queue_unread(false);
         }
-        if let Some(name) = playing {
+        if let Some((name, standalone_replay)) = playing {
             ui.horizontal_wrapped(|ui| {
                 ui.label(crate::text::Text::Playing.with(&[("name", &name)]));
-                if ui.button(crate::text::Text::BackToMelee.get()).clicked() {
-                    action = Some(Action::BackToMelee);
+                let (leave_label, leave_action) = if standalone_replay {
+                    (crate::text::Text::QuitReplay.get(), Action::Quit)
+                } else {
+                    (crate::text::Text::BackToMelee.get(), Action::BackToMelee)
+                };
+                if ui.button(leave_label).clicked() {
+                    action = Some(leave_action);
                 }
             });
             if let Some(v) = viewer

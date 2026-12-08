@@ -742,7 +742,37 @@ texts! {
     /// the command line.
     ViewerEnd = "End of the replay.";
     ViewerLeavePanel = "Esc, then Back to Melee, goes back to Melee.";
+    ViewerLeavePanelQuit = "Esc, then Quit, exits.";
     ViewerLeaveQuits = "Esc quits.";
+    /// The quit button shown beside "Playing NAME." for a directly launched replay.
+    QuitReplay = "Quit";
+    /// Match stats card labels, tooltips, and ruleset/end-method badges in the Recordings tab.
+    StatsEndTime = "Time";
+    StatsEndGame = "Game";
+    StatsEndResolved = "Resolved";
+    StatsEndNoContest = "No Contest";
+    StatsEndNoContestLras = "No Contest (P{port} LRAS)";
+    StatsEndUnresolved = "Unresolved";
+    StatsEndUnfinished = "Unfinished";
+    StatsEndUnknown = "End ({code})";
+    StatsColPlayer = "Player";
+    StatsColStocks = "Stocks";
+    StatsColDamage = "Damage";
+    StatsColKdsd = "K / D / SD";
+    StatsColAvgKo = "Avg KO %";
+    StatsColLCancel = "L-Cancel";
+    StatsColIpm = "IPM";
+    StatsStocksJump = "Stocks (jump 3 s before KO):";
+    StatsKoHover = "P{victim} KO'd by P{killer} at {percent}% (frame {frame}; click to seek 3 s earlier)";
+    StatsSdHover = "P{victim} self-destruct at {percent}% (frame {frame}; click to seek 3 s earlier)";
+    StatsRulesVanilla = "Vanilla";
+    StatsRulesSlippi = "Slippi {version}";
+    StatsRulesCodes = "Codes";
+    StatsRulesUcf = "UCF {ucf}";
+    StatsRulesFrozenPs = "Frozen PS";
+    StatsRulesPlayerCodes = "+players' codes";
+    StatsRulesPal = "PAL";
+    StatsCpuLevel = "CPU {level}";
     /// The keys' and the controller's help lines.
     ViewerKeys = "Space pauses, . steps a frame, , rewinds, left and right seek five seconds, up and down change the speed";
     ViewerPad = "Controller: A pauses, D-pad right steps, D-pad left rewinds, L and R seek, D-pad up and down change the speed, Start opens the settings";

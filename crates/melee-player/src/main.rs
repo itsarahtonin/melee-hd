@@ -4254,7 +4254,7 @@ impl App {
                     self.play_replay(path);
                 }
             }
-            Action::BackToMelee => self.end_replay(None),
+            Action::BackToMelee => self.end_replay(None, event_loop),
             Action::Viewer(c) => {
                 self.viewer_control(c);
                 // Play goes on with the replay: the panel closes.
@@ -4374,38 +4374,18 @@ impl App {
         self.spawn_replay_boot(path);
     }
 
-    /// Plays a `.slp` or `.slpz` file dropped onto the window: in front-end mode it follows
-    /// [`App::play_replay`] (parking Melee aside so Back to Melee returns to it); in a standalone
-    /// replay/match window it replaces the current session with the dropped replay directly.
+    /// Plays a `.slp` or `.slpz` file dropped onto a front-end window (including interactive
+    /// direct replay windows). Non-front-end automated/CLI/comm sessions ignore file drops so
+    /// automation and exit behavior stay untouched.
     fn open_dropped_replay(&mut self, path: std::path::PathBuf) {
         if self.args.comm.is_some() || self.restoring.is_some() || self.booting.is_some() {
             return;
         }
-        if let Some(f) = &mut self.front {
-            f.panel.confirm = None;
-            self.play_replay(path);
-        } else {
-            self.first = None;
-            self.drain_loading();
-            self.drop_session();
-            self.stopped = None;
-            self.args.replay = Some(path.clone());
-            self.reap_retired_boots();
-            self.boot_started = Instant::now();
-            if self.meter.is_none()
-                && let Some(shown) = &self.shown
-            {
-                self.meter = Some(ui::Window::new(&self.gpu, shown));
-            }
-            if self.retired_boots.len() >= 2 {
-                for job in &self.retired_boots {
-                    job.cancel();
-                }
-                self.pending_replay_boot = Some(path);
-            } else {
-                self.spawn_replay_boot(path);
-            }
-        }
+        let Some(f) = &mut self.front else {
+            return;
+        };
+        f.panel.confirm = None;
+        self.play_replay(path);
         if let Some(s) = &self.shown {
             s.window.request_redraw();
         }
@@ -4532,11 +4512,23 @@ impl App {
         }
     }
 
-    /// The replay ended (or stopped, `why`, or Back to Melee was pressed): Melee comes back
-    /// where it was, paused, with the panel open on the Recordings tab over its last frame.
-    /// Settings changed meanwhile reach it as the panel closes. Without Melee set aside (it had
-    /// stopped), Melee starts again from power-on.
-    fn end_replay(&mut self, why: Option<String>) {
+    /// Whether this window launched directly into a replay (`--replay` or positional `.slp`/`.slpz`)
+    /// with the interactive pause panel attached and no Melee session behind it.
+    fn standalone_replay(&self) -> bool {
+        !self.args.front && self.front.is_some()
+    }
+
+    /// The replay ended (or stopped, `why`, or Back to Melee / Leave was pressed).
+    ///
+    /// - When a Melee session was parked aside, Melee returns paused with the panel open on the
+    ///   Recordings tab (showing `why`, if any).
+    /// - On a direct interactive replay launch (`standalone_replay`, no Melee behind it): an
+    ///   explicit leave (`why` is `None`) quits cleanly, while a load failure or runtime stop
+    ///   keeps the panel open on the Recordings tab displaying `why` so the user can pick another
+    ///   replay or quit without silently booting Melee.
+    /// - In a normal front-end session whose Melee had already stopped (`aside` is `None`), a
+    ///   failure stays in-panel showing `why`, and Back to Melee powers Melee on again.
+    fn end_replay(&mut self, why: Option<String>, event_loop: &ActiveEventLoop) {
         if self.replay.take().is_none() {
             return;
         }
@@ -4554,6 +4546,22 @@ impl App {
         self.stopped = None;
         self.drop_session();
         let Some(a) = self.aside.take() else {
+            if self.standalone_replay() && why.is_none() {
+                self.save_open_panel_settings();
+                self.quit = true;
+                event_loop.exit();
+                return;
+            }
+            if why.is_some() {
+                if let Some(f) = &mut self.front {
+                    f.panel.tab = front::Tab::Recordings;
+                    f.panel.message = why;
+                    f.panel.message_ok = false;
+                    f.panel.halted = true;
+                }
+                self.open_panel();
+                return;
+            }
             self.power_on();
             if let Some(f) = &mut self.front {
                 f.panel.open = false;
@@ -4685,7 +4693,9 @@ impl App {
         let mut v = viewer::Viewer::new(s)?;
         // Its keyframes built ahead on a thread of their own, so any seek is short.
         v.build_ahead(s);
-        if self.front.is_some() {
+        if self.standalone_replay() {
+            v.leave = viewer::LEAVE_PANEL_QUIT;
+        } else if self.front.is_some() {
             v.leave = viewer::LEAVE_PANEL;
         }
         Some(v)
@@ -5282,13 +5292,18 @@ impl App {
     }
 
     /// Powers off and on again, the panel closed (a replay playing ends, and Melee set aside
-    /// with it).
+    /// with it). If triggered from a direct replay launch, transitions cleanly into full front-end
+    /// Melee mode.
     fn restart(&mut self, _said: Option<String>) {
         self.power_off();
         self.stopped = None;
         self.replay = None;
+        self.args.replay = None;
+        self.args.front = true;
+        self.args.power_on = true;
         self.drop_aside();
         if let Some(f) = &mut self.front {
+            f.panel.standalone_replay = false;
             f.panel.halted = false;
             f.panel.message = None;
             f.panel.stop = None;
@@ -5583,7 +5598,7 @@ impl ApplicationHandler for App {
                 self.show_again();
             }
             WindowEvent::DroppedFile(path) => {
-                if cli::is_replay_path(&path) {
+                if recordings::is_replay(&path) {
                     self.open_dropped_replay(path);
                 }
             }
@@ -5690,7 +5705,10 @@ impl ApplicationHandler for App {
         }
         if std::mem::take(&mut self.leave_asked) {
             if self.replay.is_some() {
-                self.end_replay(None);
+                self.end_replay(None, event_loop);
+                if self.quit {
+                    return;
+                }
             } else if self.front.is_none() {
                 self.quit = true;
                 event_loop.exit();
@@ -5717,7 +5735,10 @@ impl ApplicationHandler for App {
                     if stop.is_some() {
                         self.last_stop = stop;
                     }
-                    self.end_replay(Some(text::Text::ReplayFailed.with(&[("error", &e)])));
+                    self.end_replay(
+                        Some(text::Text::ReplayFailed.with(&[("error", &e)])),
+                        event_loop,
+                    );
                 }
                 Err((e, stop)) if self.front.is_some() => {
                     eprintln!("{e}");
@@ -5982,7 +6003,7 @@ impl ApplicationHandler for App {
                 if stop.is_some() {
                     self.last_stop = stop;
                 }
-                self.end_replay(why);
+                self.end_replay(why, event_loop);
             } else if self.front.is_none() {
                 eprintln!("the match ended");
                 self.quit = true;
@@ -6092,6 +6113,8 @@ impl ApplicationHandler for App {
 /// there's a panel) for what a session records and the ruleset it runs.
 fn power_on_args(args: &Args, settings: Option<&front::Settings>) -> Args {
     let mut args = args.clone();
+    args.replay = None;
+    args.power_on = true;
     if let Some(s) = settings {
         args.session_record = s.record_sessions;
         args.debug_level = s.debug_level;
@@ -6358,6 +6381,7 @@ fn run(
         let mut panel = front::Panel::new_with_saves_dir(settings, args.disc.clone(), save_dir);
         if interactive_replay {
             panel.tab = front::Tab::Recordings;
+            panel.standalone_replay = true;
         }
         // Once a day, in release builds, on a thread of its own (`update`).
         panel.update = update::start(panel.settings.update_check);
@@ -7262,5 +7286,18 @@ mod unit_tests {
             "out.png"
         ])));
         assert!(!is_interactive_replay(&parse(&["match.slp", "--hidden"])));
+    }
+
+    #[test]
+    fn power_on_args_transitions_direct_replay_launch_to_console_boot() {
+        let direct = cli::parse_args_os(vec![std::ffi::OsString::from("match.slp")])
+            .expect("positional replay args");
+        assert!(!direct.front);
+        assert!(!direct.power_on);
+        assert!(direct.replay.is_some());
+
+        let booted = power_on_args(&direct, Some(&front::Settings::default()));
+        assert!(booted.power_on);
+        assert!(booted.replay.is_none());
     }
 }

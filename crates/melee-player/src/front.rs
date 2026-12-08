@@ -1588,6 +1588,8 @@ pub struct Panel {
     pub recordings: crate::recordings::Recordings,
     /// The replay from the Recordings tab playing, by its file's name.
     pub playing: Option<String>,
+    /// Whether this window launched directly into a replay without a Melee session behind it.
+    pub standalone_replay: bool,
     /// The replay viewer's state, while a replay plays.
     pub viewer: Option<ViewerView>,
     /// Melee or a replay is loading: nothing more starts meanwhile.
@@ -1688,6 +1690,7 @@ impl Panel {
             quick: Default::default(),
             recordings: Default::default(),
             playing: None,
+            standalone_replay: false,
             viewer: None,
             busy: false,
             settings,
@@ -2056,7 +2059,9 @@ impl Panel {
                                 ui,
                                 &self.settings.recordings_folder(),
                                 !self.settings.recordings.is_empty(),
-                                self.playing.as_deref(),
+                                self.playing
+                                    .as_deref()
+                                    .map(|name| (name, self.standalone_replay)),
                                 self.viewer.as_ref(),
                                 self.busy,
                             ),

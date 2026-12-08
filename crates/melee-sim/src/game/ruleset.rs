@@ -142,6 +142,18 @@ impl Rules {
         }
     }
 
+    /// Whether Slippi's online determinism code set is active.
+    #[inline]
+    pub fn is_slippi(&self) -> bool {
+        self.slippi
+    }
+
+    /// Whether any player-selected cosmetic/playback Gecko codes are active.
+    #[inline]
+    pub fn has_player_codes(&self) -> bool {
+        self.player != PlayerCodes::NONE
+    }
+
     /// The version of Slippi's codes the rules come from (a replay's, for its playback).
     #[inline]
     pub fn code_set(&self) -> CodeSet {

@@ -314,6 +314,7 @@ fn fuzz_playback_device_and_gecko_codes() {
             random_seed: Some(1),
             players: [Some(PlayerFrame::default()), None, None, None],
             followers: [None; 4],
+            post: [None; 4],
             complete: false,
         },
     );
@@ -333,6 +334,7 @@ fn fuzz_playback_device_and_gecko_codes() {
                 None,
             ],
             followers: [None; 4],
+            post: [None; 4],
             complete: true,
         },
     );

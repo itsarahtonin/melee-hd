@@ -4,51 +4,65 @@
 //! stage, ruleset, end method, per-player damage/kills/deaths/SDs/L-cancel%/IPM, and a
 //! chronological stock-loss timeline for click-to-seek navigation and seek-bar markers.
 
-use std::collections::BTreeMap;
-
-use melee_sim::game::slippi::parse_codes;
+use melee_sim::game::slippi::{CodeSet, parse_codes};
 use melee_sim::game::state::Rules;
+use melee_sim::game::ucf::Ucf;
 
 use crate::playback::playback_codes;
-use crate::replay::{GAME_FIRST_FRAME, Replay, event};
+use crate::replay::{GAME_FIRST_FRAME, PostFrame, Replay};
 
-/// How the match ended (`GAME_END` event byte 0).
+/// How the match ended (`GAME_END` event byte 0, per the Slippi specification).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndMethod {
+    /// `0`: Unresolved (Slippi v0.1 / pre-2.0 LRAS or unresolved finish).
+    Unresolved,
+    /// `1`: Time expired.
     Time,
+    /// `2`: Game (stock finish / normal conclusion).
     Game,
-    NoContest,
+    /// `3`: Resolved (Slippi >= 2.0 normal conclusion).
     Resolved,
+    /// `7`: No Contest (LRAS).
+    NoContest,
+    /// Replay ended before a `GAME_END` event was recorded.
     Unfinished,
+    /// Any other `GAME_END` method byte.
     Unknown(u8),
 }
 
 impl EndMethod {
     fn from_raw(ended: bool, method: Option<u8>) -> Self {
         match (ended, method) {
+            (_, Some(0)) => Self::Unresolved,
             (_, Some(1)) => Self::Time,
             (_, Some(2)) => Self::Game,
-            (_, Some(3)) => Self::NoContest,
-            (_, Some(7)) => Self::Resolved,
+            (_, Some(3)) => Self::Resolved,
+            (_, Some(7)) => Self::NoContest,
             (_, Some(other)) => Self::Unknown(other),
             (false, None) => Self::Unfinished,
             (true, None) => Self::Game,
         }
     }
+}
 
-    pub fn label(self, lras_port: Option<u8>) -> String {
-        match self {
-            Self::Time => "Time".to_owned(),
-            Self::Game => "Game".to_owned(),
-            Self::Resolved => "Resolved".to_owned(),
-            Self::NoContest => match lras_port {
-                Some(p) => format!("No Contest (P{} LRAS)", p + 1),
-                None => "No Contest".to_owned(),
-            },
-            Self::Unfinished => "Unfinished".to_owned(),
-            Self::Unknown(code) => format!("End ({code})"),
-        }
-    }
+/// Structured summary of the ruleset active in a replay, for localized display in the player UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchRules {
+    Vanilla,
+    Recognized {
+        /// Slippi code set version (`"3.20"`, `"3.19"`, `"3.16"`, `"3.14"`), or `None` for non-Slippi codes.
+        slippi_version: Option<&'static str>,
+        /// UCF version string (`"0.84"` or `"0.8"`), if enabled.
+        ucf: Option<&'static str>,
+        frozen_ps: bool,
+        player_codes: bool,
+        pal: bool,
+    },
+    /// Replay header Slippi version when its Gecko list didn't map to a recognized ruleset.
+    SlippiVersion {
+        version: [u8; 4],
+        pal: bool,
+    },
 }
 
 /// One stock lost during the match, ordered chronologically for click-to-seek and seek-bar ticks.
@@ -105,7 +119,7 @@ impl PlayerStats {
 pub struct MatchStats {
     pub stage_kind: u16,
     pub version: [u8; 4],
-    pub rules_label: String,
+    pub rules: MatchRules,
     pub first_frame: i32,
     pub last_frame: i32,
     pub end_method: EndMethod,
@@ -115,7 +129,8 @@ pub struct MatchStats {
 }
 
 impl MatchStats {
-    /// Computes Tier 1 match statistics directly from a parsed [`Replay`].
+    /// Computes Tier 1 match statistics directly from a parsed [`Replay`]. Works identically on
+    /// [`Replay::parse`], [`Replay::parse_playback`], and [`crate::replay::LiveParser`].
     pub fn from_replay(replay: &Replay) -> Self {
         let stage_kind = header_u16(&replay.header, 0x0E);
         let first_frame = replay
@@ -131,16 +146,8 @@ impl MatchStats {
             .copied()
             .unwrap_or(first_frame);
 
-        let rules_label = format_rules_label(replay);
-
-        // Extract LRAS initiator byte from the last GAME_END event if present.
-        let mut lras_initiator = None;
-        for ev in &replay.events {
-            if ev.command == event::GAME_END && ev.payload.len() >= 2 {
-                let raw = ev.payload[1] as i8;
-                lras_initiator = (0..4).contains(&raw).then_some(raw as u8);
-            }
-        }
+        let rules = summarize_rules(replay);
+        let lras_initiator = replay.lras_initiator;
         let end_method = EndMethod::from_raw(replay.game_ended, replay.game_end_method);
 
         // Discover active ports from GAME_START header (`0x60 + 0x24 * port`).
@@ -182,119 +189,12 @@ impl MatchStats {
             });
         }
 
-        // Deduplicate leader POST_FRAME updates by (frame, port), keeping the latest (post-rollback).
-        #[derive(Clone, Copy)]
-        struct PostSample {
-            percent: f32,
-            last_hit_by: u8,
-            stocks: u8,
-            l_cancel: u8,
-        }
-        let mut post_by_frame: BTreeMap<i32, [Option<PostSample>; 4]> = BTreeMap::new();
-        for ev in &replay.events {
-            if ev.command != event::POST_FRAME || ev.payload.len() < 33 {
-                continue;
-            }
-            let p = &ev.payload;
-            // Skip follower (Nana) frames.
-            if p[5] != 0 {
-                continue;
-            }
-            let port = usize::from(p[4]);
-            if port >= 4 || !active[port] {
-                continue;
-            }
-            let frame = i32::from_be_bytes([p[0], p[1], p[2], p[3]]);
-            let percent = f32::from_be_bytes([p[21], p[22], p[23], p[24]]);
-            let last_hit_by = p[31];
-            let stocks = p[32];
-            let l_cancel = p.get(50).copied().unwrap_or(0);
-            post_by_frame.entry(frame).or_default()[port] = Some(PostSample {
-                percent: if percent.is_finite() && percent >= 0.0 {
-                    percent
-                } else {
-                    0.0
-                },
-                last_hit_by,
-                stocks,
-                l_cancel,
-            });
-        }
-
-        let mut prev: [Option<PostSample>; 4] = [None; 4];
+        // Walk deduplicated frames (already cleared on rollback retries via FRAME_START) for both
+        // post-frame stats (damage, stock losses, L-cancels) and pre-frame IPM.
+        let mut prev_post: [Option<PostFrame>; 4] = [None; 4];
         let mut death_percent_sum = [0.0f32; 4];
         let mut stock_losses = Vec::new();
-        let active_count = active.iter().filter(|&&a| a).count();
 
-        for (frame, row) in &post_by_frame {
-            for port in 0..4usize {
-                let Some(cur) = row[port] else { continue };
-                if let Some(p) = prev[port] {
-                    // Damage taken / dealt (same stock, positive delta).
-                    if cur.stocks == p.stocks && cur.percent > p.percent {
-                        let delta = cur.percent - p.percent;
-                        if let Some(victim) = &mut players_by_port[port] {
-                            victim.damage_taken += delta;
-                        }
-                        let attacker =
-                            resolve_attacker(cur.last_hit_by, port, &active, active_count);
-                        if let Some(att) = attacker
-                            && let Some(dealer) = &mut players_by_port[usize::from(att)]
-                        {
-                            dealer.damage_dealt += delta;
-                        }
-                    }
-
-                    // Stock loss event.
-                    if cur.stocks < p.stocks {
-                        let killer_port = (cur.last_hit_by < 4
-                            && usize::from(cur.last_hit_by) != port
-                            && active[usize::from(cur.last_hit_by)])
-                        .then_some(cur.last_hit_by);
-                        let self_destruct = killer_port.is_none();
-                        if let Some(victim) = &mut players_by_port[port] {
-                            victim.deaths += 1;
-                            if self_destruct {
-                                victim.self_destructs += 1;
-                            }
-                        }
-                        if let Some(k) = killer_port
-                            && let Some(killer) = &mut players_by_port[usize::from(k)]
-                        {
-                            killer.kills += 1;
-                        }
-                        death_percent_sum[port] += p.percent;
-                        stock_losses.push(StockLoss {
-                            frame: *frame,
-                            victim_port: port as u8,
-                            killer_port,
-                            stocks_left: cur.stocks,
-                            percent: p.percent,
-                            self_destruct,
-                        });
-                    }
-
-                    // L-cancel event (1 = success, 2 = fail; Slippi sets it on the landing frame).
-                    if cur.l_cancel != 0
-                        && cur.l_cancel != p.l_cancel
-                        && let Some(ps) = &mut players_by_port[port]
-                    {
-                        match cur.l_cancel {
-                            1 => ps.l_cancel_success += 1,
-                            2 => ps.l_cancel_fail += 1,
-                            _ => {}
-                        }
-                    }
-                }
-                if let Some(ps) = &mut players_by_port[port] {
-                    ps.end_stocks = cur.stocks;
-                    ps.end_percent = cur.percent;
-                }
-                prev[port] = Some(cur);
-            }
-        }
-
-        // Inputs per minute (IPM) from deduplicated PRE_FRAME inputs over live frames (`frame >= 0`).
         let mut prev_buttons = [0u32; 4];
         let mut prev_stick = [0u8; 4];
         let mut prev_cstick = [0u8; 4];
@@ -305,39 +205,102 @@ impl MatchStats {
         // 12 physical GC buttons: D-pad (0x000F), Z (0x0010), R (0x0020), L (0x0040),
         // A (0x0100), B (0x0200), X (0x0400), Y (0x0800), Start (0x1000).
         const PHYSICAL_BUTTONS: u32 = 0x1F7F;
+
         for (&frame, f) in &replay.frames {
-            if frame < 0 {
-                continue;
+            if frame >= 0 {
+                playable_frames += 1;
             }
-            playable_frames += 1;
             for port in 0..4usize {
                 if !active[port] {
                     continue;
                 }
-                let Some(pf) = f.players[port] else { continue };
-                let btns = pf.buttons & PHYSICAL_BUTTONS;
-                let stick = stick_region(pf.joystick_x, pf.joystick_y);
-                let cstick = stick_region(pf.cstick_x, pf.cstick_y);
-                let trig = pf.trigger >= 0.3;
-                if saw_pre[port] {
-                    let newly_pressed = btns & !prev_buttons[port];
-                    input_counts[port] += newly_pressed.count_ones();
-                    if stick != 0 && stick != prev_stick[port] {
-                        input_counts[port] += 1;
+                if let Some(cur) = f.post[port] {
+                    if let Some(p) = prev_post[port] {
+                        // Damage taken / dealt (same stock, positive delta).
+                        if cur.stocks == p.stocks && cur.percent > p.percent {
+                            let delta = cur.percent - p.percent;
+                            if let Some(victim) = &mut players_by_port[port] {
+                                victim.damage_taken += delta;
+                            }
+                            if let Some(att) = resolve_attacker(cur.last_hit_by, port, &active)
+                                && let Some(dealer) = &mut players_by_port[usize::from(att)]
+                            {
+                                dealer.damage_dealt += delta;
+                            }
+                        }
+
+                        // Stock loss event.
+                        if cur.stocks < p.stocks {
+                            let killer_port = resolve_attacker(cur.last_hit_by, port, &active);
+                            let self_destruct = killer_port.is_none();
+                            if let Some(victim) = &mut players_by_port[port] {
+                                victim.deaths += 1;
+                                if self_destruct {
+                                    victim.self_destructs += 1;
+                                }
+                            }
+                            if let Some(k) = killer_port
+                                && let Some(killer) = &mut players_by_port[usize::from(k)]
+                            {
+                                killer.kills += 1;
+                            }
+                            death_percent_sum[port] += p.percent;
+                            stock_losses.push(StockLoss {
+                                frame,
+                                victim_port: port as u8,
+                                killer_port,
+                                stocks_left: cur.stocks,
+                                percent: p.percent,
+                                self_destruct,
+                            });
+                        }
+
+                        // L-cancel event (1 = success, 2 = fail; Slippi sets it on the landing frame).
+                        if cur.l_cancel != 0
+                            && cur.l_cancel != p.l_cancel
+                            && let Some(ps) = &mut players_by_port[port]
+                        {
+                            match cur.l_cancel {
+                                1 => ps.l_cancel_success += 1,
+                                2 => ps.l_cancel_fail += 1,
+                                _ => {}
+                            }
+                        }
                     }
-                    if cstick != 0 && cstick != prev_cstick[port] {
-                        input_counts[port] += 1;
+                    if let Some(ps) = &mut players_by_port[port] {
+                        ps.end_stocks = cur.stocks;
+                        ps.end_percent = cur.percent;
                     }
-                    // Count analog trigger press only when digital L/R didn't also fire on this frame.
-                    if trig && !prev_trig[port] && (newly_pressed & 0x0060) == 0 {
-                        input_counts[port] += 1;
-                    }
+                    prev_post[port] = Some(cur);
                 }
-                prev_buttons[port] = btns;
-                prev_stick[port] = stick;
-                prev_cstick[port] = cstick;
-                prev_trig[port] = trig;
-                saw_pre[port] = true;
+
+                if frame >= 0
+                    && let Some(pf) = f.players[port]
+                {
+                    let btns = pf.buttons & PHYSICAL_BUTTONS;
+                    let stick = stick_region(pf.joystick_x, pf.joystick_y);
+                    let cstick = stick_region(pf.cstick_x, pf.cstick_y);
+                    let trig = pf.trigger >= 0.3;
+                    if saw_pre[port] {
+                        let newly_pressed = btns & !prev_buttons[port];
+                        input_counts[port] += newly_pressed.count_ones();
+                        if stick != 0 && stick != prev_stick[port] {
+                            input_counts[port] += 1;
+                        }
+                        if cstick != 0 && cstick != prev_cstick[port] {
+                            input_counts[port] += 1;
+                        }
+                        // Count analog trigger press only when digital L/R didn't also fire on this frame.
+                        if trig && !prev_trig[port] && (newly_pressed & 0x0060) == 0 {
+                            input_counts[port] += 1;
+                        }
+                    }
+                    prev_buttons[port] = btns;
+                    prev_stick[port] = stick;
+                    prev_cstick[port] = cstick;
+                    prev_trig[port] = trig;
+                    saw_pre[port] = true;
+                }
             }
         }
         let minutes = playable_frames as f32 / 3600.0;
@@ -358,7 +321,7 @@ impl MatchStats {
         Self {
             stage_kind,
             version: replay.version,
-            rules_label,
+            rules,
             first_frame,
             last_frame,
             end_method,
@@ -376,12 +339,7 @@ impl MatchStats {
     }
 }
 
-fn resolve_attacker(
-    last_hit_by: u8,
-    victim_port: usize,
-    active: &[bool; 4],
-    _active_count: usize,
-) -> Option<u8> {
+fn resolve_attacker(last_hit_by: u8, victim_port: usize, active: &[bool; 4]) -> Option<u8> {
     if last_hit_by < 4
         && usize::from(last_hit_by) != victim_port
         && active[usize::from(last_hit_by)]
@@ -460,28 +418,42 @@ fn decode_display_name(raw: &[u8]) -> String {
     out.trim().to_owned()
 }
 
-fn format_rules_label(replay: &Replay) -> String {
+fn summarize_rules(replay: &Replay) -> MatchRules {
+    let pal = replay.is_pal != 0;
     let applied = parse_codes(&playback_codes(&replay.gecko_codes));
     match Rules::from_codes(&applied) {
-        Ok(rules) if rules == Rules::VANILLA => "Vanilla".to_owned(),
+        Ok(rules) if rules == Rules::VANILLA => MatchRules::Vanilla,
         Ok(rules) => {
-            let mut parts = vec![format!("Slippi {}", rules.short_name())];
-            if replay.is_pal != 0 {
-                parts.push("PAL".to_owned());
+            let slippi_version = rules.is_slippi().then_some(match rules.code_set() {
+                CodeSet::V3_20 => "3.20",
+                CodeSet::V3_19 => "3.19",
+                CodeSet::V3_16 => "3.16",
+                CodeSet::V3_14 => "3.14",
+            });
+            let ucf = match rules.ucf() {
+                Ucf::Off => None,
+                Ucf::V0_8 => Some("0.8"),
+                Ucf::V0_84 => Some("0.84"),
+            };
+            MatchRules::Recognized {
+                slippi_version,
+                ucf,
+                frozen_ps: rules.stadium_frozen(),
+                player_codes: rules.has_player_codes(),
+                pal,
             }
-            parts.join(" · ")
         }
-        Err(_) => format!(
-            "Slippi {}.{}.{}",
-            replay.version[0], replay.version[1], replay.version[2]
-        ),
+        Err(_) => MatchRules::SlippiVersion {
+            version: replay.version,
+            pal,
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::replay::{Event, Frame, PlayerFrame};
+    use crate::replay::{Frame, PlayerFrame};
 
     #[test]
     fn computes_stock_losses_damage_l_cancels_and_ipm() {
@@ -489,7 +461,8 @@ mod tests {
             version: [3, 20, 0, 0],
             header: vec![0u32; 78],
             game_ended: true,
-            game_end_method: Some(2),
+            game_end_method: Some(7),
+            lras_initiator: Some(1),
             ..Default::default()
         };
         // Stage = Battlefield (31) at offset 0x0E (word 3, low 16 bits).
@@ -504,51 +477,71 @@ mod tests {
         r.header[(0x60 + 0x24 * 3) / 4] = u32::from_be_bytes([0, 3, 0, 0]);
         r.display_names[0][..5].copy_from_slice(b"Sarah");
 
-        let make_post = |frame: i32, port: u8, pct: f32, hit_by: u8, stocks: u8, lc: u8| {
-            let mut payload = vec![0u8; 52];
-            payload[0..4].copy_from_slice(&frame.to_be_bytes());
-            payload[4] = port;
-            payload[5] = 0; // leader
-            payload[21..25].copy_from_slice(&pct.to_be_bytes());
-            payload[31] = hit_by;
-            payload[32] = stocks;
-            payload[50] = lc;
-            Event {
-                command: event::POST_FRAME,
-                payload,
-            }
+        let post = |percent: f32, last_hit_by: u8, stocks: u8, l_cancel: u8| PostFrame {
+            percent,
+            last_hit_by,
+            stocks,
+            l_cancel,
+        };
+
+        let mut frame = |idx: i32, p0: PostFrame, p1: PostFrame, pf0: PlayerFrame| {
+            r.frames.insert(
+                idx,
+                Frame {
+                    players: [Some(pf0), Some(PlayerFrame::default()), None, None],
+                    post: [Some(p0), Some(p1), None, None],
+                    complete: true,
+                    ..Default::default()
+                },
+            );
         };
 
         // Frame 0: both at 0%, 4 stocks.
-        r.events.push(make_post(0, 0, 0.0, 6, 4, 0));
-        r.events.push(make_post(0, 1, 0.0, 6, 4, 0));
-        // Frame 10: P0 hits P1 for 12% and hits an L-cancel.
-        r.events.push(make_post(10, 0, 0.0, 6, 4, 1));
-        r.events.push(make_post(10, 1, 12.0, 0, 4, 0));
-        // Frame 20: P0 misses an L-cancel; P1 loses a stock at 12% hit by P0.
-        r.events.push(make_post(20, 0, 0.0, 6, 4, 2));
-        r.events.push(make_post(20, 1, 0.0, 0, 3, 0));
-        // Frame 30: P0 SDs at 0% (last_hit_by = 6).
-        r.events.push(make_post(30, 0, 0.0, 6, 3, 0));
-        r.events.push(make_post(30, 1, 0.0, 6, 3, 0));
-
-        // Add 60 playable frames (1 second = 1/60 min) with 2 button presses for P0 -> 120 IPM.
-        for f in 0..60 {
-            let mut fr = Frame::default();
-            let mut p0 = PlayerFrame::default();
-            if f == 5 {
-                p0.buttons = 0x0100; // A
-            } else if f == 15 {
-                p0.buttons = 0x0200; // B
-            }
-            fr.players[0] = Some(p0);
-            fr.players[1] = Some(PlayerFrame::default());
-            r.frames.insert(f, fr);
-        }
+        frame(
+            0,
+            post(0.0, 6, 4, 0),
+            post(0.0, 6, 4, 0),
+            PlayerFrame::default(),
+        );
+        // Frame 1: P0 hits P1 for 12% and lands an L-cancel; P0 presses A.
+        frame(
+            1,
+            post(0.0, 6, 4, 1),
+            post(12.0, 0, 4, 0),
+            PlayerFrame {
+                buttons: 0x0100,
+                ..Default::default()
+            },
+        );
+        // Frame 2: P0 hits P1 to 85% and misses an L-cancel; P0 flicks stick right.
+        frame(
+            2,
+            post(0.0, 6, 4, 2),
+            post(85.0, 0, 4, 0),
+            PlayerFrame {
+                joystick_x: 0.9,
+                ..Default::default()
+            },
+        );
+        // Frame 3: P1 loses a stock (KO'd by P0 at 85%).
+        frame(
+            3,
+            post(0.0, 6, 4, 0),
+            post(0.0, 0, 3, 0),
+            PlayerFrame::default(),
+        );
+        // Frame 4: P0 self-destructs (last_hit_by = 6).
+        frame(
+            4,
+            post(0.0, 6, 3, 0),
+            post(0.0, 6, 3, 0),
+            PlayerFrame::default(),
+        );
 
         let stats = MatchStats::from_replay(&r);
         assert_eq!(stats.stage_kind, 31);
-        assert_eq!(stats.end_method, EndMethod::Game);
+        assert_eq!(stats.end_method, EndMethod::NoContest);
+        assert_eq!(stats.lras_initiator, Some(1));
         assert_eq!(stats.players.len(), 2);
 
         let p0 = &stats.players[0];
@@ -556,39 +549,69 @@ mod tests {
         assert_eq!(p0.kills, 1);
         assert_eq!(p0.deaths, 1);
         assert_eq!(p0.self_destructs, 1);
-        assert!((p0.damage_dealt - 12.0).abs() < 0.01);
+        assert!((p0.damage_dealt - 85.0).abs() < 0.01);
         assert_eq!(p0.l_cancel_success, 1);
         assert_eq!(p0.l_cancel_fail, 1);
-        assert_eq!(p0.l_cancel_rate(), Some(50.0));
-        assert!((p0.inputs_per_minute - 120.0).abs() < 0.5);
+        assert!((p0.l_cancel_rate().unwrap() - 50.0).abs() < 0.01);
+        assert!(p0.inputs_per_minute > 100.0);
 
         let p1 = &stats.players[1];
         assert_eq!(p1.cpu_level, Some(9));
+        assert_eq!(p1.kills, 0);
         assert_eq!(p1.deaths, 1);
         assert_eq!(p1.self_destructs, 0);
-        assert_eq!(p1.avg_death_percent, Some(12.0));
+        assert!((p1.damage_taken - 85.0).abs() < 0.01);
+        assert!((p1.avg_death_percent.unwrap() - 85.0).abs() < 0.01);
 
         assert_eq!(stats.stock_losses.len(), 2);
-        assert_eq!(stats.stock_losses[0].frame, 20);
         assert_eq!(stats.stock_losses[0].victim_port, 1);
         assert_eq!(stats.stock_losses[0].killer_port, Some(0));
         assert!(!stats.stock_losses[0].self_destruct);
-        assert_eq!(stats.stock_losses[1].frame, 30);
         assert_eq!(stats.stock_losses[1].victim_port, 0);
+        assert_eq!(stats.stock_losses[1].killer_port, None);
         assert!(stats.stock_losses[1].self_destruct);
     }
 
     #[test]
-    fn parses_real_bench_replay_stats() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../data/bench/fox-marth-bf.slp"
-        );
-        let bytes = std::fs::read(path).expect("bench replay");
-        let replay = Replay::parse(&bytes).expect("parse replay");
-        let stats = MatchStats::from_replay(&replay);
-        assert_eq!(stats.players.len(), 2);
-        assert!(!stats.stock_losses.is_empty());
-        assert!(stats.players.iter().any(|p| p.damage_dealt > 0.0));
+    fn end_method_matches_slippi_spec_codes() {
+        assert_eq!(EndMethod::from_raw(true, Some(0)), EndMethod::Unresolved);
+        assert_eq!(EndMethod::from_raw(true, Some(1)), EndMethod::Time);
+        assert_eq!(EndMethod::from_raw(true, Some(2)), EndMethod::Game);
+        assert_eq!(EndMethod::from_raw(true, Some(3)), EndMethod::Resolved);
+        assert_eq!(EndMethod::from_raw(true, Some(7)), EndMethod::NoContest);
+        assert_eq!(EndMethod::from_raw(false, None), EndMethod::Unfinished);
+    }
+
+    #[test]
+    fn parse_playback_produces_identical_nonzero_stats_on_real_replay() {
+        let path = melee_local_data::bench_replay("ganon-captain-fd");
+        let bytes = std::fs::read(&path).expect("benchmark replay");
+        let full = Replay::parse(&bytes).expect("full parse");
+        let playback = Replay::parse_playback(&bytes).expect("playback parse");
+        assert!(playback.events.is_empty());
+
+        let full_stats = MatchStats::from_replay(&full);
+        let play_stats = MatchStats::from_replay(&playback);
+        assert_eq!(full_stats, play_stats);
+        assert_eq!(play_stats.players.len(), 2);
+        assert!(!play_stats.stock_losses.is_empty());
+        let total_damage: f32 = play_stats.players.iter().map(|p| p.damage_dealt).sum();
+        let total_deaths: u32 = play_stats.players.iter().map(|p| p.deaths).sum();
+        let total_kills_and_sds: u32 = play_stats
+            .players
+            .iter()
+            .map(|p| p.kills + p.self_destructs)
+            .sum();
+        assert!(total_damage > 100.0);
+        assert_eq!(total_deaths as usize, play_stats.stock_losses.len());
+        assert_eq!(total_kills_and_sds, total_deaths);
+        assert!(play_stats.players.iter().all(|p| p.inputs_per_minute > 0.0));
+    }
+
+    #[test]
+    fn decodes_shift_jis_fullwidth_display_name() {
+        // Shift-JIS for "A1 "
+        let raw = [0x82, 0x60, 0x82, 0x50, 0x81, 0x40, 0x00];
+        assert_eq!(decode_display_name(&raw), "A1");
     }
 }

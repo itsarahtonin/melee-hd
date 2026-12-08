@@ -1164,6 +1164,26 @@ When porting shows that the original game does something wrong, keep the behavio
 - **Fix impact:** none on gameplay unless the fields run out in that window; then the arena's start would be decided.
 - **Source:** `gricemt.c:796` (`stageGObj10_GObjProc`); ssbm-rs's `melee__gr__gricemt.rs` (`asm_stageGObj10_GObjProc`, the `unset_read` at `0x801F7CEC`, `cmpwi r30, 0x0`).
 
+### Peach's Castle: wind turn step and gust flag carry over between matches
+
+- **Where:** `grCastle_801CD37C` (`grcastle.c`), statics `grCs_804D45E0` (`step`, 1° wind turn per tick, initial `0.017_453_292`) and `grCs_804D45E4` (`gusts`, gust flag, initial `1`); `crates/melee-sim/src/game/gr/peachs_castle.rs` (`on_init`).
+- **Defect:** stage initialization never resets the two static wind variables, so a later match on Peach's Castle begins with whatever turn step and gust flag the previous Peach's Castle match left behind.
+- **Effect:** subsequent matches on Peach's Castle start at an arbitrary wind turn direction and gust state instead of their fresh-boot values.
+- **melee-hd:** modeled: Vanilla and Slippi pre-3.20 preserve the carried-over statics; Slippi 3.20's `Reset Castle Wind` code (`0x801CD37C`) restores the 1° turn step (`0.017_453_292`) and gust flag (`1`) to their initial values in `on_init`.
+- **Fix:** restore both wind statics to their initial values when Peach's Castle initializes.
+- **Fix impact:** makes Peach's Castle wind deterministic across matches; breaks compatibility with non-3.20 multi-match sessions and replays.
+- **Source:** Slippi 3.20 `Reset Castle Wind` (`0x801CD37C`); `crates/melee-sim/src/game/gr/peachs_castle.rs` (`Globals::default`, `on_init`).
+
+### Kongo Jungle: log bridge plank speeds carry over between matches
+
+- **Where:** `grKongo_801D69B0` (`grkongo.c`), 15-entry plank table `grKg_803E188C` (each plank's speed word at `+0x10`); `crates/melee-sim/src/game/gr/kongo_jungle.rs` (`init_bridge`).
+- **Defect:** bridge initialization leaves the static log-bridge plank speed fields untouched, so a subsequent match on Kongo Jungle inherits the previous match's plank velocities instead of starting at rest.
+- **Effect:** the rotating log bridge on Kongo Jungle starts with leftover angular velocity from the prior match.
+- **melee-hd:** modeled: Vanilla and Slippi pre-3.20 preserve the carried-over speeds; Slippi 3.20's `Reset Kongo Log Bridge` code (`0x801D69B0`) zeroes all 15 planks' speeds (`p.speed = 0.0`) in `init_bridge`.
+- **Fix:** zero all 15 planks' speeds in `grKongo_801D69B0`.
+- **Fix impact:** makes Kongo Jungle's bridge deterministic across matches; breaks compatibility with non-3.20 multi-match sessions and replays.
+- **Source:** Slippi 3.20 `Reset Kongo Log Bridge` (`0x801D69B0`); `crates/melee-sim/src/game/gr/kongo_jungle.rs` (`PLANKS`, `init_bridge`).
+
 ## Camera
 
 ### Brinstar's bubbles play their sound through the stage's object as if it were its `Ground`

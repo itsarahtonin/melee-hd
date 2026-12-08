@@ -618,10 +618,13 @@ pub struct Viewer {
 
 /// Where a replay is: the ticks its session has run, the replay's frame it last read, the
 /// ticks to its end and its first and last frames.
+/// Where a replay is: the ticks run, Slippi's frame number, the fixed `tick - frame` offset,
+/// the ticks to its end, and its first and last frames.
 #[derive(Clone, Copy, Debug)]
 pub struct Position {
     pub tick: u64,
     pub frame: i32,
+    pub offset: i64,
     pub end: u64,
     pub first: i32,
     pub last: i32,
@@ -743,6 +746,7 @@ impl Viewer {
         Position {
             tick,
             frame: self.frame,
+            offset: self.offset,
             end: self.end(),
             first: self.first,
             last: self.last,
@@ -1308,11 +1312,11 @@ impl Viewer {
 }
 
 impl Position {
-    /// The position `tick` would be at, its frame read from the ticks.
+    /// The position `tick` would be at, its frame derived from the viewer's fixed tick/frame
+    /// offset (so an in-flight seek whose `tick` is already the target does not skew it).
     pub fn at_tick(&self, tick: u64) -> Position {
-        let offset = self.tick as i64 - i64::from(self.frame);
         let frame =
-            (tick as i64 - offset).clamp(i64::from(self.first) - 1, i64::from(self.last) + 1);
+            (tick as i64 - self.offset).clamp(i64::from(self.first) - 1, i64::from(self.last) + 1);
         Position {
             tick,
             frame: frame as i32,
@@ -1322,8 +1326,7 @@ impl Position {
 
     /// Converts a Slippi `frame` to the replay tick that shows it, clamped to `1..=self.end.max(1)`.
     pub fn tick_of_frame(&self, frame: i32) -> u64 {
-        let offset = self.tick as i64 - i64::from(self.frame);
-        (i64::from(frame) + offset).clamp(1, self.end.max(1) as i64) as u64
+        (i64::from(frame) + self.offset).clamp(1, self.end.max(1) as i64) as u64
     }
 
     /// Fractional position (`0.0..=1.0`) of a Slippi `frame` along the seek bar.
@@ -1380,6 +1383,7 @@ fn clock(frames: i64) -> String {
 /// command line.
 pub const END: crate::text::Text = crate::text::Text::ViewerEnd;
 pub const LEAVE_PANEL: crate::text::Text = crate::text::Text::ViewerLeavePanel;
+pub const LEAVE_PANEL_QUIT: crate::text::Text = crate::text::Text::ViewerLeavePanelQuit;
 pub const LEAVE_QUITS: crate::text::Text = crate::text::Text::ViewerLeaveQuits;
 
 /// A key's control (winit's key code's name), and whether it's the rewind key (held).
@@ -1771,6 +1775,7 @@ mod tests {
         let p = Position {
             tick: 0,
             frame: -123,
+            offset: 124,
             end: 0,
             first: -123,
             last: 13461,
@@ -2315,6 +2320,7 @@ mod tests {
     fn extreme_frame_numbers_and_malformed_scripts_do_not_panic() {
         let p = Position {
             tick: 0,
+            offset: 124,
             end: 1,
             frame: i32::MAX,
             first: -123,
@@ -2451,6 +2457,7 @@ mod tests {
         let p = Position {
             tick: 1,
             frame: -123,
+            offset: 124,
             end: 625,
             first: -123,
             last: 500,
@@ -2460,6 +2467,18 @@ mod tests {
         assert_eq!(p.tick_of_frame(500), 624);
         assert_eq!(p.tick_of_frame(-500), 1);
         assert_eq!(p.tick_of_frame(9999), 625);
+
+        // During an active seek, `tick` holds the target while `frame` is still the last
+        // simulated frame (`tick != frame + offset`); `tick_of_frame` and `at_tick` must still
+        // use the viewer's fixed `offset`.
+        let mid_seek = Position {
+            tick: 500,
+            frame: -100,
+            ..p
+        };
+        assert_eq!(mid_seek.tick_of_frame(0), 124);
+        assert_eq!(mid_seek.tick_of_frame(200), 324);
+        assert_eq!(mid_seek.at_tick(500).frame, 376);
 
         assert!((p.frame_fraction(-123) - 0.0).abs() < 1e-6);
         let mid = p.frame_fraction(188);
