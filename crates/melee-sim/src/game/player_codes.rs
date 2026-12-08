@@ -303,6 +303,8 @@ const KNOWN: &[Known] = &[
     write(0x8030_4254, 0x3860_0000, Effect::Inert),
     write(0x8030_425C, 0x38A0_0006, Effect::Inert),
     inject(0x8030_39A4, 0x16, 0xCB7A_2F06_91D9_630D, Effect::Inert),
+    // libmelee's `SendMenuFrame.asm` (EXI 0x3E menu-state telemetry for bots; inert in replay playback).
+    inject(0x801A_4FA4, 0x77, 0xE75B_E4D4_5279_4C3E, Effect::Inert),
 ];
 
 /// Whether `c` is an empty `00 80000000 00000000` line, which playback doesn't apply.

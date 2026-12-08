@@ -37,6 +37,8 @@ pub struct Rules {
     offscreen_limits: bool,
     /// The Ice Climbers' freeze glitch fix.
     freeze_glitch_fix: bool,
+    /// Slippi 3.19/3.20's Frozen Pokémon Stadium toggle (`IngameCheckIfFrozen.asm` inline byte).
+    stadium_frozen: bool,
     /// Which version of Slippi's codes the rules come from, where versions differ.
     codes: CodeSet,
     /// The codes players add to their own setups that the match runs
@@ -64,6 +66,7 @@ pub(crate) struct Toggles {
     pub prevent_wobbling: bool,
     pub offscreen_limits: bool,
     pub freeze_glitch_fix: bool,
+    pub stadium_frozen: bool,
 }
 
 impl Rules {
@@ -75,6 +78,7 @@ impl Rules {
         prevent_wobbling: false,
         offscreen_limits: false,
         freeze_glitch_fix: false,
+        stadium_frozen: false,
         codes: CodeSet::V3_19,
         player: PlayerCodes::NONE,
         c_stick_1p: false,
@@ -89,6 +93,7 @@ impl Rules {
         prevent_wobbling: true,
         offscreen_limits: true,
         freeze_glitch_fix: true,
+        stadium_frozen: false,
         codes: CodeSet::V3_19,
         player: PlayerCodes::NONE,
         c_stick_1p: false,
@@ -108,6 +113,7 @@ impl Rules {
             prevent_wobbling: t.prevent_wobbling,
             offscreen_limits: t.offscreen_limits,
             freeze_glitch_fix: t.freeze_glitch_fix,
+            stadium_frozen: t.stadium_frozen,
             codes,
             ..Rules::VANILLA
         }
@@ -156,6 +162,7 @@ impl Rules {
         }
         let mut s = if self.slippi {
             match self.codes {
+                CodeSet::V3_20 => "3.20",
                 CodeSet::V3_19 => "3.19",
                 CodeSet::V3_16 => "3.16",
                 CodeSet::V3_14 => "3.14",
@@ -165,6 +172,9 @@ impl Rules {
             "codes".to_owned()
         };
         s.push_str(&format!(" {:?}", self.ucf));
+        if self.stadium_frozen {
+            s.push_str(" frozen-ps");
+        }
         if self.player != PlayerCodes::NONE {
             s.push_str(" +players' codes");
         }
@@ -178,6 +188,7 @@ impl Rules {
             return &VANILLA;
         }
         match self.codes {
+            CodeSet::V3_20 => &SLIPPI_3_20,
             CodeSet::V3_19 => &SLIPPI_3_19,
             CodeSet::V3_16 => &SLIPPI_3_16,
             CodeSet::V3_14 => &SLIPPI_3_14,
@@ -206,6 +217,9 @@ pub struct Fixes {
     pub init_player_data: bool,
     /// `Init Stage Data` (`801C154C`): `Ground_GetStageGObj`'s block zeroed.
     pub init_stage_data: bool,
+    /// Slippi 3.20's stage-static resets (`Reset Castle Wind` `801CD37C` and `Reset Kongo Log
+    /// Bridge` `801D69B0`).
+    pub reset_stage_statics: bool,
     /// `FreezeDeadUpFallPhysics` (`800D4C1C`, `800D4D68`, `80080E80`).
     pub freeze_dead_up_fall: bool,
     /// Final Destination's background cycle (`8021AAE4`).
@@ -283,6 +297,7 @@ pub enum Memory {
 pub const VANILLA: Fixes = Fixes {
     init_player_data: false,
     init_stage_data: false,
+    reset_stage_statics: false,
     freeze_dead_up_fall: false,
     fd_background: FdBackground::DrawsFromTheSeed,
     stadium_monitor_fixed: false,
@@ -300,6 +315,7 @@ pub const VANILLA: Fixes = Fixes {
 pub const SLIPPI_3_19: Fixes = Fixes {
     init_player_data: true,
     init_stage_data: true,
+    reset_stage_statics: false,
     freeze_dead_up_fall: true,
     fd_background: FdBackground::KeepsTheSeed,
     stadium_monitor_fixed: true,
@@ -311,6 +327,13 @@ pub const SLIPPI_3_19: Fixes = Fixes {
     playback_note: true,
     sscope_stand_in: true,
     memory: Memory::WhatSlippiReads,
+};
+
+/// Slippi 3.20's: 3.19's plus `Reset Castle Wind` (`801CD37C`) and `Reset Kongo Log Bridge`
+/// (`801D69B0`).
+pub const SLIPPI_3_20: Fixes = Fixes {
+    reset_stage_statics: true,
+    ..SLIPPI_3_19
 };
 
 /// Slippi 3.16's, which 3.17 keeps word for word and 3.15 already has.
@@ -630,10 +653,17 @@ impl Rules {
         self.fixes().stadium_monitor_fixed
     }
 
-    /// Pokémon Stadium frozen (`gr::pokemon_stadium::frozen`).
+    /// Pokémon Stadium frozen (`gr::pokemon_stadium::frozen`): always true in 3.16/3.14, or when
+    /// 3.19/3.20's `IngameCheckIfFrozen.asm` (`801D457C`) has its inline frozen flag set.
     #[inline]
     pub fn stadium_frozen(&self) -> bool {
-        self.fixes().stadium_frozen
+        self.fixes().stadium_frozen || self.stadium_frozen
+    }
+
+    /// Slippi 3.20's stage-static resets (`Reset Castle Wind` and `Reset Kongo Log Bridge`).
+    #[inline]
+    pub fn reset_stage_statics(&self) -> bool {
+        self.fixes().reset_stage_statics
     }
 
     /// Pokémon Stadium's transformations load synchronously.
@@ -892,24 +922,26 @@ mod tests {
         let fixes = |codes| Rules::VANILLA.with_fixes(codes);
         for (codes, slippi) in [
             (None, false),
+            (Some(CodeSet::V3_20), true),
             (Some(CodeSet::V3_19), true),
             (Some(CodeSet::V3_16), true),
             (Some(CodeSet::V3_14), true),
         ] {
             let r = fixes(codes);
-            let v3_19 = codes == Some(CodeSet::V3_19);
+            let v3_19_plus = matches!(codes, Some(CodeSet::V3_19 | CodeSet::V3_20));
             assert_eq!(r.inits_player_data(), slippi);
             assert_eq!(r.inits_stage_data(), slippi);
+            assert_eq!(r.reset_stage_statics(), codes == Some(CodeSet::V3_20));
             assert_eq!(r.freezes_dead_up_fall(), slippi);
             assert_eq!(r.stadium_monitor_fixed(), slippi);
             assert_eq!(r.stadium_loads_synchronously(), slippi);
             assert_eq!(r.notes_playback(), slippi);
             assert_eq!(r.sscope_stand_in(), slippi);
             for samus in [false, true] {
-                assert_eq!(r.playback_runs_model(samus), !v3_19 || samus);
+                assert_eq!(r.playback_runs_model(samus), !v3_19_plus || samus);
             }
-            assert_eq!(r.follows_r5(), !v3_19);
-            assert_eq!(r.stadium_frozen(), slippi && !v3_19);
+            assert_eq!(r.follows_r5(), !v3_19_plus);
+            assert_eq!(r.stadium_frozen(), slippi && !v3_19_plus);
             assert_eq!(
                 r.whispy_blow_dir_fix(),
                 slippi && codes != Some(CodeSet::V3_14)
@@ -918,7 +950,7 @@ mod tests {
                 r.fd_background(),
                 match codes {
                     None => FdBackground::DrawsFromTheSeed,
-                    Some(CodeSet::V3_19) => FdBackground::KeepsTheSeed,
+                    Some(CodeSet::V3_19 | CodeSet::V3_20) => FdBackground::KeepsTheSeed,
                     Some(_) => FdBackground::Skipped,
                 }
             );
@@ -926,7 +958,7 @@ mod tests {
                 r.nana_determinism(),
                 match codes {
                     None => NanaDeterminism::Leftovers,
-                    Some(CodeSet::V3_19) => NanaDeterminism::ClearsR30AndR5,
+                    Some(CodeSet::V3_19 | CodeSet::V3_20) => NanaDeterminism::ClearsR30AndR5,
                     Some(_) => NanaDeterminism::ClearsR30,
                 }
             );

@@ -56,12 +56,16 @@ struct Known {
 const V3_19: u8 = 1;
 const V3_16: u8 = 2;
 const V3_14: u8 = 4;
-const ALL: u8 = V3_19 | V3_16 | V3_14;
+const V3_20: u8 = 8;
+const ALL: u8 = V3_20 | V3_19 | V3_16 | V3_14;
 
 /// Which version of Slippi's online code set a match runs, where the versions differ
 /// (`game::slippi`'s documentation lists how).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, melee_derive::StateEq)]
 pub enum CodeSet {
+    /// Slippi 3.20's: 3.19's plus `Reset Castle Wind` (`801CD37C`) and `Reset Kongo Log Bridge`
+    /// (`801D69B0`).
+    V3_20,
     /// Slippi 3.19's (and a match with no Slippi codes).
     #[default]
     V3_19,
@@ -73,10 +77,16 @@ pub enum CodeSet {
 
 impl CodeSet {
     /// The versions in the order a list that fits several plays as.
-    const ALL: [CodeSet; 3] = [CodeSet::V3_19, CodeSet::V3_16, CodeSet::V3_14];
+    const ALL: [CodeSet; 4] = [
+        CodeSet::V3_19,
+        CodeSet::V3_20,
+        CodeSet::V3_16,
+        CodeSet::V3_14,
+    ];
 
     fn bit(self) -> u8 {
         match self {
+            CodeSet::V3_20 => V3_20,
             CodeSet::V3_19 => V3_19,
             CodeSet::V3_16 => V3_16,
             CodeSet::V3_14 => V3_14,
@@ -182,7 +192,7 @@ const KNOWN: &[Known] = &[
         Rule::Determinism,
     ),
     only(
-        V3_19,
+        V3_20 | V3_19,
         code(
             0xC2,
             0x8021_AAE4,
@@ -192,7 +202,7 @@ const KNOWN: &[Known] = &[
         ),
     ),
     only(
-        V3_19,
+        V3_20 | V3_19,
         code(
             0xC2,
             0x801C_65C8,
@@ -202,7 +212,7 @@ const KNOWN: &[Known] = &[
         ),
     ),
     only(
-        V3_19,
+        V3_20 | V3_19,
         code(
             0xC2,
             0x801D_4760,
@@ -212,7 +222,7 @@ const KNOWN: &[Known] = &[
         ),
     ),
     only(
-        V3_19,
+        V3_20 | V3_19,
         code(
             0xC2,
             0x801D_457C,
@@ -222,7 +232,7 @@ const KNOWN: &[Known] = &[
         ),
     ),
     only(
-        V3_19,
+        V3_20 | V3_19,
         code(
             0xC2,
             0x8001_65AC,
@@ -233,7 +243,7 @@ const KNOWN: &[Known] = &[
     ),
     // WhispyBlowDirFix, which 3.14 doesn't have.
     only(
-        V3_19 | V3_16,
+        V3_20 | V3_19 | V3_16,
         code(
             0xC2,
             0x8008_653C,
@@ -243,12 +253,34 @@ const KNOWN: &[Known] = &[
         ),
     ),
     only(
-        V3_19,
+        V3_20 | V3_19,
         code(
             0xC2,
             0x800A_C5B8,
             0x02,
             0xB6F1_25FA_806B_2F5A,
+            Rule::Determinism,
+        ),
+    ),
+    // Slippi 3.20's stage-static resets (`Common/Initialize Stage Data/Reset Castle Wind.asm`
+    // and `Reset Kongo Log Bridge.asm`).
+    only(
+        V3_20,
+        code(
+            0xC2,
+            0x801C_D37C,
+            0x06,
+            0xCDA8_7888_C96E_1750,
+            Rule::Determinism,
+        ),
+    ),
+    only(
+        V3_20,
+        code(
+            0xC2,
+            0x801D_69B0,
+            0x05,
+            0x53DA_F4BF_7C90_8ED1,
             Rule::Determinism,
         ),
     ),
@@ -384,6 +416,10 @@ const KNOWN: &[Known] = &[
 /// stick histories, from the word after its first.
 pub const UCF_PAD_BUFFER: u32 = 0x8006_B460;
 
+/// `Online/Core/Hacks/Stadium/IngameCheckIfFrozen.asm`: word 2 carries the inline Frozen
+/// Pokémon Stadium flag (`0x0000_0000` unfrozen, `0x0100_0000` frozen).
+const STADIUM_FROZEN_CHECK: u32 = 0x801D_457C;
+
 /// The words of a code that are data it keeps, by injection address and length: left out of
 /// its hash.
 fn data_words(addr: u32, first: u32) -> std::ops::Range<usize> {
@@ -392,6 +428,8 @@ fn data_words(addr: u32, first: u32) -> std::ops::Range<usize> {
         (0x800D_65EC, 0x10) | (0x8009_98A4, 0x19) => 4..6,
         // The pad buffer.
         (UCF_PAD_BUFFER, _) => 1..13,
+        // Slippi 3.19/3.20 Frozen Stadium toggle byte (`0x0000_0000` vs `0x0100_0000`).
+        (STADIUM_FROZEN_CHECK, 0x07) => 2..3,
         _ => 0..0,
     }
 }
@@ -591,6 +629,7 @@ impl Rules {
         let mut seen = [false; KNOWN.len()];
         let mut seen_words: [Option<&[u32]>; KNOWN.len()] = [None; KNOWN.len()];
         let mut sets = ALL;
+        let mut stadium_frozen = false;
         let mut player = super::player_codes::Collect::new();
         for c in codes {
             if player.take(c) {
@@ -610,6 +649,13 @@ impl Rules {
                 .enumerate()
                 .find(|(_, k)| matches(k, c))
                 .ok_or(CodeError::Changed { addr: c.addr })?;
+            if c.addr == STADIUM_FROZEN_CHECK {
+                match c.words.get(2).copied() {
+                    Some(0x0000_0000) => stadium_frozen = false,
+                    Some(0x0100_0000) => stadium_frozen = true,
+                    _ => return Err(CodeError::Changed { addr: c.addr }),
+                }
+            }
             let body = code_body(c);
             if let Some(prev) = seen_words[idx] {
                 if prev != body {
@@ -629,7 +675,7 @@ impl Rules {
         // 3.19's, and 3.14's lacks one of 3.16's.
         let mut first = None;
         for set in CodeSet::ALL.into_iter().filter(|s| sets & s.bit() != 0) {
-            match Rules::from_rules(&seen, set) {
+            match Rules::from_rules(&seen, set, stadium_frozen) {
                 Ok(rules) => return Ok(rules.with_player(player)),
                 Err(e) => {
                     first.get_or_insert(e);
@@ -641,8 +687,15 @@ impl Rules {
 
     /// The rules `seen` (keyed by index into `KNOWN`) make in version `set`, each rule needing
     /// every distinct code of its own rather than just a matching count.
-    fn from_rules(seen: &[bool; KNOWN.len()], set: CodeSet) -> Result<Rules, CodeError> {
-        let mut on = Toggles::default();
+    fn from_rules(
+        seen: &[bool; KNOWN.len()],
+        set: CodeSet,
+        stadium_frozen: bool,
+    ) -> Result<Rules, CodeError> {
+        let mut on = Toggles {
+            stadium_frozen,
+            ..Toggles::default()
+        };
         let (mut ucf084, mut ucf08) = (false, false);
         for (rule, name, flag) in [
             (Rule::Ucf084, "UCF 0.84", &mut ucf084),
@@ -699,8 +752,8 @@ impl Rules {
 }
 
 /// The determinism fixes Slippi's playback set applies itself (`Init Stage Data`, `Init Player
-/// Data`).
-const PLAYBACK_INIT: [u32; 2] = [0x801C_154C, 0x8006_8EEC];
+/// Data`, and in Slippi 3.20 `Reset Castle Wind` and `Reset Kongo Log Bridge`).
+const PLAYBACK_INIT: [u32; 4] = [0x801C_154C, 0x8006_8EEC, 0x801C_D37C, 0x801D_69B0];
 
 /// Where a `C2` code's branch at `site` leads: its instructions, wherever the code handler or
 /// playback placed them, if `word` (what the site holds) is such a branch.
@@ -1002,11 +1055,11 @@ mod tests {
         // report a partial rule rather than enabling UCF 0.84.
         seen[ucf_indices[0]] = true;
         assert_eq!(
-            Rules::from_rules(&seen, CodeSet::V3_19),
+            Rules::from_rules(&seen, CodeSet::V3_19, false),
             Err(CodeError::Partial { rule: "UCF 0.84" })
         );
         seen[*ucf_indices.last().unwrap()] = true;
-        let rules = Rules::from_rules(&seen, CodeSet::V3_19).expect("complete UCF 0.84");
+        let rules = Rules::from_rules(&seen, CodeSet::V3_19, false).expect("complete UCF 0.84");
         assert_eq!(rules.ucf(), Ucf::V0_84);
 
         // Byte-identical duplicate known codes are harmless under Dolphin's last-write-wins Gecko
@@ -1057,5 +1110,102 @@ mod tests {
                 addr: UCF_PAD_BUFFER
             })
         );
+    }
+
+    #[test]
+    fn slippi_3_20_and_frozen_stadium_toggle_parse_cleanly() {
+        let ruleset_bytes: Vec<u8> = include_str!("slippi-ruleset-3.19.1.txt")
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let mut parts = line.split_whitespace();
+                let a = u32::from_str_radix(parts.next()?, 16).ok()?;
+                let b = u32::from_str_radix(parts.next()?, 16).ok()?;
+                Some([a, b])
+            })
+            .flatten()
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        let mut codes: Vec<Code> = parse_codes(&ruleset_bytes)
+            .into_iter()
+            .filter(|c| KNOWN.iter().any(|k| k.addr == c.addr && k.kind == c.kind))
+            .collect();
+        // Baseline 3.19.1 ruleset has unfrozen Stadium.
+        let r319 = Rules::from_codes(&codes).expect("3.19.1 ruleset");
+        assert_eq!(r319.code_set(), CodeSet::V3_19);
+        assert!(!r319.stadium_frozen());
+        assert!(!r319.reset_stage_statics());
+
+        // Flip IngameCheckIfFrozen.asm inline byte to 1 (Frozen Pokémon Stadium ON).
+        let frozen_idx = codes
+            .iter()
+            .position(|c| c.addr == STADIUM_FROZEN_CHECK)
+            .expect("801D457C in 3.19.1");
+        codes[frozen_idx].words[2] = 0x0100_0000;
+        let r319_frozen = Rules::from_codes(&codes).expect("3.19.1 frozen stadium");
+        assert_eq!(r319_frozen.code_set(), CodeSet::V3_19);
+        assert!(r319_frozen.stadium_frozen());
+
+        // Invalid inline frozen flag byte is rejected as Changed.
+        codes[frozen_idx].words[2] = 0x0200_0000;
+        assert_eq!(
+            Rules::from_codes(&codes),
+            Err(CodeError::Changed {
+                addr: STADIUM_FROZEN_CHECK
+            })
+        );
+        codes[frozen_idx].words[2] = 0x0100_0000;
+
+        // Adding only one of Slippi 3.20's two stage-static resets is rejected as Partial.
+        let castle = Code {
+            kind: 0xC2,
+            addr: 0x801C_D37C,
+            first: 0x06,
+            words: vec![
+                0x3C60_3C8E,
+                0x6063_FA35,
+                0x3C80_804D,
+                0x6084_45E0,
+                0x9064_0000,
+                0x3860_0001,
+                0x3C80_804D,
+                0x6084_45E4,
+                0x9864_0000,
+                0x7C08_02A6,
+                0x6000_0000,
+                0x0000_0000,
+            ],
+        };
+        let kongo = Code {
+            kind: 0xC2,
+            addr: 0x801D_69B0,
+            first: 0x05,
+            words: vec![
+                0x3C80_803E,
+                0x6084_189C,
+                0x38A0_0000,
+                0x38C0_000F,
+                0x7CC9_03A6,
+                0x90A4_0000,
+                0x3884_0018,
+                0x4200_FFF8,
+                0x7C08_02A6,
+                0x0000_0000,
+            ],
+        };
+        codes.push(castle);
+        assert_eq!(
+            Rules::from_codes(&codes),
+            Err(CodeError::Partial {
+                rule: "the determinism fixes"
+            })
+        );
+
+        // With both 3.20 resets present, the ruleset resolves to CodeSet::V3_20.
+        codes.push(kongo);
+        let r320 = Rules::from_codes(&codes).expect("3.20 frozen stadium");
+        assert_eq!(r320.code_set(), CodeSet::V3_20);
+        assert!(r320.stadium_frozen());
+        assert!(r320.reset_stage_statics());
     }
 }

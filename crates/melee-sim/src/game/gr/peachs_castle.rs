@@ -234,6 +234,11 @@ fn map_id(game: &Game, gobj: GObjId) -> i32 {
 /// waving 60 degrees a tick.
 #[doc(alias = "grCastle_801CD37C")]
 pub fn on_init(r: &mut Running) {
+    if r.game.rules.reset_stage_statics() {
+        // Slippi 3.20 `Common/Initialize Stage Data/Reset Castle Wind.asm` (`801CD37C`).
+        r.game.gr.castle.step = 0.017_453_292;
+        r.game.gr.castle.gusts = 1;
+    }
     r.game.gr.castle_yakumono = super::ground::yakumono_param(r.game);
     r.game.stage_info.bits.own_entry_points = false;
     r.game.stage_info.bits.keeps_spawn_point = true;

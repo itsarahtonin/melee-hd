@@ -333,9 +333,14 @@ pub fn proc_stage(r: &mut Running, gobj: GObjId) {
 /// collision search.
 #[doc(alias = "grKongo_801D69B0")]
 pub fn init_bridge(r: &mut Running, gobj: GObjId) {
+    let reset = r.game.rules.reset_stage_statics();
     for (i, &(part, rest)) in PLANKS.iter().enumerate() {
         let j = nth_joint(r.game, gobj, part);
         let p = &mut r.game.gr.kongo.planks[i];
+        if reset {
+            // Slippi 3.20 `Common/Initialize Stage Data/Reset Kongo Log Bridge.asm` (`801D69B0`).
+            p.speed = 0.0;
+        }
         p.jobj = j;
         p.angle = rest;
         set_rotation_x(r.game, j, rest);
