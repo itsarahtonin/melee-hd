@@ -5632,10 +5632,11 @@ impl ApplicationHandler for App {
                     state: ElementState::Pressed,
                     ..
                 },
+            is_synthetic,
             ..
         } = &event
         {
-            self.canvas_click.on_key_input();
+            self.canvas_click.on_key_input(*is_synthetic);
         }
         // F11 and Alt+Enter toggle fullscreen, in Melee and with the settings open alike.
         if let WindowEvent::KeyboardInput {
@@ -5847,7 +5848,12 @@ impl ApplicationHandler for App {
                 let now = Instant::now();
                 let pressed = state == ElementState::Pressed;
                 self.cursor.on_mouse_input(pressed, now);
-                if !paneled && self.viewer.is_some() && button == winit::event::MouseButton::Left {
+                if paneled && pressed && button == winit::event::MouseButton::Left {
+                    self.canvas_click.on_bar_press();
+                } else if !paneled
+                    && self.viewer.is_some()
+                    && button == winit::event::MouseButton::Left
+                {
                     let on_bar = self.cursor.bar_hovered();
                     let bar_active = !self.args.hide_seekbar
                         && (self.cursor.bar_visible()

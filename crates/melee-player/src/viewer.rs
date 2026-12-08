@@ -1346,31 +1346,36 @@ impl Viewer {
         } else {
             crate::text::Text::ViewerPlaying.get().to_owned()
         };
-        let markers = self
-            .stats
-            .as_ref()
-            .map(|st| {
-                st.stock_losses
-                    .iter()
-                    .map(|loss| {
-                        let elapsed_frames =
-                            (i64::from(loss.frame) - i64::from(base_pos.first)).max(0);
-                        StockMarker {
-                            fraction: base_pos.frame_fraction(loss.frame),
-                            port: loss.victim_port,
-                            frame: loss.frame,
-                            percent: loss.percent,
-                            kill_move_name: loss
-                                .kill_move_id
-                                .and_then(melee_slippi::stats::move_name),
-                            self_destruct: loss.self_destruct,
-                            elapsed_secs: (elapsed_frames / TICKS_A_SECOND).min(i64::from(u32::MAX))
-                                as u32,
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let markers = if self.clip_end.is_some_and(|e| e < base_pos.first) {
+            Vec::new()
+        } else {
+            self.stats
+                .as_ref()
+                .map(|st| {
+                    st.stock_losses
+                        .iter()
+                        .filter(|loss| (base_pos.first..=base_pos.last).contains(&loss.frame))
+                        .map(|loss| {
+                            let elapsed_frames =
+                                (i64::from(loss.frame) - i64::from(base_pos.first)).max(0);
+                            StockMarker {
+                                fraction: base_pos.frame_fraction(loss.frame),
+                                port: loss.victim_port,
+                                frame: loss.frame,
+                                percent: loss.percent,
+                                kill_move_name: loss
+                                    .kill_move_id
+                                    .and_then(melee_slippi::stats::move_name),
+                                self_destruct: loss.self_destruct,
+                                elapsed_secs: (elapsed_frames / TICKS_A_SECOND)
+                                    .min(i64::from(u32::MAX))
+                                    as u32,
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         BarText {
             status,
             time: format!(
@@ -1844,10 +1849,11 @@ impl CanvasClickGuard {
         }
     }
 
-    /// Clears `suppress_next_press` when a keyboard key press arrives while focused, so focusing
-    /// via Alt+Tab and pressing a shortcut key never swallows a subsequent deliberate click.
-    pub fn on_key_input(&mut self) {
-        if self.focused {
+    /// Clears `suppress_next_press` when a non-synthetic keyboard key press arrives while focused,
+    /// so focusing via Alt+Tab and pressing a shortcut key never swallows a subsequent deliberate
+    /// click, while synthetic focus-in key-state replays (e.g. X11) never clear focus suppression.
+    pub fn on_key_input(&mut self, is_synthetic: bool) {
+        if self.focused && !is_synthetic {
             self.suppress_next_press = false;
         }
     }
@@ -1886,10 +1892,15 @@ pub struct BarInput {
     started: Option<Instant>,
 }
 
+/// Off-canvas egui point used when cancelling a held bar gesture so egui clears active widget
+/// and drag state without hovering over or firing `clicked()` on any transport button.
+const CANCEL_OFFSCREEN_POS: egui::Pos2 = egui::pos2(-10_000.0, -10_000.0);
+
 #[derive(Clone, Copy, Debug)]
 enum BarPointerEvent {
     Moved(f32, f32),
     LeftButton { x: f32, y: f32, pressed: bool },
+    CancelLeftButton,
     Gone,
 }
 
@@ -1910,8 +1921,8 @@ impl BarInput {
         }
     }
 
-    /// Records left mouse press/release. Releases always emit at `pointer_px.unwrap_or(last_px)`
-    /// so releases arriving after `CursorLeft` are never dropped.
+    /// Records left mouse press/release. Releases emit at `pointer_px.unwrap_or(last_px)` only
+    /// when a press was active on the bar, so stray or post-cancel releases never trigger widgets.
     pub fn on_left_button(&mut self, pressed: bool) {
         if pressed {
             let Some((x, y)) = self.pointer_px else {
@@ -1925,6 +1936,9 @@ impl BarInput {
                 pressed: true,
             });
         } else {
+            if !self.left_pressed {
+                return;
+            }
             self.left_pressed = false;
             let (x, y) = self.pointer_px.unwrap_or(self.last_px);
             self.events.push(BarPointerEvent::LeftButton {
@@ -1935,16 +1949,11 @@ impl BarInput {
         }
     }
 
-    /// Records the pointer leaving the window, synthesizing a primary release first if the left
-    /// button was held so egui never retains a stale drag across re-entry.
+    /// Records the pointer leaving the window, cancelling any held gesture off-canvas before
+    /// `PointerGone` so egui clears held state without activating a transport button.
     pub fn on_cursor_left(&mut self) {
         if self.left_pressed {
-            let (x, y) = self.pointer_px.unwrap_or(self.last_px);
-            self.events.push(BarPointerEvent::LeftButton {
-                x,
-                y,
-                pressed: false,
-            });
+            self.events.push(BarPointerEvent::CancelLeftButton);
             self.left_pressed = false;
         }
         self.pointer_px = None;
@@ -1952,16 +1961,12 @@ impl BarInput {
     }
 
     /// Clears queued pointer events and notifies egui that the pointer is gone (focus loss, panel
-    /// open, replay switch), synthesizing a primary release first if the left button was held.
+    /// open, replay switch), cancelling any held gesture off-canvas so egui clears held state
+    /// without activating a transport button.
     pub fn clear(&mut self) {
         self.events.clear();
         if self.left_pressed {
-            let (x, y) = self.pointer_px.unwrap_or(self.last_px);
-            self.events.push(BarPointerEvent::LeftButton {
-                x,
-                y,
-                pressed: false,
-            });
+            self.events.push(BarPointerEvent::CancelLeftButton);
             self.left_pressed = false;
         }
         self.pointer_px = None;
@@ -1974,22 +1979,32 @@ impl BarInput {
         } else {
             1.0
         };
-        let events = self
-            .events
-            .drain(..)
-            .map(|ev| match ev {
+        let mut events = Vec::with_capacity(self.events.len() + 1);
+        for ev in self.events.drain(..) {
+            match ev {
                 BarPointerEvent::Moved(x, y) => {
-                    egui::Event::PointerMoved(egui::pos2(x / ppp, y / ppp))
+                    events.push(egui::Event::PointerMoved(egui::pos2(x / ppp, y / ppp)));
                 }
-                BarPointerEvent::LeftButton { x, y, pressed } => egui::Event::PointerButton {
-                    pos: egui::pos2(x / ppp, y / ppp),
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-                BarPointerEvent::Gone => egui::Event::PointerGone,
-            })
-            .collect();
+                BarPointerEvent::LeftButton { x, y, pressed } => {
+                    events.push(egui::Event::PointerButton {
+                        pos: egui::pos2(x / ppp, y / ppp),
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                BarPointerEvent::CancelLeftButton => {
+                    events.push(egui::Event::PointerMoved(CANCEL_OFFSCREEN_POS));
+                    events.push(egui::Event::PointerButton {
+                        pos: CANCEL_OFFSCREEN_POS,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                BarPointerEvent::Gone => events.push(egui::Event::PointerGone),
+            }
+        }
         let started = *self.started.get_or_insert(now);
         (events, now.saturating_duration_since(started).as_secs_f64())
     }
@@ -2273,16 +2288,44 @@ fn bar_ui(
                             egui::vec2(width, 18.0),
                             egui::Sense::click_and_drag(),
                         );
-                        let pointer_pos = ui.input(|i| i.pointer.latest_pos());
-                        let pointer_x =
-                            pointer_pos.map(|pos| pos.x.clamp(hit_rect.left(), hit_rect.right()));
-                        let pointer_tick = pointer_x.map(|x| {
+                        let (pointer_pos, press_pos, release_pos, primary_down, primary_pressed) =
+                            ui.input(|i| {
+                                let mut press_pos = None;
+                                let mut release_pos = None;
+                                for ev in &i.events {
+                                    if let egui::Event::PointerButton {
+                                        pos,
+                                        button: egui::PointerButton::Primary,
+                                        pressed,
+                                        ..
+                                    } = *ev
+                                    {
+                                        if pressed {
+                                            press_pos = Some(pos);
+                                        } else if pos != CANCEL_OFFSCREEN_POS {
+                                            release_pos = Some(pos);
+                                        }
+                                    }
+                                }
+                                (
+                                    i.pointer.latest_pos(),
+                                    press_pos,
+                                    release_pos,
+                                    i.pointer.primary_down(),
+                                    i.pointer.primary_pressed(),
+                                )
+                            });
+                        let tick_for_pos = |pos: egui::Pos2| {
+                            let x = pos.x.clamp(hit_rect.left(), hit_rect.right());
                             let frac =
                                 ((x - hit_rect.left()) / hit_rect.width().max(1.0)).clamp(0.0, 1.0);
                             tick_at_fraction(text.position.end, frac)
-                        });
-                        let (primary_down, primary_pressed) =
-                            ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_pressed()));
+                        };
+                        let pointer_x =
+                            pointer_pos.map(|pos| pos.x.clamp(hit_rect.left(), hit_rect.right()));
+                        let pointer_tick = pointer_pos.map(tick_for_pos);
+                        let press_tick = press_pos.map(tick_for_pos);
+                        let release_tick = release_pos.map(tick_for_pos);
                         if !primary_down || primary_pressed {
                             scrub.note_pointer_up();
                         }
@@ -2291,14 +2334,24 @@ fn bar_ui(
                             && primary_pressed
                             && (track_resp.is_pointer_button_down_on()
                                 || track_resp.drag_started_by(egui::PointerButton::Primary));
+                        let drag_releasing = track_resp
+                            .drag_stopped_by(egui::PointerButton::Primary)
+                            || !primary_down;
 
                         if !scrub.is_dragging() && fresh_press_on_track {
-                            if let Some(tick) = pointer_tick
+                            if let Some(tick) = press_tick.or(pointer_tick)
                                 && let Some(seek_tick) = scrub.on_press(tick, now)
                             {
                                 control = Some(Control::SeekTo(seek_tick));
                             }
+                            if !drag_releasing
+                                && let Some(tick) = pointer_tick
+                                && press_tick != Some(tick)
+                            {
+                                scrub.on_drag(tick, now);
+                            }
                         } else if scrub.is_dragging()
+                            && !drag_releasing
                             && (track_resp.dragged_by(egui::PointerButton::Primary)
                                 || track_resp.is_pointer_button_down_on())
                             && let Some(tick) = pointer_tick
@@ -2306,11 +2359,8 @@ fn bar_ui(
                             scrub.on_drag(tick, now);
                         }
 
-                        if scrub.is_dragging()
-                            && (track_resp.drag_stopped_by(egui::PointerButton::Primary)
-                                || !primary_down)
-                        {
-                            if let Some(tick) = pointer_tick {
+                        if scrub.is_dragging() && drag_releasing {
+                            if let Some(tick) = release_tick {
                                 scrub.on_drag(tick, now);
                             }
                             if let Some(seek_tick) = scrub.on_release() {
@@ -2318,7 +2368,7 @@ fn bar_ui(
                             }
                         } else if !scrub.is_dragging()
                             && track_resp.clicked_by(egui::PointerButton::Primary)
-                            && let Some(tick) = pointer_tick
+                            && let Some(tick) = release_tick.or(press_tick).or(pointer_tick)
                         {
                             // Single fast click whose press and release landed in the same frame.
                             if let Some(seek_tick) = scrub.on_press(tick, now) {
@@ -3446,12 +3496,12 @@ mod tests {
             "deliberate second click after absorbed focus click must toggle"
         );
 
-        // Case 3: Alt+Tab in (Focused(true)) followed by a keyboard press clears suppression so
-        // the next deliberate click toggles pause immediately.
+        // Case 3: Alt+Tab in (Focused(true)) followed by a real keyboard press clears suppression
+        // so the next deliberate click toggles pause immediately.
         g.on_focus(false);
-        g.on_key_input(); // ignored while unfocused
+        g.on_key_input(false); // ignored while unfocused
         g.on_focus(true);
-        g.on_key_input();
+        g.on_key_input(false);
         assert!(
             g.on_left_press(true, false),
             "click after Alt+Tab + key press must toggle pause"
@@ -3462,6 +3512,35 @@ mod tests {
         g.on_focus(true);
         g.on_bar_press();
         assert!(g.on_left_press(true, false));
+    }
+
+    #[test]
+    fn canvas_click_guard_ignores_synthetic_key_press_after_focus_gain() {
+        let mut g = CanvasClickGuard::new(false);
+        // Exact X11 focus-in sequence: unfocused -> Focused(true) -> synthetic key press
+        // (is_synthetic = true) -> activating left mouse press (must still be suppressed!) ->
+        // real key press (is_synthetic = false) -> deliberate left mouse press (allowed!).
+        g.on_focus(true);
+        g.on_key_input(true);
+        assert!(
+            !g.on_left_press(true, false),
+            "synthetic key press on focus gain must not clear focus-click suppression"
+        );
+        g.on_key_input(false);
+        assert!(
+            g.on_left_press(true, false),
+            "deliberate click after real key press must toggle pause"
+        );
+
+        // Also verify a real key press clears suppression directly without a prior absorbed click.
+        g.on_focus(false);
+        g.on_focus(true);
+        g.on_key_input(true);
+        g.on_key_input(false);
+        assert!(
+            g.on_left_press(true, false),
+            "real key press after synthetic key press must clear suppression"
+        );
     }
 
     #[test]
@@ -3892,5 +3971,253 @@ mod tests {
                 "stationary hover over {name} must settle to idle without busy-spinning"
             );
         }
+    }
+
+    #[test]
+    fn bar_cancel_on_cursor_left_or_focus_loss_never_clicks_transport_button() {
+        let ctx = crate::ui::context();
+        let text = BarText {
+            status: "Paused".into(),
+            time: "0:05 (frame 177) / 0:20".into(),
+            progress: 0.25,
+            meter: None,
+            markers: Vec::new(),
+            position: Position {
+                tick: 300,
+                frame: 177,
+                offset: 124,
+                end: 1200,
+                first: -123,
+                last: 1076,
+            },
+            paused: true,
+            speed: Speed::Normal,
+            has_panel: true,
+        };
+        let mut scrub = ScrubState::default();
+        let mut bar_input = BarInput::default();
+        let t0 = Instant::now();
+        let paint = |bar_input: &mut BarInput, scrub: &mut ScrubState, ms: u64| {
+            let now = t0 + Duration::from_millis(ms);
+            let (mut inp, ppp) = crate::present::overlay_input(&ctx, 1920, 1080, 1.0);
+            let (events, secs) = bar_input.drain_for_egui(ppp, now);
+            inp.events = events;
+            inp.time = Some(secs);
+            bar_ui(&ctx, inp, &text, scrub, now)
+        };
+
+        let _ = paint(&mut bar_input, &mut scrub, 0);
+        let (area, _, out) = paint(&mut bar_input, &mut scrub, 16);
+        let ppp = out.pixels_per_point;
+        let btn_y = (area.bottom() - 8.0 - 11.0) * ppp;
+        let pp_x = (area.left() + 12.0 + 14.0) * ppp;
+
+        // Case 1: Press Play/Pause -> paint -> CursorLeft -> paint must NOT emit PlayPause.
+        bar_input.on_cursor_moved(pp_x, btn_y);
+        bar_input.on_left_button(true);
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 32);
+        assert_eq!(ctrl, None);
+        bar_input.on_cursor_left();
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 48);
+        assert_eq!(
+            ctrl, None,
+            "on_cursor_left while holding Play/Pause must not trigger PlayPause"
+        );
+        // Late OS release after CursorLeft must also do nothing.
+        bar_input.on_left_button(false);
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 64);
+        assert_eq!(ctrl, None);
+
+        // Case 2: Press Play/Pause -> paint -> focus loss (clear) -> paint must NOT emit PlayPause.
+        bar_input.on_cursor_moved(pp_x, btn_y);
+        bar_input.on_left_button(true);
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 80);
+        assert_eq!(ctrl, None);
+        bar_input.clear();
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 96);
+        assert_eq!(
+            ctrl, None,
+            "clear() on focus loss while holding Play/Pause must not trigger PlayPause"
+        );
+
+        // Subsequent fresh press & release on Play/Pause works normally.
+        bar_input.on_cursor_moved(pp_x, btn_y);
+        bar_input.on_left_button(true);
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 112);
+        assert_eq!(ctrl, None);
+        bar_input.on_left_button(false);
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 128);
+        assert_eq!(
+            ctrl,
+            Some(Control::PlayPause),
+            "fresh Play/Pause click after cancellation must work normally"
+        );
+    }
+
+    #[test]
+    fn scrub_commit_uses_release_coordinates_not_later_move_in_same_batch() {
+        let ctx = crate::ui::context();
+        let text = BarText {
+            status: "Paused".into(),
+            time: "0:05 (frame 177) / 0:20".into(),
+            progress: 0.25,
+            meter: None,
+            markers: Vec::new(),
+            position: Position {
+                tick: 300,
+                frame: 177,
+                offset: 124,
+                end: 1200,
+                first: -123,
+                last: 1076,
+            },
+            paused: true,
+            speed: Speed::Normal,
+            has_panel: true,
+        };
+        let mut scrub = ScrubState::default();
+        let mut bar_input = BarInput::default();
+        let t0 = Instant::now();
+        let paint = |bar_input: &mut BarInput, scrub: &mut ScrubState, ms: u64| {
+            let now = t0 + Duration::from_millis(ms);
+            let (mut inp, ppp) = crate::present::overlay_input(&ctx, 1920, 1080, 1.0);
+            let (events, secs) = bar_input.drain_for_egui(ppp, now);
+            inp.events = events;
+            inp.time = Some(secs);
+            bar_ui(&ctx, inp, &text, scrub, now)
+        };
+
+        let _ = paint(&mut bar_input, &mut scrub, 0);
+        let (area, _, out) = paint(&mut bar_input, &mut scrub, 16);
+        let ppp = out.pixels_per_point;
+        let track_left = area.left() + 12.0;
+        let track_width = area.width() - 24.0;
+        let track_y = (area.top() + 8.0 + 9.0) * ppp;
+        let start_x = (track_left + track_width * 0.20) * ppp;
+        let pos_a_x = (track_left + track_width * 0.45) * ppp;
+        let pos_b_x = (track_left + track_width * 0.90) * ppp;
+        let tick_b = tick_at_fraction(text.position.end, 0.90);
+
+        // Baseline: single press+release at A measures the exact tick `hit_rect` maps A to.
+        bar_input.on_cursor_moved(pos_a_x, track_y);
+        bar_input.on_left_button(true);
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 24);
+        let Some(Control::SeekTo(exact_a)) = ctrl else {
+            panic!("expected SeekTo at A, got {ctrl:?}");
+        };
+        assert!((535..=545).contains(&exact_a), "exact_a={exact_a}");
+        bar_input.on_left_button(false);
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 28);
+        assert_eq!(ctrl, None);
+
+        // Press at 20% -> paint, then drag to A (45%) + release at A + move to B (90%) all in
+        // the same frame before paint: commit must target exact_a, NOT B.
+        bar_input.on_cursor_moved(start_x, track_y);
+        bar_input.on_left_button(true);
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 32);
+        assert!(matches!(ctrl, Some(Control::SeekTo(_))));
+        assert!(scrub.is_dragging());
+
+        bar_input.on_cursor_moved(pos_a_x, track_y);
+        bar_input.on_left_button(false);
+        bar_input.on_cursor_moved(pos_b_x, track_y);
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 48);
+        assert_eq!(
+            ctrl,
+            Some(Control::SeekTo(exact_a)),
+            "scrub commit must use release coordinate A ({exact_a}), not subsequent move B ({tick_b})"
+        );
+        assert!(!scrub.is_dragging());
+
+        // Also test press(A) -> paint -> release(A) -> move(B) in the same batch: release at A
+        // already matches the pressed tick, so no bogus SeekTo(B) may fire.
+        bar_input.on_cursor_moved(pos_a_x, track_y);
+        bar_input.on_left_button(true);
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 64);
+        assert_eq!(ctrl, Some(Control::SeekTo(exact_a)));
+        bar_input.on_left_button(false);
+        bar_input.on_cursor_moved(pos_b_x, track_y);
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 80);
+        assert_eq!(
+            ctrl, None,
+            "releasing at press coordinate A followed by move(B) must not jump to B"
+        );
+        assert!(!scrub.is_dragging());
+    }
+
+    #[test]
+    fn clipped_replay_filters_stock_markers_to_seekable_interval() {
+        let s = dummy_session(bench_replay("fox-fox-fd.slp"), None);
+        let mut v = Viewer::new(&s).expect("viewer");
+
+        // Replace stats stock losses with known frames before, inside, and past the clipped range.
+        let mut stats = (*v.stats.clone().expect("match stats")).clone();
+        stats.stock_losses = vec![
+            melee_slippi::stats::StockLoss {
+                frame: 50,
+                victim_port: 0,
+                killer_port: Some(1),
+                stocks_left: 3,
+                percent: 90.0,
+                kill_move_id: Some(14),
+                self_destruct: false,
+            },
+            melee_slippi::stats::StockLoss {
+                frame: 200,
+                victim_port: 1,
+                killer_port: Some(0),
+                stocks_left: 3,
+                percent: 110.0,
+                kill_move_id: Some(11),
+                self_destruct: false,
+            },
+            melee_slippi::stats::StockLoss {
+                frame: 400,
+                victim_port: 0,
+                killer_port: Some(1),
+                stocks_left: 2,
+                percent: 120.0,
+                kill_move_id: Some(15),
+                self_destruct: false,
+            },
+            melee_slippi::stats::StockLoss {
+                frame: 800,
+                victim_port: 1,
+                killer_port: Some(0),
+                stocks_left: 2,
+                percent: 130.0,
+                kill_move_id: Some(16),
+                self_destruct: false,
+            },
+        ];
+        v.stats = Some(std::sync::Arc::new(stats));
+
+        // Clip seekable interval to [100, 500].
+        v.first = 100;
+        v.last = 500;
+        v.clip_end = Some(500);
+        v.offset = 1 - i64::from(v.first);
+
+        let bar = v.bar_text(1);
+        let frames: Vec<i32> = bar.markers.iter().map(|m| m.frame).collect();
+        assert_eq!(
+            frames,
+            vec![200, 400],
+            "markers outside [first, last] must be excluded"
+        );
+        let pos = v.position(1);
+        for m in &bar.markers {
+            assert!(
+                (m.fraction - pos.frame_fraction(m.frame)).abs() < 1e-6,
+                "in-range marker at frame {} must keep exact fraction",
+                m.frame
+            );
+        }
+        // Full-match stats remain untouched for the Replays/Stats panel.
+        assert_eq!(v.stats.as_ref().unwrap().stock_losses.len(), 4);
+
+        // Degenerate clip ending before `first` emits zero markers.
+        v.clip_end = Some(50);
+        assert!(v.bar_text(1).markers.is_empty());
     }
 }

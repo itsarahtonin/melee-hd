@@ -175,6 +175,27 @@ pub struct MatchStats {
     pub combos: Vec<Combo>,
 }
 
+/// Upper frame bound for processing frames during [`MatchStats::from_replay`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameBound {
+    /// Finished replay or legacy replay without Slippi 3.7+ bookend finalization.
+    Unbounded,
+    /// Unfinished replay with bookend finalization up through the latest finalized frame.
+    UpTo(i32),
+    /// Unfinished replay declaring bookend finalization before any `FRAME_BOOKEND` has arrived.
+    NoneYet,
+}
+
+impl FrameBound {
+    fn allows(self, frame: i32) -> bool {
+        match self {
+            Self::Unbounded => true,
+            Self::UpTo(fin) => frame <= fin,
+            Self::NoneYet => false,
+        }
+    }
+}
+
 impl MatchStats {
     /// Computes full match statistics directly from a parsed [`Replay`]. Works identically on
     /// [`Replay::parse`], [`Replay::parse_playback`], and [`crate::replay::LiveParser`].
@@ -188,10 +209,18 @@ impl MatchStats {
             .copied()
             .unwrap_or(GAME_FIRST_FRAME);
         // For unfinished replays with Slippi 3.7+ bookend finalization, stop at the latest
-        // finalized frame so provisional rollback frames never leak into stats.
-        let max_frame = (!replay.game_ended)
-            .then_some(replay.latest_finalized_frame)
-            .flatten();
+        // finalized frame so provisional rollback frames never leak into stats. Before the first
+        // `FRAME_BOOKEND` arrives (`latest_finalized_frame == None`), zero frames are finalized;
+        // finished replays and legacy replays without bookend finalization remain unbounded.
+        let frame_bound = if replay.game_ended {
+            FrameBound::Unbounded
+        } else if let Some(fin) = replay.latest_finalized_frame {
+            FrameBound::UpTo(fin)
+        } else if replay.has_bookend_finalization {
+            FrameBound::NoneYet
+        } else {
+            FrameBound::Unbounded
+        };
 
         let rules = summarize_rules(replay);
         let lras_initiator = replay.lras_initiator;
@@ -268,7 +297,7 @@ impl MatchStats {
         let mut damage_taken = [0.0f64; 4];
         let mut ffa_damage_done = [0.0f64; 4];
         let mut ffa_kills = [0u32; 4];
-        let mut ffa_last_hit: [Option<(u8, u8)>; 4] = [None; 4];
+        let mut ffa_last_hit: [Option<(u8, Option<u8>)>; 4] = [None; 4];
         let mut ffa_last_hit_on_death: HashMap<(i32, u8), (Option<u8>, Option<u8>)> =
             HashMap::new();
         let mut last_processed_frame: Option<i32> = None;
@@ -278,7 +307,7 @@ impl MatchStats {
             // matching `@slippi/slippi-js`'s `Stats.process()`, stopping at the finalization
             // boundary on unfinished replays or at the first missing/incomplete frame.
             let mut idx = first_frame;
-            while max_frame.is_none_or(|fin| idx <= fin) {
+            while frame_bound.allows(idx) {
                 let Some(frame) = replay.frames.get(&idx) else {
                     break;
                 };
@@ -315,7 +344,7 @@ impl MatchStats {
         } else {
             // Non-singles (1P / 3P / 4P): still compute inputs, stocks, actions, damage, and KOs.
             for (&idx, frame) in &replay.frames {
-                if max_frame.is_some_and(|fin| idx > fin) {
+                if !frame_bound.allows(idx) {
                     break;
                 }
                 if !active_ports.iter().any(|&p| frame.post[p].is_some()) {
@@ -354,22 +383,16 @@ impl MatchStats {
                                 && (took_damage || entered_hit)
                                 && let Some(att) = cur_att
                             {
-                                let hit_move = frame.post[usize::from(att)]
+                                let observed_move = frame.post[usize::from(att)]
                                     .map(|kp| kp.last_attack_landed)
                                     .filter(|&m| m != 0);
-                                if let Some(m) = hit_move {
-                                    ffa_last_hit[port] = Some((att, m));
-                                } else if ffa_last_hit[port]
-                                    .is_some_and(|(old_att, _)| old_att != att)
-                                {
-                                    ffa_last_hit[port] = None;
-                                }
+                                ffa_last_hit[port] = Some((att, observed_move));
                             }
                             if cur.stocks < prev.stocks {
                                 let kill_move = cur_att.and_then(|k| {
                                     ffa_last_hit[port]
                                         .filter(|&(att, _)| att == k)
-                                        .map(|(_, m)| m)
+                                        .and_then(|(_, m)| m)
                                 });
                                 if let Some(k) = cur_att {
                                     ffa_kills[usize::from(k)] += 1;
@@ -383,11 +406,11 @@ impl MatchStats {
                             && (common::is_damaged(cur.action_state_id)
                                 || common::is_grabbed(cur.action_state_id)
                                 || common::is_command_grabbed(cur.action_state_id))
-                            && let Some(m) = frame.post[usize::from(att)]
-                                .map(|kp| kp.last_attack_landed)
-                                .filter(|&m| m != 0)
                         {
-                            ffa_last_hit[port] = Some((att, m));
+                            let observed_move = frame.post[usize::from(att)]
+                                .map(|kp| kp.last_attack_landed)
+                                .filter(|&m| m != 0);
+                            ffa_last_hit[port] = Some((att, observed_move));
                         }
                         if let Some(ps) = &mut players_by_port[port] {
                             ps.end_stocks = cur.stocks;
@@ -1668,5 +1691,260 @@ mod tests {
         assert_eq!(loss.kill_move_id, Some(14));
         assert_eq!(move_name(loss.kill_move_id.unwrap()), Some("Forward Air"));
         assert!(!loss.self_destruct);
+    }
+
+    #[test]
+    fn live_bookend_replay_counts_zero_frames_before_first_bookend_then_counts_on_arrival() {
+        let idle = |stocks: u8| PostFrame {
+            internal_char_id: 0x01,
+            action_state_id: 0x0E,
+            stocks,
+            ..Default::default()
+        };
+        let mut r = Replay {
+            version: [3, 20, 0, 0],
+            header: make_header(&[(0, 2, 4), (1, 9, 4)]),
+            game_ended: false,
+            raw_live: true,
+            has_bookend_finalization: true,
+            latest_finalized_frame: None,
+            ..Default::default()
+        };
+        // Provisional frames 0..=3 with a roll action on P0 and a stock loss on P1 at frame 2,
+        // before any `FRAME_BOOKEND` event has arrived.
+        r.frames.insert(
+            0,
+            Frame {
+                players: [
+                    Some(PlayerFrame::default()),
+                    Some(PlayerFrame::default()),
+                    None,
+                    None,
+                ],
+                post: [Some(idle(4)), Some(idle(4)), None, None],
+                complete: true,
+                ..Default::default()
+            },
+        );
+        r.frames.insert(
+            1,
+            Frame {
+                players: [
+                    Some(PlayerFrame::default()),
+                    Some(PlayerFrame::default()),
+                    None,
+                    None,
+                ],
+                post: [
+                    Some(PostFrame {
+                        internal_char_id: 0x01,
+                        action_state_id: state::ROLL_FORWARD,
+                        last_attack_landed: 11,
+                        stocks: 4,
+                        ..Default::default()
+                    }),
+                    Some(PostFrame {
+                        internal_char_id: 0x01,
+                        action_state_id: state::DAMAGE_START,
+                        percent: 85.0,
+                        stocks: 4,
+                        ..Default::default()
+                    }),
+                    None,
+                    None,
+                ],
+                complete: true,
+                ..Default::default()
+            },
+        );
+        r.frames.insert(
+            2,
+            Frame {
+                players: [
+                    Some(PlayerFrame::default()),
+                    Some(PlayerFrame::default()),
+                    None,
+                    None,
+                ],
+                post: [
+                    Some(idle(4)),
+                    Some(PostFrame {
+                        internal_char_id: 0x01,
+                        action_state_id: 0x07,
+                        stocks: 3,
+                        ..Default::default()
+                    }),
+                    None,
+                    None,
+                ],
+                complete: true,
+                ..Default::default()
+            },
+        );
+        r.frames.insert(
+            3,
+            Frame {
+                players: [
+                    Some(PlayerFrame::default()),
+                    Some(PlayerFrame::default()),
+                    None,
+                    None,
+                ],
+                post: [
+                    Some(PostFrame {
+                        internal_char_id: 0x01,
+                        action_state_id: state::ROLL_BACKWARD,
+                        stocks: 4,
+                        ..Default::default()
+                    }),
+                    Some(idle(3)),
+                    None,
+                    None,
+                ],
+                complete: true,
+                ..Default::default()
+            },
+        );
+
+        // Before the first FRAME_BOOKEND arrives, zero provisional frames are counted.
+        let before_bookend = MatchStats::from_replay(&r);
+        assert_eq!(before_bookend.playable_frames, 0);
+        assert!(before_bookend.stocks.is_empty());
+        assert!(before_bookend.stock_losses.is_empty());
+        assert_eq!(before_bookend.players[0].actions.roll_count, 0);
+        assert_eq!(before_bookend.players[0].kills, 0);
+        assert_eq!(before_bookend.players[1].deaths, 0);
+
+        // Once the first FRAME_BOOKEND finalizes frame 2, frames 0..=2 count while frame 3 stays
+        // excluded as provisional.
+        r.latest_finalized_frame = Some(2);
+        let after_first_bookend = MatchStats::from_replay(&r);
+        assert_eq!(after_first_bookend.last_frame, 2);
+        assert_eq!(after_first_bookend.stock_losses.len(), 1);
+        assert_eq!(after_first_bookend.players[0].actions.roll_count, 1);
+        assert_eq!(after_first_bookend.players[0].kills, 1);
+        assert_eq!(after_first_bookend.players[1].deaths, 1);
+
+        // Legacy unfinished replay without bookend finalization remains unbounded.
+        r.has_bookend_finalization = false;
+        r.latest_finalized_frame = None;
+        let legacy = MatchStats::from_replay(&r);
+        assert_eq!(legacy.last_frame, 3);
+        assert_eq!(legacy.stock_losses.len(), 1);
+        assert_eq!(legacy.players[0].actions.roll_count, 2);
+    }
+
+    #[test]
+    fn multiplayer_new_hit_without_move_id_clears_stale_cached_move() {
+        let post = |anim: u16, pct: f32, attack: u8, hit_by: u8, stocks: u8| PostFrame {
+            internal_char_id: 0x00,
+            action_state_id: anim,
+            percent: pct,
+            last_attack_landed: attack,
+            last_hit_by: hit_by,
+            stocks,
+            ..Default::default()
+        };
+
+        // Case 1: P0 hits P1 with Knee (move 14), then hits P1 again on a frame where P0's
+        // post-frame is missing, and P1 loses a stock -> kill_move_id must be None, not Knee.
+        let mut r_missing_post = Replay {
+            version: [3, 20, 0, 0],
+            header: make_header(&[(0, 0, 4), (1, 2, 4), (2, 9, 4)]),
+            game_ended: true,
+            ..Default::default()
+        };
+        r_missing_post.frames.insert(
+            0,
+            Frame {
+                post: [
+                    Some(post(0x0E, 0.0, 0, 6, 4)),
+                    Some(post(0x0E, 0.0, 0, 6, 4)),
+                    Some(post(0x0E, 0.0, 0, 6, 4)),
+                    None,
+                ],
+                complete: true,
+                ..Default::default()
+            },
+        );
+        // Frame 1: P0 hits P1 with Knee (move 14).
+        r_missing_post.frames.insert(
+            1,
+            Frame {
+                post: [
+                    Some(post(0x0E, 0.0, 14, 6, 4)),
+                    Some(post(state::DAMAGE_START, 18.0, 0, 0, 4)),
+                    Some(post(0x0E, 0.0, 0, 6, 4)),
+                    None,
+                ],
+                complete: true,
+                ..Default::default()
+            },
+        );
+        // Frame 2: P1 recovers.
+        r_missing_post.frames.insert(
+            2,
+            Frame {
+                post: [
+                    Some(post(0x0E, 0.0, 14, 6, 4)),
+                    Some(post(0x0E, 18.0, 0, 0, 4)),
+                    Some(post(0x0E, 0.0, 0, 6, 4)),
+                    None,
+                ],
+                complete: true,
+                ..Default::default()
+            },
+        );
+        // Frame 3: P0 hits P1 again (damage increases & enters hitstun), but P0's post-frame is missing.
+        r_missing_post.frames.insert(
+            3,
+            Frame {
+                post: [
+                    None,
+                    Some(post(state::DAMAGE_START, 32.0, 0, 0, 4)),
+                    Some(post(0x0E, 0.0, 0, 6, 4)),
+                    None,
+                ],
+                complete: true,
+                ..Default::default()
+            },
+        );
+        // Frame 4: P1 loses a stock credited to P0.
+        r_missing_post.frames.insert(
+            4,
+            Frame {
+                post: [
+                    Some(post(0x0E, 0.0, 14, 6, 4)),
+                    Some(post(0x02, 0.0, 0, 0, 3)),
+                    Some(post(0x0E, 0.0, 0, 6, 4)),
+                    None,
+                ],
+                complete: true,
+                ..Default::default()
+            },
+        );
+
+        let stats_missing = MatchStats::from_replay(&r_missing_post);
+        assert_eq!(stats_missing.stock_losses.len(), 1);
+        let loss_missing = stats_missing.stock_losses[0];
+        assert_eq!(loss_missing.victim_port, 1);
+        assert_eq!(loss_missing.killer_port, Some(0));
+        assert_eq!(
+            loss_missing.kill_move_id, None,
+            "missing attacker post-frame on newer hit must clear stale Knee"
+        );
+        assert!(!loss_missing.self_destruct);
+
+        // Case 2: Same sequence where P0's post-frame is present on the second hit with
+        // `last_attack_landed == 0` -> kill_move_id must also be None.
+        let mut r_zero_attack = r_missing_post;
+        r_zero_attack.frames.get_mut(&3).unwrap().post[0] = Some(post(0x0E, 0.0, 0, 6, 4));
+        let stats_zero = MatchStats::from_replay(&r_zero_attack);
+        assert_eq!(stats_zero.stock_losses.len(), 1);
+        assert_eq!(stats_zero.stock_losses[0].killer_port, Some(0));
+        assert_eq!(
+            stats_zero.stock_losses[0].kill_move_id, None,
+            "unknown move ID (0) on newer hit must clear stale Knee"
+        );
     }
 }
