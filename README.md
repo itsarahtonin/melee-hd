@@ -1,95 +1,101 @@
 # melee-hd
 
-melee-hd is a native Rust rewrite of Super Smash Bros. Melee NTSC 1.02 (GALE01 revision 2), with a game simulation checked bit for bit, tick by tick, against ssbm-rs, real Slippi replays and recorded play sessions.
+melee-hd is a native Rust rewrite of Super Smash Bros. Melee NTSC 1.02 (`GALE01` revision 2) for Windows, macOS (Apple Silicon), and Linux, with a simulation verified bit for bit, tick by tick against [ssbm-rs](https://github.com/itsarahtonin/ssbm-rs), real Slippi replays, and recorded play sessions.
 
-It's a personal project, and the next stage of [ssbm-rs](https://github.com/itsarahtonin/ssbm-rs). ssbm-rs is a faithful port: it keeps the GameCube's memory layout and checks its Rust functions call by call against the original machine code. melee-hd starts over from the [Melee decompilation](https://github.com/doldecomp/melee) and ssbm-rs, rewrites the game into plain Rust data structures, and uses ssbm-rs (at its [`melee-hd-base`](https://github.com/itsarahtonin/ssbm-rs/releases/tag/melee-hd-base) tag) as the reference it is checked against. No ssbm-rs code runs in the player.
+It is built with two goals:
 
-melee-hd plays the whole game on Windows and Linux, from your own disc: it boots straight into Melee as a console does, with your memory card's save, and every menu and mode works, VS with the whole cast on all 29 stages, items and computer players included, and the single-player modes (Classic, Adventure, All-Star, Event Match, Target Test, the Home-Run Contest, Multi-Man Melee and Training). Esc opens melee-hd's own settings over the game.
+1. **A clean, verified, documented foundation.** Everything in the workspace — from the isolated `melee-sim` engine to the renderer (`melee-render`/`melee-gpu`), audio (`melee-audio`), input/Phob/box (`melee-input`/`melee-phob`), and Slippi (`melee-slippi`) crates and player shell — is structured so downstream projects (netplay, training packs, mods, research) can cleanly build on it, whether by depending on its crates or forking a low-churn base that is easy to keep up to date. To preserve that foundation, this repository draws a clear boundary around gameplay scope: faithful NTSC 1.02 Melee (Vanilla and Slippi rulesets), without gameplay mods, custom modes, or Slippi matchmaking.
+2. **A polished standalone player and Slippi replay viewer.** Out of the box, it boots the full game from your own disc image, renders natively at high refresh rates (120 / 144 / 240+ Hz) with low input/audio latency, and serves as a fast, interactive `.slp`/`.slpz` replay viewer with full match stats.
 
-## How it differs
+No game data is included; all models, textures, sounds, and music are read from your own disc image when you play.
 
-Several native Melee ports exist, each taking its own approach, and you may well want one of them instead: [melee-pc](https://github.com/999sian/melee-pc), [YAMPP](https://github.com/sonsegajp/YAMPP) and [melee-unlocked](https://github.com/Hero88go/melee-unlocked) build on the decompilation's C source, and [nikhilunni/melee](https://github.com/nikhilunni/melee) is another Rust port. melee-hd takes a different approach.
+## Download and play
 
-What it's built around:
+Grab the latest build from [Releases](https://github.com/itsarahtonin/melee-hd/releases). You need your own disc image of **Super Smash Bros. Melee NTSC 1.02** (game ID `GALE01`, revision 2) in **ISO, RVZ, CISO, GCZ, or NKit** format; other revisions are refused.
 
-- **Checked against a reference.** After every engine tick of whole matches and whole play sessions from power-on, the simulation's state is compared with ssbm-rs's, floats by bit pattern. A difference is a bug, or a known divergence listed and explained.
-- **Plain-data state.** The original C is rewritten rather than compiled, into state made of arenas and index handles with no references, closures or trait objects. A rollback snapshot is a `clone`, and a restore and the ticks replayed after it allocate nothing.
-- **A separate simulation crate.** `melee-sim` steps the game from its state and the controllers alone, with no rendering, audio output, clocks or disc timing inside a tick. The player and the checking tools are frontends to it.
-- **A low-latency player.** It reads the controllers just before each tick, starts each tick just in time for the refresh that shows it, and draws frames at your display's own rate, whatever it is, by predicting the next tick, which adds no latency.
+- **Windows:** Download `melee-hd.exe` and double-click it. Windows may warn about an unknown publisher while code signing is pending; choose *More info* → *Run anyway*.
+- **macOS (Apple Silicon):** Download `melee-hd-macos-arm64.zip`, unpack it, and open `melee-hd.app` (requires macOS 13 or newer on Apple Silicon). Because the app is ad-hoc signed rather than notarized, allow it on first launch via *System Settings → Privacy & Security → Open Anyway* (macOS 15+) or *Control-click → Open* (macOS 14).
+- **Linux:** Download `melee-hd-linux-x86_64.tar.gz`, unpack it, and run `melee-hd` in its folder. Requires a 64-bit distribution from 2022 or newer (Ubuntu 22.04+, glibc 2.35+), Vulkan or OpenGL 4.3 graphics drivers, and `zenity` for file dialogs.
 
-The trade-off is that it's a slow work in progress, all the slower for being helmed by a solo developer working within hobbyist LLM usage limits.
+On first launch, melee-hd asks for your disc image, remembers it, and boots straight into Melee. Press **Esc** at any time (or the controller shortcut) to open melee-hd's settings overlay over the game; press **Esc** again to return.
 
-Like ssbm-rs, it contains no game data: the game's models, textures, sounds and music come from your own disc image when you play.
+## Highlights
 
-## Status
+- **High-frame-rate rendering (120 / 144 / 240+ Hz):** Renders smoothly at your display's native refresh rate while keeping Melee's simulation strictly at 60 Hz — using **Extrapolate** (predicts the next tick on a clean state copy for high-refresh motion with zero added input latency), **Interpolate** (blends between ticks for smooth visuals), or **Off** (classic 60 Hz presentation).
+- **Interactive Slippi replay viewer and match stats:** Supports both Vanilla Melee and the Slippi ruleset (including Slippi 3.20 and Frozen Pokémon Stadium 3.19+), records VS matches to `.slp` or compressed `.slpz`, and opens `.slp`/`.slpz` files directly by double-click, drag-and-drop, or the Replays tab. Playback includes an interactive video-player seek bar with KO stock-loss markers and hover tooltips, optional *Click video to pause*, frame-stepping, speed control, and full `@slippi/slippi-js`-compatible match stats (**Overall**, **Kills**, and **Openings & Conversions**) with clickable timestamps.
+- **The complete game:** Boots from power-on through the memory card scene, opening movie, title screen, and every menu; plays all VS modes (Melee, Special Melee, Tournament, Camera Mode, etc.) across all 29 stages with items and CPUs, plus every single-player mode (Classic, Adventure, All-Star with intros, bosses, bonus stages, endings and staff roll, all 51 Event Matches, Target Test, Home-Run Contest, all six Multi-Man Melee modes, and Training) with trophies, records, and unlocks saved to a Dolphin-compatible memory card file.
+- **Low latency across input, pacing, and audio:** Polls controllers just before each tick, starts each tick just in time for the display refresh (including per-monitor DXGI VBlank pacing on Windows Vulkan and opt-in NVIDIA Reflex on Windows DX12), and mixes audio sample-exact with low-latency push-woken WASAPI and opt-in ASIO output on Windows (plus optional *Early sound effects* to start SFX up to 5 ms sooner). Minimum latency is the default; an optional added-delay setting is available for CRT-like timing.
+- **Visuals and disc speed:** Arbitrary resolution scaling, MSAA, widescreen and custom aspect ratios, texture filtering, sharpening, CRT filters and RetroArch presets, Vulkan/Metal/DX12/OpenGL backends (Vulkan-first with automatic DX12 fallback on Windows), and configurable disc speed (`Fast` by default, or `Console` for original drive timing).
+- **Controllers, PhobGCC, and box support:** Direct GameCube adapter support, native Windows Raw Input HID polling (DualShock 4, DualSense, Switch Pro) and standard gamepads, full port assignment and rebinding in the **Controllers** tab, PhobGCC-style processing for stock controllers, USB HayBox recognition (DInput/XInput) with exact GameCube coordinates, and a built-in B0XX keyboard layout with HayBox Melee options (crouch-walk option select, ledgedash override, custom air-dodge angle, SOCD resolution).
+- **Clean local storage & localization:** Nothing is written beside the executable, so melee-hd runs cleanly from read-only folders. Settings, saves, replays, session recordings, captures, and logs live in `%APPDATA%\melee-hd` (Windows), `~/Library/Application Support/melee-hd` (macOS), or `~/.config/melee-hd` (Linux); shader/pipeline caches live in `%LOCALAPPDATA%\melee-hd`, `~/Library/Caches/melee-hd`, or `~/.cache/melee-hd`. The settings UI is available in nine languages (eight machine-drafted).
 
-| | |
-| --- | --- |
-| The game | From power-on: the memory card scene, the opening movie, the title and every menu; VS (Melee, Special Melee's modes, Tournament, Camera Mode and the rest); the single-player modes, Classic, Adventure and All-Star with their intros, bosses, bonus stages, endings and staff roll, Event Match's 51 events, Target Test, the Home-Run Contest, Multi-Man Melee's six modes and Training; the trophies, records and unlocks, saved to your memory card as Melee saves them |
-| Characters | The whole cast, Kirby with every copy ability, each checked over whole matches |
-| Stages | All 29 VS stages and the single-player modes' stages |
-| Checked | Every function in ssbm-rs's symbol table accounted for: 17,995 ported and checked, 1,007 replaced by native subsystems and 825 proven dead, of 19,827 ([port ledger](docs/port-ledger.md)). Whole matches from CPU-played benchmark replays and real Slippi replays, and hundreds of recorded sessions from power-on through the menus and modes, compare clean with ssbm-rs every tick ([the oracle](docs/oracle.md)) |
-| Player | Melee in a window or fullscreen at any resolution and aspect ratio, widescreen included; frames identical to ssbm-rs's on every checked frame (but for Slippi's replay name plates, which melee-hd doesn't draw), and the audio mix sample-exact with ssbm-rs's on the matches checked (with Early sound effects off; on, the default, a sound effect can start 5 ms sooner). Your save is Melee's own file, which Dolphin uses too, to import and export. Each VS match is saved as a Slippi replay (`.slp`), and each session can be recorded to report a bug ([the player](docs/player.md)) |
-| Speed | The simulation runs a match about 13 to 15 times as fast as headless Dolphin on one core; a snapshot is about 1.45 MB, cloned in about 0.14 ms and restored in about 0.04 ms ([performance](docs/performance.md)) |
+## Controllers
 
-Not yet: the Slippi ruleset (Slippi's gameplay codes in live play, [in progress](docs/slippi-ruleset.md)). [The player](docs/player.md) lists its open issues.
+- **GameCube adapter (Nintendo official or Mayflash in Wii U mode):** Controllers take their adapter ports directly.
+  - **Windows:** Install the WinUSB driver with [Zadig](https://zadig.akeo.ie).
+  - **Linux:** Copy `51-melee-hd-gcadapter.rules` (included in the Linux archive and in `crates/melee-player/linux`) to `/etc/udev/rules.d/`, run `sudo udevadm control --reload-rules`, then replug the adapter.
+  - **macOS:** Works out of the box through macOS's HID driver (or directly when a driver such as `GCAdapterDriver` claims the adapter).
+- **Standard gamepads & box controllers:** Standard gamepads and the keyboard take the first free ports, and unplugged controllers keep their port. USB HayBox controllers are recognized automatically (disable *Read as a box controller* if another gamepad shares their USB IDs), and any gamepad can be switched to *No deadzone, exact* in the **Controllers** tab. Pass `--no-adapter` to ignore GameCube adapters.
+- **Default keyboard controls:** Arrow keys = Control Stick, `IJKL` = C-Stick, `X`/`Z`/`C`/`S` = A/B/X/Y, `D` = Z, `Q`/`W` = L/R, `Enter` = Start, `Left Shift` = stick modifier (or switch to *Layout: Box layout (B0XX)* in the Controllers tab).
 
-## Build and play
+## Design, scope, and other native ports
 
-Each [release](https://github.com/itsarahtonin/melee-hd/releases) has a Windows build (`melee-hd.exe`: download it and double-click it), a Linux build (`melee-hd-linux-x86_64.tar.gz`: unpack it and run `melee-hd` in its folder; needs a 64-bit PC distribution from 2022 or later — Ubuntu 22.04 or newer — with Vulkan graphics drivers, and zenity for dialogs), and from `v0.3.0` an Apple Silicon macOS build (`melee-hd-macos-arm64.zip`: unpack it and open `melee-hd.app`; signed ad hoc and not notarized, so on first launch open it via Privacy & Security → Open Anyway on macOS 15+, or Control-click → Open on macOS 14). To build it yourself, you need:
+Several native Melee projects exist with different goals: [melee-pc](https://github.com/999sian/melee-pc), [YAMPP](https://github.com/sonsegajp/YAMPP), and [melee-unlocked](https://github.com/Hero88go/melee-unlocked) build on the decompilation's C source (some adding new gameplay features and expansions), and [nikhilunni/melee](https://github.com/nikhilunni/melee) is another Rust port.
 
-- Rust through [rustup](https://rustup.rs); [rust-toolchain.toml](rust-toolchain.toml) pins the toolchain. On Windows, the Visual Studio C++ build tools; on Linux, `pkg-config` and the ALSA and udev development files (`libasound2-dev` and `libudev-dev` on Debian and Ubuntu). The first build fetches ssbm-rs's crates from GitHub, which the checking tools use.
-- Your own disc image of Melee NTSC 1.02 (game ID GALE01, revision 2): ISO, RVZ, CISO or GCZ. Other revisions are refused.
+melee-hd is not trying to compete on feature count with modded ports. Its focus is being as clean, exact, and well-documented a base as possible — while shipping a fast, polished player and replay viewer on top of it. Gameplay mods, netplay, and training suites belong in downstream projects built on melee-hd ([architecture](docs/architecture.md#netplay-and-other-features)), and melee-hd will not connect to Slippi's matchmaking servers.
+
+melee-hd is the next stage of [ssbm-rs](https://github.com/itsarahtonin/ssbm-rs). Where ssbm-rs keeps the GameCube's memory layout and checks Rust functions call by call against original machine code, melee-hd rewrites the game from the [Melee decompilation](https://github.com/doldecomp/melee) and ssbm-rs into idiomatic Rust data structures, using ssbm-rs (at its [`melee-hd-base`](https://github.com/itsarahtonin/ssbm-rs/releases/tag/melee-hd-base) tag) strictly as a verification reference. No ssbm-rs code runs in the player.
+
+- **Checked against a reference:** After every engine tick of whole matches and full power-on play sessions, the simulation state is compared bit for bit (including floats) against ssbm-rs. Any difference is either fixed or documented as a known divergence.
+- **Plain-data, rollback-ready state:** Game state lives in plain arenas and index handles with no references, closures, or trait objects. A rollback snapshot is ~1.0–1.4 MB, and restoring a snapshot and replaying ticks allocates nothing (verified by counting-allocator tests and 7-tick rollback sync tests).
+- **Isolated simulation crate:** `melee-sim` advances purely from state, controller inputs, and explicit ruleset toggles — with zero dependence on host clocks, frame rate, window size, GPU, audio, or disc timing.
+- **Fast on CPU and GPU:** With SIMD/AVX2 hot-path kernels and PGO release builds, single-core headless simulation runs at thousands of frames per second (well past the 20× headless-Dolphin target, with 8-tick rollback windows completing in ~0.4–3.5 ms depending on hardware and match complexity; see [performance](docs/performance.md)).
+
+## Verification
+
+Every function in ssbm-rs's symbol table is accounted for in the [port ledger](docs/port-ledger.md): **17,995** ported and checked, **1,007** replaced by native subsystems, and **825** proven dead out of **19,827** (`0` unaccounted).
+
+Accuracy is verified across five levels ([the oracle](docs/oracle.md)):
+
+- **Sessions (`melee-oracle session`):** Boots from power-on with recorded play-session inputs and compares the entire game state with ssbm-rs every tick across menus, single-player modes, and memory card saves.
+- **Full state (`melee-oracle diff`):** Replays matches and compares full simulation state against ssbm-rs traces every tick.
+- **Replay events (`melee-oracle record` / `compare`):** Plays Slippi replays with melee-hd's recorder active and compares emitted events against the original `.slp`.
+- **Rollback (`melee-oracle sync-test`):** Restores an earlier snapshot and replays 7 ticks on every tick, failing on any bit difference from a straight run.
+- **Captured states & leaf functions (`leaf-check`):** Runs ported functions against mid-match ssbm-rs captures and randomized/edge-case inputs in both hardware-FMA and portable float modes.
+
+Presentation is checked the same way: `melee-render-check` compares frames draw by draw against ssbm-rs, and `melee-audio-check` verifies sample-exact audio mixes. Every check is mutation-tested so deliberate regressions fail it. Disc-backed checks require `SSBM_DISC`; trace/capture checks also require local ssbm-rs data kept out of the repository (the six CPU-played benchmark replays in `data/bench` are included so anyone with a disc and ssbm-rs can regenerate benchmark traces).
+
+## Building from source and CLI
+
+Requirements:
+
+- Rust via [rustup](https://rustup.rs) ([rust-toolchain.toml](rust-toolchain.toml) pins the exact toolchain).
+- **Windows:** Visual Studio C++ build tools.
+- **macOS:** Xcode Command Line Tools (`xcode-select --install`).
+- **Linux:** `pkg-config`, `libasound2-dev`, and `libudev-dev` (Debian/Ubuntu equivalents).
+
+Build a distributable player into `dist/`:
 
 ```sh
-cargo run --locked -p dist                  # builds dist/melee-hd.exe; add -- --shortcut for a desktop shortcut
+cargo run --locked -p dist                  # builds dist/melee-hd (or dist/melee-hd.exe); add -- --shortcut on Windows
+cargo run --locked -p dist -- --app         # builds dist/melee-hd.app on macOS
 ```
 
-Double-click `dist/melee-hd.exe` (or the shortcut) to play. The first time, it asks for your disc image and remembers it. Then it boots straight into Melee, as a console with a memory card in slot A, and matches start from the game's own menus. Escape opens the settings over the game, paused: the display (resolution, antialiasing, aspect ratio, fullscreen, high refresh), the latency (present mode, added delay, tick timing), your save (import, export, unlock everything), recording, a developer's debug level and the disc. Escape again goes back to the game.
-
-melee-hd keeps everything it writes in its settings folder, `%APPDATA%\melee-hd` on Windows and `~/.config/melee-hd` on Linux: the settings, your save (`saves`), each VS match's replay under the Slippi ruleset (`replays`, unless the settings name another folder; Vanilla saves none, its session recording keeps every match exactly), the session recordings (`sessions`), F12's bug captures (`captures`) and, on Windows, the log (`logs`); its shader caches go to `%LOCALAPPDATA%\melee-hd` (`~/.cache/melee-hd` on Linux). Nothing is written beside the program, so it runs from anywhere, a read-only folder included. Replays and captures older versions saved beside the program stay there, untouched. On Windows it opens no console window. [The player](docs/player.md#playing-it) has the details.
-
-From a terminal, `cargo build --locked --release -p melee-player` builds `target/release/melee-hd` (`melee-hd.exe` on Windows), which prints to the terminal. `--disc path/to/melee.iso` or `SSBM_DISC` names the disc for that run instead of the remembered one. For developers, a VS match or a replay can also be started directly, without the menus:
+For development or terminal logging, `cargo build --locked --release -p melee-player` produces `target/release/melee-hd`. You can pass `--disc path/to/melee.iso` (or set `SSBM_DISC`) to override the remembered disc, and launch matches or replays directly from the CLI:
 
 ```sh
+melee-hd game.slp                           # open a Slippi replay (.slp or .slpz) directly
 melee-hd --p1 fox --p2 marth --stage bf --stocks 4 --minutes 8
-melee-hd --replay game.slp                 # play back a Slippi replay's match
-melee-hd --widescreen --scale 3 --msaa 4   # or --aspect 21:9; F11 or Alt+Enter for fullscreen
+melee-hd --widescreen --scale 3 --msaa 4    # or --aspect 21:9; F11 or Alt+Enter for fullscreen
 ```
 
-`melee-hd --help` lists the options and the character and stage names.
-
-**Controllers.** GameCube controllers on a Wii U adapter (Nintendo's, or a Mayflash in Wii U mode) take their adapter ports; on Windows the adapter needs the WinUSB driver, which [Zadig](https://zadig.akeo.ie) installs. On Linux it needs a udev rule that lets you open it: copy `51-melee-hd-gcadapter.rules` (in the Linux download, and in `crates/melee-player/linux`) into `/etc/udev/rules.d/` (`sudo cp 51-melee-hd-gcadapter.rules /etc/udev/rules.d/`), run `sudo udevadm control --reload-rules`, then unplug the adapter and plug it in again. On macOS it needs no driver: melee-hd reads it through macOS's own HID driver, or directly where a driver such as GCAdapterDriver has taken it (not yet tried on a Mac). Standard gamepads and then the keyboard take the first free ports, and a controller keeps its port when it's unplugged. Keyboard: arrows for the stick, IJKL for the C-stick, X, Z, C and S for A, B, X and Y, D for Z, Q and W for L and R, Enter for Start, left Shift to halve the stick. The settings' Controllers tab (Esc) chooses which controller plays each port and rebinds any of them. Box controllers running HayBox (its DInput or XInput mode) are recognized over USB and play with exactly the coordinates they send through a GameCube cable (turn off "Read as a box controller" for a gamepad that only shares their USB ids); any other gamepad can be set to "No deadzone, exact" in the tab, and the keyboard can play with the B0XX's layout (Layout: Box layout (B0XX)), HayBox's Melee mode, with its Melee options (crouch-walk option select, ledgedash override, custom air dodge angle, SOCD resolution). `--no-adapter` leaves the adapter alone.
-
-## How it's checked
-
-Five levels, from the whole game down ([the oracle](docs/oracle.md)):
-
-- **Sessions.** `melee-oracle session` boots melee-hd from power-on with a play session's recorded controller reads and compares the whole game state with ssbm-rs's trace of the same session after every engine tick: the boot, the menus, the modes and the memory card, stopping at the first difference.
-- **Full state.** `melee-oracle diff` plays a replay in melee-hd and compares the whole game state with ssbm-rs's state trace of the same replay after every engine tick.
-- **Replay events.** `melee-oracle record` plays a Slippi replay with melee-hd's recorder on and checks its recording against the replay, event by event (`melee-oracle compare` checks any two).
-- **Captured states.** Game code runs from real mid-match states captured in ssbm-rs, on both sides, and the whole state is compared.
-- **Leaf functions.** `leaf-check` calls each port and ssbm-rs's on special, random and in-range inputs in both float modes.
-
-Presentation is checked the same way: `melee-render-check` compares frames with ssbm-rs's draw by draw, and `melee-audio-check` compares the mix sample by sample. Each check is mutation-tested as it is written: a port broken on purpose must fail it.
-
-The disc-backed checks need `SSBM_DISC`. Many also need traces, captures and recorded sessions made with ssbm-rs, which contain game memory and stay out of the repository; without them those checks skip. The six benchmark matches' replays, inputs the CPU AI played in ssbm-rs, are in the repository (`data/bench`), so with ssbm-rs and your own disc you can make their traces and run the benchmark diffs yourself.
-
-## Roadmap
-
-The core game came first: a complete and exact simulation with a player around it, solid enough to build on. The whole cast, the stages, items, the boot, the menus and the single-player modes are in. Next:
-
-1. **The Slippi ruleset:** Slippi's gameplay codes in live play, without a memory card and with Slippi's unlocks, as an option beside Vanilla, its replays playing back exactly in Slippi Dolphin ([the plan](docs/slippi-ruleset.md)).
-2. **Speed and structure:** a round of performance and code-structure work at the same exactness, toward at least 20 times Dolphin's speed per core and a rollback (restore and 8 ticks) under 4 ms on the worst match ([performance](docs/performance.md)).
-3. **The player on Windows, macOS and Linux,** with release builds. Minimum latency is the default; an added delay for those who want the feel of playing on a CRT is an option, never the default.
-4. **Rollback-ready, proven.** A sync test restores an earlier state and replays the ticks since, every tick, and fails on any difference from the straight run, so the simulation stays correct for rollback, and its cost measured, without netplay code here. It exists (`melee-oracle sync-test`, [the oracle](docs/oracle.md#sync-test)), and every checked match passes it with 7-tick rollbacks; it has to keep passing as the game changes.
-5. **The player's polish:** controller rebinding and port assignment, box controllers and PhobGCC's processing for stock controllers, settings reachable from a controller, macOS builds, an OpenGL fallback, replay viewer controls, Slippi Dolphin's playback command line, more presentation options (texture filtering, supersampling, sharpening, CRT filters and RetroArch presets) and the settings panel in nine languages (eight of them machine-drafted). It's in; the macOS builds have yet to be run on a Mac ([milestone 7](docs/milestone-7.md#status-2026-11-29-main-at-f5b31038-done)).
-
-melee-hd aims to be the base other projects build on: `melee-sim` as a documented library to depend on rather than fork, so they get its accuracy fixes for free. Netplay, training tools, mods and other features belong in a planned follow-on repository built on it, and what that repository needs decides the library's extension points ([the architecture](docs/architecture.md#netplay-and-other-features)). melee-hd won't connect to Slippi's matchmaking servers.
+Run `melee-hd --help` for the full list of options, character names, and stage names, and see [the player docs](docs/player.md) for open issues and advanced settings.
 
 ## Contributing
 
-[The porting guide](docs/porting.md) describes how a function gets from ssbm-rs into melee-hd and how it is checked; [the architecture](docs/architecture.md) and [the engine notes](docs/engine.md) explain the design, [Melee's own bugs](docs/melee-bugs.md) catalogs the original game's defects melee-hd keeps for exactness, [Slippi's own defects](docs/slippi-bugs.md) those of Slippi it reproduces for exact `.slp` recordings, and [AGENTS.md](AGENTS.md) holds the repository's rules. Two rules matter most: never commit disc images, extracted files, captures or replays (the benchmark matches' replays are the one exception), and never port from nikhilunni/melee's source, which has no license.
+Read [AGENTS.md](AGENTS.md), [the porting guide](docs/porting.md), [architecture](docs/architecture.md), and [engine notes](docs/engine.md) before making changes. [Melee's own bugs](docs/melee-bugs.md) catalogs original game defects preserved for exactness, and [Slippi's bugs](docs/slippi-bugs.md) documents Slippi quirks reproduced for exact `.slp` recordings.
+
+Two rules matter most: never commit disc images, extracted assets, captures, or replays (the CPU-played benchmark replays in `data/bench` are the only exception), and never port from `nikhilunni/melee`'s source, which has no license.
 
 ## Code signing policy
 
@@ -100,7 +106,7 @@ Official Windows release binaries are built on GitHub-hosted runners from this p
 
 ## License and legal
 
-melee-hd's code is offered under GPL-3.0-or-later; see [LICENSE](LICENSE). Parts are ported from or follow Dolphin (GPL-2.0-or-later), as their file headers say.
+melee-hd's code is offered under GPL-3.0-or-later; see [LICENSE](LICENSE). Parts are ported from or follow Dolphin (GPL-2.0-or-later) and `@slippi/slippi-js` (LGPL-3.0-or-later), as listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 Builds that include PhobGCC's processing and HayBox's Melee mode (`crates/melee-phob`, ported from PhobGCC-SW and HayBox, GPL-3.0-only) are distributed under GPL-3.0.
 
