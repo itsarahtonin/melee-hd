@@ -123,6 +123,10 @@ struct Pad<G = gilrs::GamepadId> {
     model: Option<&'static boxes::Model>,
     /// Its name in the Controllers tab read as a gamepad, and as the box it is.
     names: (String, Option<String>),
+    /// When `backend` is [`PadBackend::RawHid`], the specific `gilrs` gamepad instance whose
+    /// `DeviceId` was handed off to this Raw HID pad so handback restores it only to that exact
+    /// instance rather than whichever same-UUID pad appears first.
+    handed_from_gilrs: Option<G>,
 }
 
 /// Lightweight `Copy` view of a connected `gilrs` gamepad used by [`reconcile_pads`].
@@ -1033,15 +1037,16 @@ fn reconcile_pads<G: Copy + PartialEq>(
     }
 
     // Remove outgoing Raw HID pads BEFORE processing `gilrs` so a pad handing back from Raw HID
-    // to `gilrs` reclaims its exact `DeviceId` / ordinal (`nth == 0`) instead of bumping to 1.
-    let mut handoff_from_raw: Vec<DeviceId> = Vec::new();
+    // to `gilrs` reclaims its exact `DeviceId` / ordinal (`nth`) on its original `gilrs` instance
+    // instead of bumping to a new ordinal or stealing another identical pad's identity.
+    let mut handoff_from_raw: Vec<(Option<G>, DeviceId)> = Vec::new();
     let connected_raw = &state.connected_raw;
     state.pads.retain(|p| {
         if let PadBackend::RawHid(key) = p.backend
             && !connected_raw.contains(&key)
         {
             if matches!(p.device, DeviceId::Gamepad { .. }) {
-                handoff_from_raw.push(p.device.clone());
+                handoff_from_raw.push((p.handed_from_gilrs, p.device.clone()));
             }
             state.seen_pads.retain(|(k, _)| *k != PadKey::RawHid(key));
             return false;
@@ -1049,17 +1054,37 @@ fn reconcile_pads<G: Copy + PartialEq>(
         true
     });
 
-    let mut handoff_from_gilrs: Vec<DeviceId> = Vec::new();
+    let mut handoff_from_gilrs: Vec<(G, [u8; 16], Option<DeviceId>)> = Vec::new();
     for gp in gilrs_entries {
         if raw_hid::is_claimed_vid_pid(state.raw_claimed, gp.vendor_id, gp.product_id) {
             state.suppressed.push(gp.id);
-            if let Some(existing) = state
+            let claimed_uuid = gp
+                .vendor_id
+                .zip(gp.product_id)
+                .map(|(v, p)| raw_hid::device_uuid(v, p));
+            if let Some(uuid) = claimed_uuid
+                && let Some(raw_pad) = state.pads.iter_mut().find(|p| {
+                    matches!(p.backend, PadBackend::RawHid(_))
+                        && matches!(p.device, DeviceId::Gamepad { uuid: u, .. } if u == uuid)
+                })
+            {
+                raw_pad.handed_from_gilrs = Some(gp.id);
+            }
+            let existing_dev = state
                 .pads
                 .iter()
                 .find(|p| p.backend == PadBackend::Gilrs(gp.id))
-                && matches!(existing.device, DeviceId::Gamepad { .. })
-            {
-                handoff_from_gilrs.push(existing.device.clone());
+                .map(|p| p.device.clone())
+                .or_else(|| {
+                    state
+                        .seen_pads
+                        .iter()
+                        .find(|(k, _)| *k == PadKey::Gilrs(gp.raw_id))
+                        .map(|(_, d)| d.clone())
+                })
+                .filter(|d| matches!(d, DeviceId::Gamepad { .. }));
+            if let Some(uuid) = claimed_uuid {
+                handoff_from_gilrs.push((gp.id, uuid, existing_dev));
             }
             state
                 .seen_pads
@@ -1090,13 +1115,24 @@ fn reconcile_pads<G: Copy + PartialEq>(
             };
             let key = PadKey::Gilrs(gp.raw_id);
             let transferred_nth = if model.is_none() {
-                handoff_from_raw
-                    .iter()
-                    .position(|d| {
-                        matches!(d, DeviceId::Gamepad { uuid: u, .. } if *u == uuid)
-                            && !state.pads.iter().any(|p| p.device == *d)
-                    })
-                    .and_then(|idx| match handoff_from_raw.remove(idx) {
+                let exact_idx = handoff_from_raw.iter().position(|(from_id, d)| {
+                    *from_id == Some(gp.id)
+                        && matches!(d, DeviceId::Gamepad { uuid: u, .. } if *u == uuid)
+                        && !state.pads.iter().any(|p| p.device == *d)
+                });
+                let unowned_idx =
+                    if exact_idx.is_none() && !state.seen_pads.iter().any(|(k, _)| *k == key) {
+                        handoff_from_raw.iter().position(|(from_id, d)| {
+                            from_id.is_none()
+                                && matches!(d, DeviceId::Gamepad { uuid: u, .. } if *u == uuid)
+                                && !state.pads.iter().any(|p| p.device == *d)
+                        })
+                    } else {
+                        None
+                    };
+                exact_idx
+                    .or(unowned_idx)
+                    .and_then(|idx| match handoff_from_raw.remove(idx).1 {
                         DeviceId::Gamepad { nth, .. } => Some(nth),
                         _ => None,
                     })
@@ -1107,7 +1143,15 @@ fn reconcile_pads<G: Copy + PartialEq>(
                 assign_pad_ordinal_in_use(
                     key,
                     &device,
-                    |n| state.pads.iter().any(|p| p.device == device(n)),
+                    |n| {
+                        let cand = device(n);
+                        state.pads.iter().any(|p| p.device == cand)
+                            || handoff_from_raw.iter().any(|(from_id, d)| {
+                                from_id.is_some_and(|id| {
+                                    id != gp.id && gilrs_entries.iter().any(|e| e.id == id)
+                                }) && *d == cand
+                            })
+                    },
                     state.seen_pads,
                     stable_backend_ids,
                 )
@@ -1135,6 +1179,7 @@ fn reconcile_pads<G: Copy + PartialEq>(
                 device: assigned,
                 model,
                 names,
+                handed_from_gilrs: None,
             });
         }
     }
@@ -1155,16 +1200,22 @@ fn reconcile_pads<G: Copy + PartialEq>(
             let uuid = raw_hid::device_uuid(snap.vendor_id, snap.product_id);
             let device = |nth| DeviceId::Gamepad { uuid, nth };
             let key = PadKey::RawHid(snap.key);
-            let transferred_nth = handoff_from_gilrs
+            let (handed_from_gilrs, transferred_nth) = handoff_from_gilrs
                 .iter()
-                .position(|d| {
-                    matches!(d, DeviceId::Gamepad { uuid: u, .. } if *u == uuid)
-                        && !state.pads.iter().any(|p| p.device == *d)
+                .position(|(_, u, _)| *u == uuid)
+                .map(|idx| {
+                    let (from_id, _, dev) = handoff_from_gilrs.remove(idx);
+                    let nth = dev.and_then(|d| match d {
+                        DeviceId::Gamepad { uuid: du, nth }
+                            if du == uuid && !state.pads.iter().any(|p| p.device == d) =>
+                        {
+                            Some(nth)
+                        }
+                        _ => None,
+                    });
+                    (Some(from_id), nth)
                 })
-                .and_then(|idx| match handoff_from_gilrs.remove(idx) {
-                    DeviceId::Gamepad { nth, .. } => Some(nth),
-                    _ => None,
-                });
+                .unwrap_or((None, None));
             let nth = transferred_nth.unwrap_or_else(|| {
                 assign_pad_ordinal_in_use(
                     key,
@@ -1191,6 +1242,7 @@ fn reconcile_pads<G: Copy + PartialEq>(
                 device: assigned,
                 model: None,
                 names: (display_name, None),
+                handed_from_gilrs,
             });
         }
     }
@@ -2321,5 +2373,155 @@ mod tests {
         assert_eq!(pads[0].device, dev0);
         assert_eq!(pads[1].backend, PadBackend::Gilrs(20));
         assert_eq!(pads[1].device, dev1);
+    }
+
+    /// Reproduces A-F6: when pad A (id 10, P1) and pad B (id 20, P2) share a UUID, A disconnects,
+    /// B takes Raw HID, and A reconnects ahead of B in `gilrs_entries`, handback must preserve
+    /// each `gilrs::GamepadId` instance's own `DeviceId` so A stays P1 (`nth == 0`) and B stays P2
+    /// (`nth == 1`).
+    #[test]
+    fn reconnecting_lower_id_identical_pad_preserves_each_players_device_id() {
+        let uuid = raw_hid::device_uuid(raw_hid::VID_SONY, raw_hid::PID_DUALSENSE);
+        let dev0 = DeviceId::Gamepad { uuid, nth: 0 };
+        let dev1 = DeviceId::Gamepad { uuid, nth: 1 };
+        let key_a = raw_hid::device_key_from_path(r"\\?\HID#VID_054C&PID_0CE6#portA");
+        let key_b = raw_hid::device_key_from_path(r"\\?\HID#VID_054C&PID_0CE6#portB");
+
+        let mut pads: Vec<Pad<usize>> = Vec::new();
+        let mut seen_pads = Vec::new();
+        let mut connected = Vec::new();
+        let mut connected_raw = Vec::new();
+        let mut suppressed = Vec::new();
+        let mut gilrs_vid_pids = Vec::new();
+        let mut raw_claimed = Vec::new();
+        let mut taps = Vec::new();
+        let mut ui_taps = Vec::new();
+
+        let pad_a = GilrsDescriptor {
+            id: 10,
+            raw_id: 10,
+            vendor_id: Some(raw_hid::VID_SONY),
+            product_id: Some(raw_hid::PID_DUALSENSE),
+            uuid,
+        };
+        let pad_b = GilrsDescriptor {
+            id: 20,
+            raw_id: 20,
+            vendor_id: Some(raw_hid::VID_SONY),
+            product_id: Some(raw_hid::PID_DUALSENSE),
+            uuid,
+        };
+        let mk_snap = |key| raw_hid::DeviceSnapshot {
+            key,
+            vendor_id: raw_hid::VID_SONY,
+            product_id: raw_hid::PID_DUALSENSE,
+            state: raw_hid::RawGamepadState::default(),
+            filtered_axes: [0.0; bindings::AXES.len()],
+            taps: 0,
+            last_report: Some(Instant::now()),
+            has_report: true,
+        };
+        let ds_name = |_| "DualSense Wireless Controller".to_owned();
+        let cfg = Config::default();
+        let mut ports = Ports::default();
+
+        // 1. Both A (id 10 -> P1 / nth 0) and B (id 20 -> P2 / nth 1) start on gilrs.
+        {
+            let mut state = ReconcileState {
+                pads: &mut pads,
+                seen_pads: &mut seen_pads,
+                connected: &mut connected,
+                connected_raw: &mut connected_raw,
+                suppressed: &mut suppressed,
+                gilrs_vid_pids: &mut gilrs_vid_pids,
+                raw_claimed: &mut raw_claimed,
+                taps: &mut taps,
+                ui_taps: &mut ui_taps,
+            };
+            reconcile_pads(
+                &mut state,
+                &[pad_a, pad_b],
+                &[mk_snap(key_a), mk_snap(key_b)],
+                ds_name,
+                |_| None,
+                true,
+            );
+        }
+        assert_eq!(pads.len(), 2);
+        assert_eq!(pads[0].backend, PadBackend::Gilrs(10));
+        assert_eq!(pads[0].device, dev0);
+        assert_eq!(pads[1].backend, PadBackend::Gilrs(20));
+        assert_eq!(pads[1].device, dev1);
+        let present: Vec<DeviceId> = pads.iter().map(|p| p.device.clone()).collect();
+        assert_eq!(ports.assign(&present, &cfg), vec![Some(0), Some(1)]);
+
+        // 2. Pad A disconnects; Pad B (id 20) is now the sole DualSense and takes Raw HID while
+        // keeping its P2 identity (`dev1`, `nth == 1`).
+        {
+            let mut state = ReconcileState {
+                pads: &mut pads,
+                seen_pads: &mut seen_pads,
+                connected: &mut connected,
+                connected_raw: &mut connected_raw,
+                suppressed: &mut suppressed,
+                gilrs_vid_pids: &mut gilrs_vid_pids,
+                raw_claimed: &mut raw_claimed,
+                taps: &mut taps,
+                ui_taps: &mut ui_taps,
+            };
+            reconcile_pads(
+                &mut state,
+                &[pad_b],
+                &[mk_snap(key_b)],
+                ds_name,
+                |_| None,
+                true,
+            );
+        }
+        assert_eq!(pads.len(), 1);
+        assert_eq!(pads[0].backend, PadBackend::RawHid(key_b));
+        assert_eq!(pads[0].device, dev1);
+        assert_eq!(suppressed, vec![20]);
+        assert_eq!(
+            ports.assign(std::slice::from_ref(&pads[0].device), &cfg),
+            vec![Some(1)]
+        );
+
+        // 3. Pad A (id 10) reconnects ahead of B (id 20) in `gilrs_entries`, triggering Raw HID
+        // handback. A MUST keep P1 (`dev0`, `nth == 0`) and B MUST keep P2 (`dev1`, `nth == 1`).
+        {
+            let mut state = ReconcileState {
+                pads: &mut pads,
+                seen_pads: &mut seen_pads,
+                connected: &mut connected,
+                connected_raw: &mut connected_raw,
+                suppressed: &mut suppressed,
+                gilrs_vid_pids: &mut gilrs_vid_pids,
+                raw_claimed: &mut raw_claimed,
+                taps: &mut taps,
+                ui_taps: &mut ui_taps,
+            };
+            reconcile_pads(
+                &mut state,
+                &[pad_a, pad_b],
+                &[mk_snap(key_a), mk_snap(key_b)],
+                ds_name,
+                |_| None,
+                true,
+            );
+        }
+        assert_eq!(pads.len(), 2);
+        assert_eq!(pads[0].backend, PadBackend::Gilrs(10));
+        assert_eq!(
+            pads[0].device, dev0,
+            "reconnecting pad A (id 10) must keep P1 (nth == 0), not steal B's handed-back dev1"
+        );
+        assert_eq!(pads[1].backend, PadBackend::Gilrs(20));
+        assert_eq!(
+            pads[1].device, dev1,
+            "pad B (id 20) must receive its own handed-back P2 (nth == 1)"
+        );
+        let present_after: Vec<DeviceId> = pads.iter().map(|p| p.device.clone()).collect();
+        assert_eq!(ports.assign(&present_after, &cfg), vec![Some(0), Some(1)]);
     }
 }

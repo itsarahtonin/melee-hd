@@ -13,7 +13,7 @@ use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{NonNull, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND};
@@ -987,10 +987,8 @@ fn render_buffer(double_buffer_index: i32) {
     if let Some(state) = unsafe { (*SLOT.render.get()).as_mut() } {
         fill_asio_buffers(state, buf_idx);
         SLOT.callback_count.fetch_add(1, Ordering::Relaxed);
-        if let Some(ctl) = &state.control
-            && !ctl.asio_first_callback_seen.load(Ordering::Relaxed)
-        {
-            ctl.asio_first_callback_seen.store(true, Ordering::Release);
+        if let Some(ctl) = &state.control {
+            ctl.record_asio_callback();
         }
     }
 
@@ -1218,6 +1216,7 @@ pub(crate) struct AsioSession {
     driver_name: String,
     clsid: GUID,
     ring: Arc<Ring>,
+    control: Option<Arc<Control>>,
     /// Declared last so Rust drops `driver` (invoking COM `Release()`) while `ASIO_OWNER_LOCK` is
     /// still held, preventing a replacement session from racing teardown.
     _owner_lock: MutexGuard<'static, ()>,
@@ -1263,10 +1262,20 @@ impl AsioSession {
         ring: Arc<Ring>,
         control: Option<Arc<Control>>,
     ) -> Result<Self, String> {
-        let owner_lock = ASIO_OWNER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if control.as_ref().is_some_and(|c| c.stopping()) {
+            return Err("ASIO slot busy".into());
+        }
+        let owner_lock = match ASIO_OWNER_LOCK.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return Err("ASIO slot busy".into()),
+        };
         // Rebind after acquiring `owner_lock` so any early error drops `driver` (`Release()`)
         // while `ASIO_OWNER_LOCK` is still held.
         let driver = driver;
+        if control.as_ref().is_some_and(|c| c.stopping()) {
+            return Err("ASIO slot busy".into());
+        }
 
         // Refuse immediately if the slot is poisoned or still draining from an earlier hanging
         // callback; never touch `SLOT` fields or initialize a new driver while `state != 0`.
@@ -1358,8 +1367,13 @@ impl AsioSession {
                 driver_name,
                 clsid,
                 ring,
+                control: control.clone(),
                 _owner_lock: owner_lock,
             };
+
+            if session.control.as_ref().is_some_and(|c| c.stopping()) {
+                return Err("ASIO slot busy".into());
+            }
 
             // Atomically claim the callback slot BEFORE `createBuffers` (drivers may call
             // `asioMessage` during `createBuffers`, while `render_ready == false` guards against
@@ -1372,6 +1386,9 @@ impl AsioSession {
                 return Err(slot_unavailable_error(state));
             }
             session.slot_acquired = true;
+            if let Some(ctl) = &session.control {
+                ctl.owns_asio_slot.store(true, Ordering::Release);
+            }
 
             let mut buf_infos = [AsioBufferInfo::default(); 2];
             for (i, info) in buf_infos.iter_mut().enumerate().take(channel_count) {
@@ -1471,6 +1488,9 @@ impl AsioSession {
         self.started = false;
         self.buffers_created = false;
         self.slot_acquired = false;
+        if let Some(ctl) = &self.control {
+            ctl.owns_asio_slot.store(false, Ordering::Release);
+        }
         if let Some(driver) = self.driver.take() {
             std::mem::forget(driver);
         }
@@ -1539,6 +1559,9 @@ impl AsioSession {
             *SLOT.render.get() = None;
         }
         self.slot_acquired = false;
+        if let Some(ctl) = &self.control {
+            ctl.owns_asio_slot.store(false, Ordering::Release);
+        }
         // Release the COM driver while `ASIO_OWNER_LOCK` is still held so no new session can race
         // driver release.
         drop(self.driver.take());
@@ -1746,9 +1769,9 @@ unsafe fn keep_with(
                 let session_played =
                     pump.callbacks_seen > 0 || SLOT.callback_count.load(Ordering::Relaxed) > 0;
                 if session_played {
-                    control
-                        .asio_first_callback_seen
-                        .store(true, Ordering::Release);
+                    if !control.asio_first_callback_seen.load(Ordering::Relaxed) {
+                        control.record_asio_callback();
+                    }
                     reopen_failures = 0;
                 }
                 drop(session);
@@ -1840,6 +1863,11 @@ unsafe fn run_pump_with(
     let min_for_buffer =
         Duration::from_secs_f64(f64::from(session.buffer_frames) * 4.0 / f64::from(session.rate));
     let stall_timeout = base_stall_timeout.max(min_for_buffer);
+    let external_stall_ms =
+        u64::try_from(stall_timeout.saturating_mul(2).as_millis()).unwrap_or(u64::MAX);
+    control
+        .asio_stall_deadline_ms
+        .fetch_max(external_stall_ms, Ordering::Release);
     let mut last_callbacks = SLOT.callback_count.load(Ordering::Relaxed);
     let mut last_progress = Instant::now();
     let finish = |exit: PumpExit| PumpResult {
@@ -1886,13 +1914,12 @@ unsafe fn run_pump_with(
         }
         let callbacks = SLOT.callback_count.load(Ordering::Relaxed);
         if callbacks > 0 && !control.asio_first_callback_seen.load(Ordering::Relaxed) {
-            control
-                .asio_first_callback_seen
-                .store(true, Ordering::Release);
+            control.record_asio_callback();
         }
         if callbacks != last_callbacks {
             last_callbacks = callbacks;
             last_progress = Instant::now();
+            control.record_asio_callback();
         } else if last_progress.elapsed() >= stall_timeout {
             eprintln!(
                 "sound: ASIO driver \"{}\" stopped issuing audio callbacks for {:.1} s; falling back to WASAPI",
@@ -3284,5 +3311,119 @@ mod tests {
         assert!(control.asio_fallback.load(Ordering::Acquire));
         assert!(!control.asio_first_callback_seen.load(Ordering::Acquire));
         assert_eq!(SLOT.state.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn waiting_asio_opener_falls_back_without_poisoning_active_session() {
+        let _slot_guard = TEST_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct SlotReset;
+        impl Drop for SlotReset {
+            fn drop(&mut self) {
+                reset_test_slot();
+            }
+        }
+        let _reset = SlotReset;
+
+        let asio_opts = OutputOptions {
+            asio: true,
+            ..OutputOptions::default()
+        };
+
+        // 1. Open a healthy first ASIO session with `ctl1`.
+        let released1 = Arc::new(AtomicBool::new(false));
+        let mut mock1 = Box::new(MockAsio {
+            vtable: &MOCK_VTABLE,
+            calls: Vec::new(),
+            callbacks: None,
+            buf_l: [[0.0; 64]; 2],
+            buf_r: [[0.0; 64]; 2],
+            out_latency: AtomicI32::new(64),
+            output_ready_calls: 0,
+            released: released1.clone(),
+            sys_handle_seen: 0,
+        });
+        let ring1 = Arc::new(Ring::new());
+        let pcm = vec![[16_384i16, -16_384i16]; 1600];
+        ring1.push(&pcm, false);
+        let ctl1 = Arc::new(Control::new(asio_opts.clone()));
+        let ptr1 = (&mut *mock1 as *mut MockAsio).cast::<IAsio>();
+        let driver1 = unsafe { AsioDriver::from_raw(ptr1) }.unwrap();
+        let session1 = unsafe {
+            AsioSession::open_driver_with_control(
+                driver1,
+                "Active ASIO".into(),
+                GUID::zeroed(),
+                null_mut(),
+                ring1,
+                Some(ctl1.clone()),
+            )
+        }
+        .expect("first ASIO session should open cleanly");
+        assert!(ctl1.owns_asio_slot.load(Ordering::Acquire));
+        assert!(!is_slot_poisoned());
+        let cb1 = mock1.callbacks.expect("callbacks registered");
+        unsafe { (cb1.buffer_switch)(0, ASIO_TRUE) };
+        assert!(ctl1.asio_first_callback_seen.load(Ordering::Acquire));
+        assert_eq!(SLOT.callback_count.load(Ordering::Acquire), 1);
+
+        // 2. A second ASIO opener sees the slot busy immediately without hanging or poisoning.
+        let released2 = Arc::new(AtomicBool::new(false));
+        let mut mock2 = Box::new(MockAsio {
+            vtable: &MOCK_VTABLE,
+            calls: Vec::new(),
+            callbacks: None,
+            buf_l: [[0.0; 64]; 2],
+            buf_r: [[0.0; 64]; 2],
+            out_latency: AtomicI32::new(64),
+            output_ready_calls: 0,
+            released: released2.clone(),
+            sys_handle_seen: 0,
+        });
+        let ctl2 = Arc::new(Control::with_asio_deadlines(
+            asio_opts,
+            Duration::from_millis(25),
+            Duration::from_millis(25),
+        ));
+        let ptr2 = (&mut *mock2 as *mut MockAsio).cast::<IAsio>();
+        let driver2 = unsafe { AsioDriver::from_raw(ptr2) }.unwrap();
+        let err = unsafe {
+            AsioSession::open_driver_with_control(
+                driver2,
+                "Second ASIO".into(),
+                GUID::zeroed(),
+                null_mut(),
+                Arc::new(Ring::new()),
+                Some(ctl2.clone()),
+            )
+        }
+        .err()
+        .expect("second ASIO opener must fail cleanly when slot is busy");
+        assert!(err.contains("ASIO slot busy"), "err={err}");
+        assert!(released2.load(Ordering::Acquire));
+        assert_eq!(mock2.calls, vec!["release"]);
+        assert!(!ctl2.owns_asio_slot.load(Ordering::Acquire));
+
+        // 3. Even if the non-owning second opener hits its external progress deadline, it marks
+        // fallback/dead on its own Control WITHOUT poisoning the active first session's slot.
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!ctl2.check_asio_progress_deadline(true));
+        assert!(ctl2.asio_fallback.load(Ordering::Acquire));
+        assert!(ctl2.stopping());
+        assert!(
+            !is_slot_poisoned(),
+            "non-owning opener timeout must NOT poison active ASIO session"
+        );
+        assert_eq!(SLOT.state.load(Ordering::Acquire), ACTIVE_BIT);
+
+        // 4. First session continues playing callbacks normally and tears down cleanly.
+        unsafe { (cb1.buffer_switch)(1, ASIO_TRUE) };
+        assert_eq!(SLOT.callback_count.load(Ordering::Acquire), 2);
+        assert!(mock1.buf_l[1].iter().all(|&x| (x - 0.5).abs() < 1e-4));
+        assert!(mock1.buf_r[1].iter().all(|&x| (x + 0.5).abs() < 1e-4));
+        drop(session1);
+        assert!(!ctl1.owns_asio_slot.load(Ordering::Acquire));
+        assert_eq!(SLOT.state.load(Ordering::Acquire), 0);
+        assert!(!is_slot_poisoned());
+        assert!(released1.load(Ordering::Acquire));
     }
 }

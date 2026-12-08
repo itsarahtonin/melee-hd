@@ -94,6 +94,11 @@ const CLOSE_WAIT: Duration = Duration::from_secs(1);
 /// vendor STA thread so recovery tears down and falls back to WASAPI on a fresh [`Ring`].
 #[cfg(any(windows, test))]
 const ASIO_STARTUP_DEADLINE: Duration = Duration::from_secs(5);
+/// Minimum external post-playback callback-stall deadline (`max(5 s, 2 * internal stall timeout)`)
+/// enforced by [`Output::alive`] after playback has started so a stalled ASIO driver that also
+/// hangs inside vendor `stop()` is still detected and recovered onto WASAPI.
+#[cfg(any(windows, test))]
+const ASIO_STALL_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How to open the output.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1426,22 +1431,36 @@ struct Control {
     /// Set by the output worker thread on exit (normal return or unwind) so callers can detect a
     /// dead worker even after [`OPEN_WAIT`] timed out.
     exited: AtomicBool,
-    /// When the worker control was created, for the external ASIO startup-progress deadline.
+    /// When the worker control was created, for the external ASIO playback-progress deadline.
     #[cfg(any(windows, test))]
     started_at: Instant,
-    /// Bounded startup deadline enforced by [`Output::alive`] outside the ASIO STA thread.
+    /// Bounded startup deadline enforced by [`Output::alive`] outside the ASIO STA thread before
+    /// the first real audio callback is seen.
     #[cfg(any(windows, test))]
     asio_startup_deadline: Duration,
+    /// Bounded post-playback callback-stall deadline in milliseconds (`>= max(5 s, 2 * internal
+    /// stall timeout)`) enforced by [`Output::alive`] outside the ASIO STA thread after playback
+    /// has started.
+    #[cfg(any(windows, test))]
+    asio_stall_deadline_ms: AtomicU64,
     /// Set by the ASIO audio callback (`render_buffer`) or pump loop once at least one real audio
     /// callback has executed for this worker.
     #[cfg(any(windows, test))]
     asio_first_callback_seen: AtomicBool,
-    /// Set once the external startup watchdog abandons a wedged ASIO worker so [`Output::alive`]
+    /// Monotonic milliseconds since `started_at` when the most recent ASIO audio callback was
+    /// observed (updated lock-free by `render_buffer` and `run_pump_with`).
+    #[cfg(any(windows, test))]
+    asio_last_callback_ms: AtomicU64,
+    /// Set `true` only while this worker actually owns the global ASIO callback slot (`SLOT`),
+    /// so a waiting opener that never acquired the slot cannot poison an active session's slot.
+    #[cfg(any(windows, test))]
+    owns_asio_slot: AtomicBool,
+    /// Set once the external progress watchdog abandons a wedged ASIO worker so [`Output::alive`]
     /// remains `false` and poisons/logs at most once.
     #[cfg(any(windows, test))]
-    asio_startup_timed_out: AtomicBool,
+    asio_progress_timed_out: AtomicBool,
     /// Set by the Windows ASIO worker when delayed startup failure, sustained callback stall,
-    /// pre-playback reset loop, startup timeout, or slot poisoning forced fallback to WASAPI.
+    /// pre-playback reset loop, progress timeout, or slot poisoning forced fallback to WASAPI.
     #[cfg(any(windows, test))]
     asio_fallback: AtomicBool,
     /// Devices opened, the first included.
@@ -1455,7 +1474,7 @@ impl Control {
     fn new(options: OutputOptions) -> Control {
         #[cfg(any(windows, test))]
         {
-            Self::with_asio_deadline(options, ASIO_STARTUP_DEADLINE)
+            Self::with_asio_deadlines(options, ASIO_STARTUP_DEADLINE, ASIO_STALL_DEADLINE)
         }
         #[cfg(not(any(windows, test)))]
         {
@@ -1472,8 +1491,18 @@ impl Control {
         }
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(test)]
     fn with_asio_deadline(options: OutputOptions, asio_startup_deadline: Duration) -> Control {
+        Self::with_asio_deadlines(options, asio_startup_deadline, ASIO_STALL_DEADLINE)
+    }
+
+    #[cfg(any(windows, test))]
+    fn with_asio_deadlines(
+        options: OutputOptions,
+        asio_startup_deadline: Duration,
+        asio_stall_deadline: Duration,
+    ) -> Control {
+        let stall_ms = u64::try_from(asio_stall_deadline.as_millis()).unwrap_or(u64::MAX);
         Control {
             options: Mutex::new(options),
             recheck: AtomicBool::new(false),
@@ -1484,8 +1513,11 @@ impl Control {
             exited: AtomicBool::new(false),
             started_at: Instant::now(),
             asio_startup_deadline,
+            asio_stall_deadline_ms: AtomicU64::new(stall_ms),
             asio_first_callback_seen: AtomicBool::new(false),
-            asio_startup_timed_out: AtomicBool::new(false),
+            asio_last_callback_ms: AtomicU64::new(0),
+            owns_asio_slot: AtomicBool::new(false),
+            asio_progress_timed_out: AtomicBool::new(false),
             asio_fallback: AtomicBool::new(false),
             opened: AtomicU32::new(0),
             #[cfg(test)]
@@ -1493,34 +1525,64 @@ impl Control {
         }
     }
 
-    /// External ASIO playback-progress deadline check run by [`Output::alive`] outside the vendor
-    /// STA thread. Returns `false` if an active ASIO output has neither delivered an audio
-    /// callback nor transitioned in-thread to WASAPI before `self.asio_startup_deadline`.
+    /// Records lock-free progress from an ASIO audio callback (`render_buffer` or `run_pump_with`).
     #[cfg(any(windows, test))]
-    fn check_asio_startup_deadline(&self, asio_active: bool) -> bool {
+    fn record_asio_callback(&self) {
+        let now_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.asio_last_callback_ms.store(now_ms, Ordering::Release);
+        if !self.asio_first_callback_seen.load(Ordering::Relaxed) {
+            self.asio_first_callback_seen.store(true, Ordering::Release);
+        }
+    }
+
+    /// External ASIO playback-progress deadline check run by [`Output::alive`] outside the vendor
+    /// STA thread. Returns `false` if an active ASIO output has not transitioned in-thread to
+    /// WASAPI and either has not delivered its first audio callback before
+    /// `self.asio_startup_deadline` or has stalled after playback started for at least
+    /// `self.asio_stall_deadline_ms`.
+    #[cfg(any(windows, test))]
+    fn check_asio_progress_deadline(&self, asio_active: bool) -> bool {
         if !asio_active {
             return true;
         }
-        if self.asio_startup_timed_out.load(Ordering::Acquire) {
+        if self.asio_progress_timed_out.load(Ordering::Acquire) {
             return false;
         }
-        if self.asio_first_callback_seen.load(Ordering::Acquire)
-            || self.asio_fallback.load(Ordering::Acquire)
-        {
+        if self.asio_fallback.load(Ordering::Acquire) {
             return true;
         }
-        if self.started_at.elapsed() < self.asio_startup_deadline {
+        let first_seen = self.asio_first_callback_seen.load(Ordering::Acquire);
+        let timed_out = if !first_seen {
+            self.started_at.elapsed() >= self.asio_startup_deadline
+        } else {
+            let last_ms = self.asio_last_callback_ms.load(Ordering::Acquire);
+            let now_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let stall_ms = self.asio_stall_deadline_ms.load(Ordering::Acquire);
+            now_ms.saturating_sub(last_ms) >= stall_ms
+        };
+        if !timed_out {
             return true;
         }
-        if !self.asio_startup_timed_out.swap(true, Ordering::AcqRel) {
+        if !self.asio_progress_timed_out.swap(true, Ordering::AcqRel) {
             self.asio_fallback.store(true, Ordering::Release);
             self.stop.store(true, Ordering::Release);
             #[cfg(windows)]
-            asio::poison_slot_external();
-            eprintln!(
-                "sound: ASIO worker delivered no audio callbacks within {:.1} s; falling back to WASAPI",
-                self.asio_startup_deadline.as_secs_f64()
-            );
+            if self.owns_asio_slot.load(Ordering::Acquire) {
+                asio::poison_slot_external();
+            }
+            if !first_seen {
+                eprintln!(
+                    "sound: ASIO worker delivered no audio callbacks within {:.1} s; falling back to WASAPI",
+                    self.asio_startup_deadline.as_secs_f64()
+                );
+            } else {
+                let stall_secs =
+                    self.asio_stall_deadline_ms.load(Ordering::Acquire) as f64 / 1000.0;
+                eprintln!(
+                    "sound: ASIO worker delivered no audio callbacks for {:.1} s; falling back to WASAPI",
+                    stall_secs
+                );
+            }
         }
         false
     }
@@ -2092,7 +2154,8 @@ impl Output {
 
     /// Whether the output's worker thread is still alive. Returns `false` if the worker exited
     /// unexpectedly or panicked after [`OPEN_WAIT`] timed out, or if an active ASIO output failed
-    /// to deliver its first real audio callback within [`ASIO_STARTUP_DEADLINE`].
+    /// to deliver its first real audio callback within [`ASIO_STARTUP_DEADLINE`] or stalled past
+    /// its post-playback callback deadline.
     pub fn alive(&self) -> bool {
         #[cfg(windows)]
         {
@@ -2100,7 +2163,7 @@ impl Output {
             if slot.control.exited.load(Ordering::Acquire) {
                 return false;
             }
-            slot.control.check_asio_startup_deadline(slot.asio)
+            slot.control.check_asio_progress_deadline(slot.asio)
         }
         #[cfg(not(windows))]
         {
@@ -2108,7 +2171,7 @@ impl Output {
                 return false;
             }
             #[cfg(test)]
-            if !self.control.check_asio_startup_deadline(self.asio_active) {
+            if !self.control.check_asio_progress_deadline(self.asio_active) {
                 return false;
             }
             true
@@ -4202,13 +4265,15 @@ mod tests {
             ..OutputOptions::default()
         };
 
-        // 1. Wedged ASIO worker that never delivers a callback (simulating hung vendor `init()`).
+        // 1. Wedged ASIO worker that acquired the slot and never delivers a callback (simulating
+        // hung vendor `createBuffers()`/`start()`).
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_gate = gate.clone();
         let control = Arc::new(Control::with_asio_deadline(
             asio_opts.clone(),
             Duration::from_millis(120),
         ));
+        control.owns_asio_slot.store(true, Ordering::Release);
         let out = Output::open_by_with_control(
             asio_opts.clone(),
             Arc::new(Ring::new()),
@@ -4256,11 +4321,11 @@ mod tests {
         #[cfg(windows)]
         assert!(
             asio::is_slot_poisoned(),
-            "external startup timeout must poison ASIO slot so recovery falls back to WASAPI"
+            "external startup timeout must poison ASIO slot when worker owns it"
         );
         drop(out);
 
-        // 2. Active ASIO worker that delivered at least one real callback stays alive past deadline.
+        // 2. Active ASIO worker delivering real callbacks stays alive past startup deadline.
         let ok_ctl = Arc::new(Control::with_asio_deadline(
             asio_opts.clone(),
             Duration::from_millis(40),
@@ -4273,8 +4338,9 @@ mod tests {
                 let wctl = ctl.clone();
                 Player::spawn(ctl, move |tx| {
                     let _ = tx.send(First::Opened(info()));
-                    wctl.asio_first_callback_seen.store(true, Ordering::Release);
+                    wctl.record_asio_callback();
                     while !wctl.stopping() {
+                        wctl.record_asio_callback();
                         std::thread::sleep(Duration::from_millis(5));
                     }
                 })
@@ -4315,5 +4381,133 @@ mod tests {
             "in-thread WASAPI fallback must stay alive past ASIO startup deadline"
         );
         drop(fb_out);
+    }
+
+    /// Even after an ASIO driver delivers healthy callbacks past startup, if callbacks later stall
+    /// and vendor `stop()` blocks forever on the STA thread, [`Output::alive`] must still detect
+    /// the post-playback stall externally, return `false`, and mark WASAPI fallback.
+    #[test]
+    fn asio_external_watchdog_detects_post_playback_stall_with_blocked_stop() {
+        use std::sync::Condvar;
+
+        #[cfg(windows)]
+        let _slot_guard = asio::test_slot_lock();
+        #[cfg(windows)]
+        struct SlotCleanup;
+        #[cfg(windows)]
+        impl Drop for SlotCleanup {
+            fn drop(&mut self) {
+                asio::reset_test_slot();
+            }
+        }
+        #[cfg(windows)]
+        let _slot_cleanup = SlotCleanup;
+
+        let asio_opts = OutputOptions {
+            asio: true,
+            ..OutputOptions::default()
+        };
+
+        let playing = Arc::new(AtomicBool::new(true));
+        let stop_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_playing = playing.clone();
+        let worker_stop_gate = stop_gate.clone();
+
+        let control = Arc::new(Control::with_asio_deadlines(
+            asio_opts.clone(),
+            Duration::from_millis(80),
+            Duration::from_millis(120),
+        ));
+        control.owns_asio_slot.store(true, Ordering::Release);
+
+        let out = Output::open_by_with_control(
+            asio_opts.clone(),
+            Arc::new(Ring::new()),
+            control.clone(),
+            move |_ring, ctl| {
+                let wctl = ctl.clone();
+                Player::spawn(ctl, move |tx| {
+                    let _ = tx.send(First::Opened(info()));
+                    // Phase 1: healthy playback callbacks advancing `asio_last_callback_ms`.
+                    while worker_playing.load(Ordering::Acquire) {
+                        wctl.record_asio_callback();
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    // Phase 2: callbacks stopped and vendor `stop()` hangs indefinitely on the STA
+                    // thread before `asio_fallback` can be set in-thread.
+                    let (lock, cv) = &*worker_stop_gate;
+                    let mut release = lock.lock().unwrap();
+                    while !*release {
+                        release = cv.wait(release).unwrap();
+                    }
+                })
+            },
+        )
+        .expect("post-playback stall test output spawned");
+
+        struct Cleanup {
+            playing: Arc<AtomicBool>,
+            stop_gate: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                self.playing.store(false, Ordering::Release);
+                let (lock, cv) = &*self.stop_gate;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+        }
+        let _cleanup = Cleanup {
+            playing: playing.clone(),
+            stop_gate,
+        };
+
+        // Stay alive well past the 80 ms startup deadline while callbacks are actively firing.
+        std::thread::sleep(Duration::from_millis(130));
+        assert!(control.asio_first_callback_seen.load(Ordering::Acquire));
+        assert!(
+            out.alive(),
+            "healthy ASIO playback must stay alive past startup deadline"
+        );
+
+        // Stall callbacks and wedge inside simulated vendor `stop()`.
+        playing.store(false, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(180));
+        assert!(
+            !out.alive(),
+            "external watchdog must detect post-playback callback stall even when stop() hangs"
+        );
+        assert!(
+            !out.alive(),
+            "alive() must remain false on subsequent ticks after post-playback stall"
+        );
+        assert!(control.asio_fallback.load(Ordering::Acquire));
+        assert!(control.stopping());
+        #[cfg(windows)]
+        assert!(
+            asio::is_slot_poisoned(),
+            "owning worker timing out on post-playback stall must poison ASIO slot"
+        );
+        drop(out);
+
+        // Verify a non-owning Control hitting its deadline marks fallback/dead WITHOUT poisoning
+        // the ASIO slot.
+        #[cfg(windows)]
+        asio::reset_test_slot();
+        let waiter_ctl = Arc::new(Control::with_asio_deadlines(
+            asio_opts,
+            Duration::from_millis(30),
+            Duration::from_millis(30),
+        ));
+        assert!(!waiter_ctl.owns_asio_slot.load(Ordering::Acquire));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!waiter_ctl.check_asio_progress_deadline(true));
+        assert!(waiter_ctl.asio_fallback.load(Ordering::Acquire));
+        assert!(waiter_ctl.stopping());
+        #[cfg(windows)]
+        assert!(
+            !asio::is_slot_poisoned(),
+            "non-owning opener timing out must NEVER poison an active ASIO slot"
+        );
     }
 }

@@ -465,8 +465,9 @@ impl GilrsAxisFilter {
 }
 
 /// View over [`RawGamepadState`] and its sequentially filtered [`GilrsAxisFilter`] axes:
-/// exposes exact `gilrs` `Jitter` + `deadzone` sequential state when `"No deadzone, exact"` is
-/// off, and passes raw stick values straight through when on.
+/// exposes exact `gilrs` `Jitter` + `deadzone` sequential state (including `gilrs`'s default
+/// analog trigger deadzone/rescaling on `LeftTrigger2`/`RightTrigger2`) when `"No deadzone,
+/// exact"` is off, and passes raw stick and trigger values straight through when on.
 pub struct FilteredRawState<'a> {
     pub state: &'a RawGamepadState,
     pub filtered_axes: &'a [f32; bindings::AXES.len()],
@@ -481,7 +482,19 @@ impl GamepadState for FilteredRawState<'_> {
 
     #[inline]
     fn button_value(&self, b: gilrs::Button) -> f32 {
-        self.state.button_value(b)
+        let raw = self.state.button_value(b);
+        if !self.exact
+            && matches!(
+                b,
+                gilrs::Button::LeftTrigger2 | gilrs::Button::RightTrigger2
+            )
+        {
+            apply_radial_deadzone(raw, 0.0, DEFAULT_DEADZONE)
+                .0
+                .clamp(0.0, 1.0)
+        } else {
+            raw
+        }
     }
 
     #[inline]
@@ -2872,6 +2885,13 @@ mod tests {
                     let i = axis_index(a).unwrap();
                     out.axes[i] = self.axis_data[i].unwrap_or(0.0);
                 }
+                for trigger in [Button::LeftTrigger2, Button::RightTrigger2] {
+                    let i = button_index(trigger).unwrap();
+                    out.button_values[i] =
+                        apply_radial_deadzone(template.button_values[i], 0.0, DEFAULT_DEADZONE)
+                            .0
+                            .clamp(0.0, 1.0);
+                }
                 out
             }
         }
@@ -2969,7 +2989,7 @@ mod tests {
 
             let filtered = seq_filter.view(&raw, false);
             let ref_state = seq_ref.as_state(&raw);
-            assert!((filtered.button_value(Button::LeftTrigger2) - 0.05).abs() < 1e-5);
+            assert_eq!(filtered.button_value(Button::LeftTrigger2), 0.0);
 
             let got_default = bindings.pad(&bindings::GamepadReader {
                 state: &filtered,
@@ -2990,6 +3010,7 @@ mod tests {
             let exact = seq_filter.view(&raw, true);
             assert_eq!(exact.axis_value(Axis::LeftStickX), lx);
             assert_eq!(exact.axis_value(Axis::LeftStickY), ly);
+            assert!((exact.button_value(Button::LeftTrigger2) - 0.05).abs() < 1e-5);
             let got_exact = bindings.pad(&bindings::GamepadReader {
                 state: &exact,
                 taps: &[],
@@ -3004,6 +3025,99 @@ mod tests {
                 got_exact, want_exact,
                 "exact PadStatus mismatch at step {idx}: ({lx}, {ly}, {rx}, {ry})"
             );
+        }
+    }
+
+    /// Reproduces A-F7: in default mode, analog triggers (`LeftTrigger2`/`RightTrigger2`) must
+    /// match `gilrs` 0.11.2's default `0.1` deadzone + rescaling (`0.05 -> 0`, `0.55 -> 0.5`),
+    /// while exact mode preserves raw unscaled trigger travel.
+    #[test]
+    fn default_mode_analog_triggers_apply_gilrs_deadzone_and_rescaling() {
+        let bindings = bindings::Bindings::gamepad();
+        let gilrs_trigger_dz = |v: f32| -> f32 {
+            let mag = (v * v).sqrt().clamp(0.0, 1.0);
+            if mag <= DEFAULT_DEADZONE {
+                0.0
+            } else {
+                let norm = ((mag - DEFAULT_DEADZONE) / (1.0 - DEFAULT_DEADZONE)) / mag;
+                (v * norm).clamp(0.0, 1.0)
+            }
+        };
+
+        // 1. Sub-deadzone travel (`0.05`) produces 0 in default mode and unscaled travel in exact mode.
+        let mut raw = RawGamepadState::default();
+        raw.set_trigger(Button::LeftTrigger2, 0.05);
+        raw.set_trigger(Button::RightTrigger2, 0.55);
+        raw.set_button(Button::South, true);
+        let filter = GilrsAxisFilter::from_state(&raw);
+
+        let default_view = filter.view(&raw, false);
+        assert_eq!(default_view.button_value(Button::LeftTrigger2), 0.0);
+        assert_eq!(
+            default_view.button_value(Button::RightTrigger2).to_bits(),
+            gilrs_trigger_dz(0.55).to_bits()
+        );
+        assert!(
+            (default_view.button_value(Button::RightTrigger2) - 0.5).abs() < 1e-6,
+            "0.55 raw trigger should rescale to 0.5, got {}",
+            default_view.button_value(Button::RightTrigger2)
+        );
+        assert_eq!(default_view.button_value(Button::South), 1.0);
+
+        let default_pad = bindings.pad(&bindings::GamepadReader {
+            state: &default_view,
+            taps: &[],
+            exact: false,
+        });
+        assert_eq!(
+            default_pad.trigger_left, 0,
+            "0.05 normalized trigger travel must produce 0 in default mode (matching gilrs)"
+        );
+        assert_eq!(
+            default_pad.trigger_right,
+            (gilrs_trigger_dz(0.55) * 255.0) as u8,
+            "0.55 normalized trigger travel must rescale identically to gilrs"
+        );
+        assert_eq!(default_pad.trigger_right, 127);
+
+        // 2. Exact mode preserves unscaled travel for both triggers.
+        let exact_view = filter.view(&raw, true);
+        assert!((exact_view.button_value(Button::LeftTrigger2) - 0.05).abs() < 1e-6);
+        assert!((exact_view.button_value(Button::RightTrigger2) - 0.55).abs() < 1e-6);
+        let exact_pad = bindings.pad(&bindings::GamepadReader {
+            state: &exact_view,
+            taps: &[],
+            exact: true,
+        });
+        assert_eq!(
+            exact_pad.trigger_left,
+            crate::boxes::byte_of_fraction(f64::from(0.05f32))
+        );
+        assert_eq!(
+            exact_pad.trigger_right,
+            crate::boxes::byte_of_fraction(f64::from(0.55f32))
+        );
+        assert!(exact_pad.trigger_left > 0);
+        assert!(exact_pad.trigger_right > default_pad.trigger_right);
+
+        // 3. Full travel (`1.0`) still reaches 255 and trigger click in both modes.
+        let mut full = RawGamepadState::default();
+        full.set_trigger(Button::LeftTrigger2, 1.0);
+        full.set_trigger(Button::RightTrigger2, 1.0);
+        let full_filter = GilrsAxisFilter::from_state(&full);
+        for exact in [false, true] {
+            let view = full_filter.view(&full, exact);
+            assert_eq!(view.button_value(Button::LeftTrigger2), 1.0);
+            assert_eq!(view.button_value(Button::RightTrigger2), 1.0);
+            let pad = bindings.pad(&bindings::GamepadReader {
+                state: &view,
+                taps: &[],
+                exact,
+            });
+            assert_eq!(pad.trigger_left, 255);
+            assert_eq!(pad.trigger_right, 255);
+            assert_eq!(pad.button & bindings::L, bindings::L);
+            assert_eq!(pad.button & bindings::R, bindings::R);
         }
     }
 
