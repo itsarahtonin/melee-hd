@@ -840,21 +840,22 @@ impl App {
         self.front.as_ref().is_some_and(|f| f.panel.open)
     }
 
-    /// True when the Settings panel is open AND should pause Melee's simulation (explicitly enabled
-    /// by `pause_on_settings`, or halted / replay viewer / booting / restoring / no session).
+    /// True when the Settings panel is open AND should pause the simulation loop (explicitly
+    /// enabled by `pause_on_settings`, or halted / non-playing replay / booting / restoring / no
+    /// session).
     fn panel_pauses(&self) -> bool {
         let Some(f) = &self.front else {
             return false;
         };
-        if !f.panel.open {
-            return false;
-        }
-        f.panel.settings.pause_on_settings
-            || f.panel.halted
-            || self.viewer.is_some()
-            || !self.has_session()
-            || self.booting.is_some()
-            || self.restoring.is_some()
+        panel_should_pause(
+            f.panel.open,
+            f.panel.settings.pause_on_settings,
+            f.panel.halted,
+            self.viewer.as_ref().map(viewer::Viewer::plays),
+            self.has_session(),
+            self.booting.is_some(),
+            self.restoring.is_some(),
+        )
     }
 
     /// Expected interval between presented frames in milliseconds for the scrolling pacing graph.
@@ -2933,11 +2934,12 @@ impl App {
             draws: draws.len(),
         };
         let scan = self.scan.as_mut().map(|s| (s, meta));
-        // The replay viewer's bar (never with `--hide-seekbar`) and in-game player name plates
-        // (presentation-only, fading out while the seek bar is visible).
+        // The replay viewer's bar (hidden while the settings panel is open or with
+        // `--hide-seekbar`) and in-game player name plates (presentation-only, fading out while
+        // the seek bar is visible).
         let bar_now = Instant::now();
         let bar = (self.viewer.as_ref())
-            .filter(|v| v.bar_shows(bar_now) && !self.args.hide_seekbar)
+            .filter(|v| !panel_open && v.bar_shows(bar_now) && !self.args.hide_seekbar)
             .map(|v| v.bar_text(self.ticks));
         let (name_plates, name_alpha, name_fade_repaint) = if let Some(v) = self.viewer.as_mut() {
             if self.show_player_names && !panel_open {
@@ -3560,9 +3562,10 @@ impl App {
         self.sync_cursor(Instant::now());
     }
 
-    /// Opens the settings panel over the game (pausing Melee only when `pause_on_settings` is on,
-    /// halted, or in the replay viewer). Never blocks the event loop on an in-flight async scene
-    /// load; `about_to_wait` lands the finished load non-blockingly in the background.
+    /// Opens the settings panel over the game (pausing playback only when `pause_on_settings` is
+    /// on, halted, or the replay is already paused/seeking/finished). Never blocks the event loop
+    /// on an in-flight async scene load; `about_to_wait` lands the finished load non-blockingly in
+    /// the background.
     fn open_panel(&mut self) {
         let Some(f) = &mut self.front else { return };
         f.panel.open = true;
@@ -3699,7 +3702,7 @@ impl App {
         self.viewer_pads.reset(&pads);
         self.inputs
             .rumble(host_rumble(self.motors, false, self.is_replay_session()));
-        if was_paused {
+        if was_paused && self.viewer.as_ref().is_none_or(viewer::Viewer::plays) {
             self.live.reset_pacing_gap();
             self.start_clock();
             self.start_pacing(self.pacing_mode());
@@ -3765,7 +3768,6 @@ impl App {
     /// closes (the display settings again, applied as they changed while it showed).
     fn apply(&mut self, s: &front::Settings) {
         self.inputs.set_config(s.controllers.clone());
-        self.displayed = None;
         self.apply_display(display::Display::of(s, present::opengl()), true);
         self.delay = melee_input::Delay::new(s.added_delay);
         self.sim_delay_frames = crt_feel::snap_sim_delay(s.sim_delay);
@@ -4062,11 +4064,18 @@ impl App {
                 .or_else(|| display::preset_meter(present::preset_loading_since(), now)),
         );
         f.panel.playing = self.replay.clone();
-        f.panel.viewer = self.viewer.as_ref().map(|v| front::ViewerView {
-            paused: v.paused,
-            speed: v.speed,
-            position: v.position(v.seek.map_or(self.ticks, |s| s.target)),
-            stats: v.stats.clone(),
+        let panel_open = f.panel.open;
+        let pause_on_settings = f.panel.settings.pause_on_settings;
+        let halted = f.panel.halted;
+        f.panel.viewer = self.viewer.as_ref().map(|v| {
+            let (paused, _) =
+                panel_viewer_state(v.paused, v.plays(), panel_open, pause_on_settings, halted);
+            front::ViewerView {
+                paused,
+                speed: v.speed,
+                position: v.position(v.seek.map_or(self.ticks, |s| s.target)),
+                stats: v.stats.clone(),
+            }
         });
         // Melee's ruleset (set aside while a replay plays); while it powers on or during a
         // direct replay launch without Melee booted, fall back to the setting's.
@@ -4216,6 +4225,7 @@ impl App {
             if pauses_now != self.panel_was_paused {
                 self.panel_was_paused = pauses_now;
                 self.live.reset_pacing_gap();
+                self.sync_ahead_playback();
                 if !pauses_now {
                     self.start_clock();
                     self.start_pacing(self.pacing_mode());
@@ -4470,8 +4480,22 @@ impl App {
             Action::BackToMelee => self.end_replay(None, event_loop),
             Action::Viewer(c) => {
                 self.viewer_control(c);
-                // Play goes on with the replay: the panel closes.
-                if c == viewer::Control::Play {
+                // When the settings panel itself holds playback paused, clicking Play resumes
+                // immediately by closing the panel; otherwise Play resumes live beside the panel.
+                let close_on_play = c == viewer::Control::Play
+                    && self.front.as_ref().is_some_and(|f| {
+                        let v_paused = self.viewer.as_ref().is_some_and(|v| v.paused);
+                        let v_plays = self.viewer.as_ref().is_some_and(viewer::Viewer::plays);
+                        panel_viewer_state(
+                            v_paused,
+                            v_plays,
+                            f.panel.open,
+                            f.panel.settings.pause_on_settings,
+                            f.panel.halted,
+                        )
+                        .1
+                    });
+                if close_on_play {
                     self.close_panel();
                 }
             }
@@ -5204,6 +5228,9 @@ impl App {
         if !plays {
             self.show_still_if_unchanged();
         }
+        if self.panel_open() {
+            self.panel_was_paused = self.panel_pauses();
+        }
         self.sync_ahead_playback();
         if let Some(s) = &self.shown {
             s.window.request_redraw();
@@ -5487,12 +5514,15 @@ impl App {
                         self.draw_frame(&f.draws, Instant::now(), None);
                     }
                     self.keep_still(f);
-                    let v = self.viewer.as_ref().expect("the viewer");
-                    if v.plays() {
+                    let plays = self.viewer.as_ref().is_some_and(viewer::Viewer::plays);
+                    if plays && !self.panel_pauses() {
                         self.viewer_resume();
                     } else {
                         self.viewer_sound();
                         self.show_still_if_unchanged();
+                    }
+                    if self.panel_open() {
+                        self.panel_was_paused = self.panel_pauses();
                     }
                     self.sync_ahead_playback();
                     if let Some(s) = &self.shown {
@@ -5646,6 +5676,7 @@ impl App {
                 f.panel.message_ok = false;
             }
             let s = f.panel.settings.clone();
+            self.displayed = None;
             self.apply(&s);
         }
         self.power_on();
@@ -6333,7 +6364,16 @@ impl ApplicationHandler for App {
                     false,
                 );
             }
-            if !self.ended() {
+            if std::mem::take(&mut self.panel_settings_dirty) {
+                self.apply_live_panel_settings();
+            }
+            while let Some(action) = self.pending_panel_actions.pop_front() {
+                self.act(action, event_loop);
+                if self.quit {
+                    return;
+                }
+            }
+            if !self.ended() && !self.panel_pauses() {
                 event_loop.set_control_flow(ControlFlow::Poll);
                 return;
             }
@@ -6449,8 +6489,16 @@ impl ApplicationHandler for App {
             v.show_bar();
             eprintln!("the replay ended: it stays on its last frame");
             self.viewer_hold(true);
+            if self.panel_open() {
+                self.panel_was_paused = self.panel_pauses();
+            }
             self.sync_ahead_playback();
             self.show_still_if_unchanged();
+            if self.panel_open()
+                && let Some(s) = &self.shown
+            {
+                s.window.request_redraw();
+            }
         }
         if self.viewer.as_ref().is_some_and(|v| v.finished) && !paneled {
             let now = Instant::now();
@@ -6623,6 +6671,43 @@ fn host_rumble(motors: [bool; 4], panel_open: bool, replay: bool) -> [bool; 4] {
     } else {
         motors
     }
+}
+
+/// Whether an open settings panel pauses the simulation loop.
+fn panel_should_pause(
+    panel_open: bool,
+    pause_on_settings: bool,
+    halted: bool,
+    viewer_playing: Option<bool>,
+    has_session: bool,
+    booting: bool,
+    restoring: bool,
+) -> bool {
+    if !panel_open {
+        return false;
+    }
+    pause_on_settings
+        || halted
+        || viewer_playing == Some(false)
+        || !has_session
+        || booting
+        || restoring
+}
+
+/// Returns `(shown_paused, close_on_play)` for the Recordings tab's Pause/Play button:
+/// `shown_paused` is true whenever the replay is effectively paused (either explicitly or because
+/// `pause_on_settings` / halt freezes playback), and `close_on_play` closes the panel on Play
+/// only when `pause_on_settings` was holding playback paused and the replay can now play.
+fn panel_viewer_state(
+    viewer_paused: bool,
+    viewer_playing: bool,
+    panel_open: bool,
+    pause_on_settings: bool,
+    halted: bool,
+) -> (bool, bool) {
+    let shown_paused = viewer_paused || (panel_open && (pause_on_settings || halted));
+    let close_on_play = pause_on_settings && viewer_playing;
+    (shown_paused, close_on_play)
 }
 
 /// What a power-on runs with: the command line's `args`, with the panel's `settings` (when
@@ -7959,5 +8044,74 @@ mod unit_tests {
         let both = boot_notice(true, Some("Replay warning")).unwrap();
         assert!(both.contains("Modified disc image"));
         assert!(both.contains("Replay warning"));
+    }
+
+    #[test]
+    fn panel_pause_honors_setting_for_playing_replays() {
+        // Playing replay with pause_on_settings off stays live beside the left-docked panel.
+        assert!(!panel_should_pause(
+            true,
+            false,
+            false,
+            Some(true),
+            true,
+            false,
+            false
+        ));
+        // Playing replay with pause_on_settings on freezes while the panel is open.
+        assert!(panel_should_pause(
+            true,
+            true,
+            false,
+            Some(true),
+            true,
+            false,
+            false
+        ));
+        // Paused / finished / seeking replay always uses the paused panel draw path.
+        assert!(panel_should_pause(
+            true,
+            false,
+            false,
+            Some(false),
+            true,
+            false,
+            false
+        ));
+        // Closed panel never reports paused-by-panel.
+        assert!(!panel_should_pause(
+            false,
+            true,
+            true,
+            Some(false),
+            false,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn panel_viewer_button_matches_effective_pause_and_close_behavior() {
+        // pause_on_settings off + playing replay -> shows Pause, Play keeps panel open.
+        assert_eq!(
+            panel_viewer_state(false, true, true, false, false),
+            (false, false)
+        );
+        // pause_on_settings off + paused replay -> shows Play, clicking Play stays open.
+        assert_eq!(
+            panel_viewer_state(true, false, true, false, false),
+            (true, false)
+        );
+        // pause_on_settings on + unpaused replay -> panel holds it frozen, so button shows Play
+        // (never a dead Pause button) and clicking Play closes the panel in one click.
+        assert_eq!(
+            panel_viewer_state(false, true, true, true, false),
+            (true, true)
+        );
+        // pause_on_settings on + finished replay (cannot play) -> shows Play, does not close.
+        assert_eq!(
+            panel_viewer_state(true, false, true, true, false),
+            (true, false)
+        );
     }
 }

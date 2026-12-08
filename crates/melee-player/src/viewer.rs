@@ -2468,6 +2468,103 @@ fn bar_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     )
 }
 
+/// Draws a styled keycap or controller-button pill inside the replay shortcut legend.
+fn keycap(ui: &mut egui::Ui, label: &str) {
+    egui::Frame::new()
+        .fill(egui::Color32::from_rgb(44, 50, 62))
+        .stroke(egui::Stroke::new(
+            1.0,
+            egui::Color32::from_rgb(108, 118, 138),
+        ))
+        .corner_radius(3.5)
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(label)
+                    .color(egui::Color32::from_gray(244))
+                    .monospace()
+                    .small()
+                    .strong(),
+            );
+        });
+}
+
+/// Renders the structured keyboard and controller shortcut legend shown when hovering `?`.
+fn paint_shortcuts_tooltip(ui: &mut egui::Ui) {
+    use crate::text::Text;
+
+    let dpad = Text::ViewerShortcutDpad.get();
+    let dpad_right = format!("{dpad} \u{2192}");
+    let dpad_left = format!("{dpad} \u{2190}");
+    let dpad_up_down = format!("{dpad} \u{2191} / \u{2193}");
+
+    let header = |s: &str| {
+        egui::RichText::new(s)
+            .color(egui::Color32::from_gray(168))
+            .small()
+            .strong()
+    };
+    let action = |s: &str| {
+        egui::RichText::new(s)
+            .color(egui::Color32::from_gray(232))
+            .small()
+    };
+    let keys_cell = |ui: &mut egui::Ui, keys: &[&str]| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for k in keys {
+                keycap(ui, k);
+            }
+        });
+    };
+
+    egui::Grid::new("replay-shortcuts-tooltip")
+        .num_columns(3)
+        .spacing([14.0, 5.0])
+        .show(ui, |ui| {
+            ui.label("");
+            ui.label(header(Text::Keyboard.get()));
+            ui.label(header(Text::ViewerShortcutController.get()));
+            ui.end_row();
+
+            let rows: [(&str, &[&str], &[&str]); 6] = [
+                (
+                    Text::ViewerShortcutPlayPause.get(),
+                    &[Text::ViewerShortcutSpace.get()],
+                    &["A"],
+                ),
+                (
+                    Text::ViewerShortcutStepFrame.get(),
+                    &["."],
+                    &[dpad_right.as_str()],
+                ),
+                (
+                    Text::ViewerShortcutHoldRewind.get(),
+                    &[","],
+                    &[dpad_left.as_str()],
+                ),
+                (
+                    Text::ViewerShortcutSeek5s.get(),
+                    &["\u{2190}", "\u{2192}"],
+                    &["L", "R"],
+                ),
+                (
+                    Text::Speed.get(),
+                    &["\u{2191}", "\u{2193}"],
+                    &[dpad_up_down.as_str()],
+                ),
+                (Text::ViewerShortcutSettings.get(), &["Esc"], &["Start"]),
+            ];
+
+            for (label, kb, pad) in rows {
+                ui.label(action(label));
+                keys_cell(ui, kb);
+                keys_cell(ui, pad);
+                ui.end_row();
+            }
+        });
+}
+
 /// Paints a custom vector Play triangle or Pause double-bar button (font-independent).
 fn play_pause_button(ui: &mut egui::Ui, paused: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 22.0), egui::Sense::click());
@@ -2956,11 +3053,6 @@ fn overlay_ui(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
-                                    let help_tip = format!(
-                                        "{}\n{}",
-                                        crate::text::Text::ViewerKeys.get(),
-                                        crate::text::Text::ViewerPad.get()
-                                    );
                                     let help_btn = egui::Button::new(
                                         egui::RichText::new("?")
                                             .color(egui::Color32::from_gray(215))
@@ -2974,7 +3066,7 @@ fn overlay_ui(
                                     ))
                                     .corner_radius(11.0)
                                     .min_size(egui::vec2(22.0, 22.0));
-                                    ui.add(help_btn).on_hover_text(help_tip);
+                                    ui.add(help_btn).on_hover_ui(paint_shortcuts_tooltip);
 
                                     ui.label(
                                         egui::RichText::new(shown_time)
@@ -5094,6 +5186,73 @@ mod tests {
         assert!(
             p_top_gap > 0.0 && p_bottom_gap > 0.0 && (p_top_gap - p_bottom_gap).abs() < 1.0,
             "name plate must sit equidistantly below % HUD (top_gap={p_top_gap:.2}, bottom_gap={p_bottom_gap:.2})"
+        );
+    }
+
+    #[test]
+    fn help_button_hover_renders_styled_keycap_grid() {
+        let ctx = crate::ui::context();
+        let text = BarText {
+            status: "Paused".into(),
+            time: "0:05 (frame 177) / 0:20".into(),
+            progress: 0.25,
+            meter: None,
+            markers: Vec::new(),
+            position: Position {
+                tick: 300,
+                frame: 177,
+                offset: 124,
+                end: 1200,
+                first: -123,
+                last: 1076,
+            },
+            paused: true,
+            speed: Speed::Normal,
+            has_panel: true,
+        };
+        let mut scrub = ScrubState::default();
+        let t0 = Instant::now();
+        let make_input = |events: Vec<egui::Event>, secs: f64| {
+            let (mut inp, _) = crate::present::overlay_input(&ctx, 1920, 1080, 1.0);
+            inp.events = events;
+            inp.time = Some(secs);
+            inp
+        };
+        let _ = bar_ui(&ctx, make_input(Vec::new(), 0.0), &text, &mut scrub, t0);
+        let (area, _, baseline) =
+            bar_ui(&ctx, make_input(Vec::new(), 0.016), &text, &mut scrub, t0);
+        let baseline_rects = baseline
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::epaint::Shape::Rect(_)))
+            .count();
+
+        // Hover over the `?` badge and advance past egui's tooltip hover delay.
+        let help_pos = egui::pos2(area.right() - 12.0 - 11.0, area.bottom() - 8.0 - 11.0);
+        let _ = bar_ui(
+            &ctx,
+            make_input(vec![egui::Event::PointerMoved(help_pos)], 0.05),
+            &text,
+            &mut scrub,
+            t0 + Duration::from_millis(50),
+        );
+        let (_, _, hovered) = bar_ui(
+            &ctx,
+            make_input(Vec::new(), 1.0),
+            &text,
+            &mut scrub,
+            t0 + Duration::from_secs(1),
+        );
+        let hovered_rects = hovered
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::epaint::Shape::Rect(_)))
+            .count();
+        // Tooltip container + 15 keycap pill frames (Space, ., ,, ←, →, ↑, ↓, Esc, A, D-pad →,
+        // D-pad ←, L, R, D-pad ↑ / ↓, Start) must appear on hover.
+        assert!(
+            hovered_rects >= baseline_rects + 15,
+            "expected keycap pill frames in shortcut tooltip (baseline={baseline_rects}, hovered={hovered_rects})"
         );
     }
 }

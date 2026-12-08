@@ -487,7 +487,8 @@ enum StatsTab {
 }
 
 /// The replay viewer's controls under "Playing NAME." ([`crate::viewer`]): Pause or Play (which
-/// closes the panel), Frame advance, Rewind (a frame back), the speed, and the seek bar with the
+/// closes the panel when `pause_on_settings` holds playback paused, or toggles live beside the
+/// panel otherwise), Frame advance, Rewind (a frame back), the speed, and the seek bar with the
 /// time and the frame. What was pressed.
 fn viewer_controls(
     ui: &mut egui::Ui,

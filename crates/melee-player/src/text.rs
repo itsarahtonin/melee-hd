@@ -807,9 +807,15 @@ texts! {
     StatsRulesPlayerCodes = "+players' codes";
     StatsRulesPal = "PAL";
     StatsCpuLevel = "CPU {level}";
-    /// The keys' and the controller's help lines.
-    ViewerKeys = "Space pauses, . steps a frame, , rewinds, left and right seek five seconds, up and down change the speed";
-    ViewerPad = "Controller: A pauses, D-pad right steps, D-pad left rewinds, L and R seek, D-pad up and down change the speed, Start opens the settings";
+    /// The replay bar's `?` shortcut legend headers, keycap names, and action labels.
+    ViewerShortcutController = "Controller";
+    ViewerShortcutSpace = "Space";
+    ViewerShortcutDpad = "D-pad";
+    ViewerShortcutPlayPause = "Play / pause";
+    ViewerShortcutStepFrame = "Step frame";
+    ViewerShortcutHoldRewind = "Hold to rewind";
+    ViewerShortcutSeek5s = "Seek 5 s";
+    ViewerShortcutSettings = "Settings";
     /// Interactive replay overlay bar buttons, tooltips, and seek-track hover labels.
     ViewerBarPlayHover = "Play (Space)";
     ViewerBarPauseHover = "Pause (Space)";
