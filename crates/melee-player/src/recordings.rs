@@ -1276,7 +1276,6 @@ fn stats_kills_player_table(
                         .and_then(melee_slippi::stats::move_name)
                         .unwrap_or("—")
                 };
-                let dir_label = s.kill_direction.map_or("—", |d| d.arrow());
                 let pct_label = format!("{:.0}%", s.end_percent.unwrap_or(s.current_percent));
                 let hover = Text::StatsKillSeekHover.with(&[("frame", &end_frame)]);
 
@@ -1291,7 +1290,30 @@ fn stats_kills_player_table(
                     egui::RichText::new(move_label)
                 };
                 clicked |= clickable_cell(ui, move_rich, &hover).clicked();
-                clicked |= clickable_cell(ui, egui::RichText::new(dir_label), &hover).clicked();
+                if let Some(dir) = s.kill_direction {
+                    let arrow_dir = match dir {
+                        melee_slippi::stats::KillDirection::Up => crate::viewer::ArrowDir::Up,
+                        melee_slippi::stats::KillDirection::Down => crate::viewer::ArrowDir::Down,
+                        melee_slippi::stats::KillDirection::Left => crate::viewer::ArrowDir::Left,
+                        melee_slippi::stats::KillDirection::Right => crate::viewer::ArrowDir::Right,
+                    };
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+                    let resp = resp.on_hover_text(&hover);
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    crate::viewer::paint_arrow_in(
+                        ui.painter(),
+                        rect.center(),
+                        4.5,
+                        arrow_dir,
+                        ui.visuals().text_color(),
+                    );
+                    clicked |= resp.clicked();
+                } else {
+                    clicked |= clickable_cell(ui, egui::RichText::new("—"), &hover).clicked();
+                }
                 clicked |= clickable_cell(ui, egui::RichText::new(pct_label), &hover).clicked();
                 ui.end_row();
 
@@ -1424,7 +1446,7 @@ fn stats_openings_player_table(
                         .iter()
                         .map(|m| melee_slippi::stats::move_name(m.move_id).unwrap_or("?"))
                         .collect();
-                    format!("{}\n{base_hover}", seq.join(" \u{2192} "))
+                    format!("{}\n{base_hover}", seq.join(" -> "))
                 };
 
                 let mut clicked = false;

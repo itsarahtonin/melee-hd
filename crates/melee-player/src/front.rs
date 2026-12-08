@@ -2238,7 +2238,7 @@ impl Panel {
                 let _ = (&scroll_out, &footer_resp);
 
                 ui.add_space(6.0);
-                let hint = if crate::ui::focus_ring(ui.ctx()) {
+                let hint = if crate::ui::pad_active(ui.ctx()) {
                     Text::PadKeys.get()
                 } else {
                     Text::Keys.get()

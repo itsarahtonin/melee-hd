@@ -25,6 +25,9 @@ pub struct Painter {
     pub clear: bool,
     /// Rings the widget with the focus (the panel worked from a controller or the keys).
     pub focus_ring: bool,
+    /// True only when the most recent panel navigation input came from a game controller (so the
+    /// footer switches to `Controller: ...` only for real controllers, not keyboard arrow keys).
+    pub pad_active: bool,
     /// A wait's meter, drawn over the panel or over black ([`crate::progress`]).
     pub wait: Option<View>,
     /// The meter's Cancel was pressed in the last frame.
@@ -137,9 +140,19 @@ fn follow_id() -> egui::Id {
     egui::Id::new("melee-hd focus follow")
 }
 
+/// egui's temporary data key for whether the panel was last driven by a game controller.
+fn pad_active_id() -> egui::Id {
+    egui::Id::new("melee-hd pad active")
+}
+
 /// Whether the panel is currently being navigated with a controller or keyboard focus ring.
 pub fn focus_ring(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(follow_id()).unwrap_or(false))
+}
+
+/// Whether the most recent panel navigation input came from a game controller (not keyboard/mouse).
+pub fn pad_active(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(pad_active_id()).unwrap_or(false))
 }
 
 /// Inside the panel's scroll area: scrolls the widget with the focus into view, while the panel
@@ -187,11 +200,15 @@ fn run_panel(
     input: egui::RawInput,
     clear: bool,
     ring_it: bool,
+    pad_mode: bool,
     wait: Option<&View>,
 ) -> (Option<Action>, bool, egui::FullOutput) {
     let mut action = None;
     let mut cancel = false;
-    ctx.data_mut(|d| d.insert_temp(follow_id(), ring_it));
+    ctx.data_mut(|d| {
+        d.insert_temp(follow_id(), ring_it);
+        d.insert_temp(pad_active_id(), pad_mode);
+    });
     let out = ctx.run_ui(input, |ui| {
         // Over the game, only the left-docked panel column is dimmed so the center and right of
         // the live picture stay unobstructed while adjusting settings ([`crate::display`]).
@@ -276,6 +293,7 @@ impl Painter {
             renderer,
             clear: true,
             focus_ring: false,
+            pad_active: false,
             wait: None,
             cancel: false,
             fonts,
@@ -305,8 +323,15 @@ impl Painter {
             crate::fonts::sync(&self.ctx, &mut self.fonts);
         }
         let wait = self.wait.as_ref();
-        let (action, cancel, out) =
-            run_panel(&self.ctx, panel, input, self.clear, self.focus_ring, wait);
+        let (action, cancel, out) = run_panel(
+            &self.ctx,
+            panel,
+            input,
+            self.clear,
+            self.focus_ring,
+            self.pad_active,
+            wait,
+        );
         self.cancel = cancel;
         if self.system_fonts {
             let now = std::time::Instant::now();
@@ -637,13 +662,17 @@ impl Window {
         }
     }
 
-    /// Hands a window event to egui, asking for a frame if egui wants one. The keys that move
-    /// the focus ring it; the mouse's buttons and wheel take the ring away.
-    pub fn event(&mut self, shown: &Shown, event: &winit::event::WindowEvent) {
+    /// Updates focus-ring and controller-footer mode for a window input event.
+    fn apply_window_input_mode(
+        focus_ring: &mut bool,
+        pad_active: &mut bool,
+        event: &winit::event::WindowEvent,
+    ) {
         use winit::event::WindowEvent as E;
         use winit::keyboard::{KeyCode, PhysicalKey};
         match event {
-            E::KeyboardInput { event: k, .. }
+            E::KeyboardInput { event: k, .. } => {
+                *pad_active = false;
                 if matches!(
                     k.physical_key,
                     PhysicalKey::Code(
@@ -653,13 +682,27 @@ impl Window {
                             | KeyCode::ArrowLeft
                             | KeyCode::ArrowRight
                     )
-                ) =>
-            {
-                self.painter.focus_ring = true;
+                ) {
+                    *focus_ring = true;
+                }
             }
-            E::MouseInput { .. } | E::MouseWheel { .. } => self.painter.focus_ring = false,
+            E::MouseInput { .. } | E::MouseWheel { .. } => {
+                *focus_ring = false;
+                *pad_active = false;
+            }
             _ => {}
         }
+    }
+
+    /// Hands a window event to egui, asking for a frame if egui wants one. The keys that move
+    /// the focus ring it; the mouse's buttons and wheel take the ring away; any keyboard or mouse
+    /// input clears controller-footer mode.
+    pub fn event(&mut self, shown: &Shown, event: &winit::event::WindowEvent) {
+        Self::apply_window_input_mode(
+            &mut self.painter.focus_ring,
+            &mut self.painter.pad_active,
+            event,
+        );
         if self.state.on_window_event(&shown.window, event).repaint {
             shown.window.request_redraw();
         }
@@ -679,6 +722,7 @@ impl Window {
         }
         let action = self.keys.queue(&self.painter.ctx, navs, halted);
         self.painter.focus_ring = true;
+        self.painter.pad_active = true;
         shown.window.request_redraw();
         action
     }
@@ -1056,7 +1100,8 @@ mod tests {
                 ..Default::default()
             };
             input.events.append(&mut self.keys.pending);
-            let (action, _, out) = run_panel(&self.ctx, &mut self.panel, input, true, true, None);
+            let (action, _, out) =
+                run_panel(&self.ctx, &mut self.panel, input, true, true, true, None);
             self.keys.after(&self.ctx);
             if let Some(u) = out.platform_output.accesskit_update {
                 self.nodes = u.nodes.into_iter().map(|(id, n)| (id.0, n)).collect();
@@ -1622,5 +1667,59 @@ mod tests {
             ui.label("after device loss");
         });
         assert!(painter.paint(&gpu, out2, &view, 64, 64).is_none());
+    }
+
+    /// Keyboard arrow/Tab navigation enables the focus ring while keeping the KB+M footer hint;
+    /// only actual controller navigation switches the footer to `Controller: ...`.
+    #[test]
+    fn keyboard_focus_ring_keeps_keyboard_footer_separate_from_controller_hint() {
+        let ctx = context();
+        let mut panel = Panel::new(Settings::default(), String::new());
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0 / ZOOM, 720.0 / ZOOM),
+            )),
+            ..Default::default()
+        };
+        let collect_text = |out: &egui::FullOutput| -> String {
+            out.shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // Keyboard arrow navigation: focus ring ON, pad mode OFF -> KB+M footer stays shown.
+        let (_, _, kb_out) = run_panel(&ctx, &mut panel, input.clone(), true, true, false, None);
+        assert!(focus_ring(&ctx));
+        assert!(!pad_active(&ctx));
+        let kb_text = collect_text(&kb_out);
+        assert!(kb_text.contains(crate::text::Text::Keys.get()));
+        assert!(!kb_text.contains(crate::text::Text::PadKeys.get()));
+
+        // Controller navigation: focus ring ON, pad mode ON -> Controller footer shows.
+        let (_, _, pad_out) = run_panel(&ctx, &mut panel, input, true, true, true, None);
+        assert!(focus_ring(&ctx));
+        assert!(pad_active(&ctx));
+        let pad_text = collect_text(&pad_out);
+        assert!(pad_text.contains(crate::text::Text::PadKeys.get()));
+        assert!(!pad_text.contains(crate::text::Text::Keys.get()));
+
+        // Mouse input clears both focus ring and controller footer mode.
+        let (mut ring, mut pad) = (true, true);
+        Window::apply_window_input_mode(
+            &mut ring,
+            &mut pad,
+            &winit::event::WindowEvent::MouseWheel {
+                device_id: winit::event::DeviceId::dummy(),
+                delta: winit::event::MouseScrollDelta::LineDelta(0.0, 1.0),
+                phase: winit::event::TouchPhase::Moved,
+            },
+        );
+        assert!(!ring && !pad);
     }
 }

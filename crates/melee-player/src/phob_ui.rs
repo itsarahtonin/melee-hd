@@ -3022,7 +3022,7 @@ fn show_triggers_view(
 
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new(format!("{raw:3} \u{2192} {out:3}"))
+                        egui::RichText::new(format!("{raw:3} -> {out:3}"))
                             .monospace()
                             .small(),
                     );

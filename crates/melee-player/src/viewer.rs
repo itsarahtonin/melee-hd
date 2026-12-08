@@ -2468,8 +2468,78 @@ fn bar_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     )
 }
 
+/// Cardinal arrow direction painted as crisp vector strokes (egui's bundled fonts omit `←↑→↓`).
+#[derive(Clone, Copy)]
+pub(crate) enum ArrowDir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Paints a crisp vector arrow centered at `c` with half-length `r`.
+pub(crate) fn paint_arrow_in(
+    painter: &egui::Painter,
+    c: egui::Pos2,
+    r: f32,
+    dir: ArrowDir,
+    color: egui::Color32,
+) {
+    let stroke = egui::Stroke::new(1.5, color);
+    let head = r * 0.62;
+    let (tail, tip, wing_a, wing_b) = match dir {
+        ArrowDir::Left => (
+            c + egui::vec2(r, 0.0),
+            c + egui::vec2(-r, 0.0),
+            c + egui::vec2(-r + head, -head),
+            c + egui::vec2(-r + head, head),
+        ),
+        ArrowDir::Right => (
+            c + egui::vec2(-r, 0.0),
+            c + egui::vec2(r, 0.0),
+            c + egui::vec2(r - head, -head),
+            c + egui::vec2(r - head, head),
+        ),
+        ArrowDir::Up => (
+            c + egui::vec2(0.0, r),
+            c + egui::vec2(0.0, -r),
+            c + egui::vec2(-head, -r + head),
+            c + egui::vec2(head, -r + head),
+        ),
+        ArrowDir::Down => (
+            c + egui::vec2(0.0, -r),
+            c + egui::vec2(0.0, r),
+            c + egui::vec2(-head, r - head),
+            c + egui::vec2(head, r - head),
+        ),
+    };
+    painter.line_segment([tail, tip], stroke);
+    painter.line_segment([tip, wing_a], stroke);
+    painter.line_segment([tip, wing_b], stroke);
+}
+
+#[derive(Clone, Copy)]
+enum KeyCap<'a> {
+    Text(&'a str),
+    Arrow(ArrowDir),
+    PrefixArrow(&'a str, ArrowDir),
+    PrefixUpDown(&'a str),
+}
+
 /// Draws a styled keycap or controller-button pill inside the replay shortcut legend.
-fn keycap(ui: &mut egui::Ui, label: &str) {
+fn keycap(ui: &mut egui::Ui, cap: KeyCap<'_>) {
+    let fg = egui::Color32::from_gray(244);
+    let text = |s: &str| {
+        egui::RichText::new(s)
+            .color(fg)
+            .monospace()
+            .small()
+            .strong()
+    };
+    let arrow = |ui: &mut egui::Ui, dir: ArrowDir| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(11.0, 11.0), egui::Sense::hover());
+        paint_arrow_in(ui.painter(), rect.center(), 4.0, dir, fg);
+    };
     egui::Frame::new()
         .fill(egui::Color32::from_rgb(44, 50, 62))
         .stroke(egui::Stroke::new(
@@ -2478,14 +2548,29 @@ fn keycap(ui: &mut egui::Ui, label: &str) {
         ))
         .corner_radius(3.5)
         .inner_margin(egui::Margin::symmetric(5, 1))
-        .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(label)
-                    .color(egui::Color32::from_gray(244))
-                    .monospace()
-                    .small()
-                    .strong(),
-            );
+        .show(ui, |ui| match cap {
+            KeyCap::Text(s) => {
+                ui.label(text(s));
+            }
+            KeyCap::Arrow(dir) => {
+                arrow(ui, dir);
+            }
+            KeyCap::PrefixArrow(prefix, dir) => {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(text(prefix));
+                    arrow(ui, dir);
+                });
+            }
+            KeyCap::PrefixUpDown(prefix) => {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.label(text(prefix));
+                    arrow(ui, ArrowDir::Up);
+                    ui.label(text("/"));
+                    arrow(ui, ArrowDir::Down);
+                });
+            }
         });
 }
 
@@ -2494,10 +2579,6 @@ fn paint_shortcuts_tooltip(ui: &mut egui::Ui) {
     use crate::text::Text;
 
     let dpad = Text::ViewerShortcutDpad.get();
-    let dpad_right = format!("{dpad} \u{2192}");
-    let dpad_left = format!("{dpad} \u{2190}");
-    let dpad_up_down = format!("{dpad} \u{2191} / \u{2193}");
-
     let header = |s: &str| {
         egui::RichText::new(s)
             .color(egui::Color32::from_gray(168))
@@ -2509,10 +2590,10 @@ fn paint_shortcuts_tooltip(ui: &mut egui::Ui) {
             .color(egui::Color32::from_gray(232))
             .small()
     };
-    let keys_cell = |ui: &mut egui::Ui, keys: &[&str]| {
+    let keys_cell = |ui: &mut egui::Ui, keys: &[KeyCap<'_>]| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            for k in keys {
+            for &k in keys {
                 keycap(ui, k);
             }
         });
@@ -2527,33 +2608,40 @@ fn paint_shortcuts_tooltip(ui: &mut egui::Ui) {
             ui.label(header(Text::ViewerShortcutController.get()));
             ui.end_row();
 
-            let rows: [(&str, &[&str], &[&str]); 6] = [
+            let rows: [(&str, &[KeyCap<'_>], &[KeyCap<'_>]); 6] = [
                 (
                     Text::ViewerShortcutPlayPause.get(),
-                    &[Text::ViewerShortcutSpace.get()],
-                    &["A"],
+                    &[KeyCap::Text(Text::ViewerShortcutSpace.get())],
+                    &[KeyCap::Text("A")],
                 ),
                 (
                     Text::ViewerShortcutStepFrame.get(),
-                    &["."],
-                    &[dpad_right.as_str()],
+                    &[KeyCap::Text(".")],
+                    &[KeyCap::PrefixArrow(dpad, ArrowDir::Right)],
                 ),
                 (
                     Text::ViewerShortcutHoldRewind.get(),
-                    &[","],
-                    &[dpad_left.as_str()],
+                    &[KeyCap::Text(",")],
+                    &[KeyCap::PrefixArrow(dpad, ArrowDir::Left)],
                 ),
                 (
                     Text::ViewerShortcutSeek5s.get(),
-                    &["\u{2190}", "\u{2192}"],
-                    &["L", "R"],
+                    &[
+                        KeyCap::Arrow(ArrowDir::Left),
+                        KeyCap::Arrow(ArrowDir::Right),
+                    ],
+                    &[KeyCap::Text("L"), KeyCap::Text("R")],
                 ),
                 (
                     Text::Speed.get(),
-                    &["\u{2191}", "\u{2193}"],
-                    &[dpad_up_down.as_str()],
+                    &[KeyCap::Arrow(ArrowDir::Up), KeyCap::Arrow(ArrowDir::Down)],
+                    &[KeyCap::PrefixUpDown(dpad)],
                 ),
-                (Text::ViewerShortcutSettings.get(), &["Esc"], &["Start"]),
+                (
+                    Text::ViewerShortcutSettings.get(),
+                    &[KeyCap::Text("Esc")],
+                    &[KeyCap::Text("Start")],
+                ),
             ];
 
             for (label, kb, pad) in rows {
@@ -5249,10 +5337,33 @@ mod tests {
             .filter(|s| matches!(s.shape, egui::epaint::Shape::Rect(_)))
             .count();
         // Tooltip container + 15 keycap pill frames (Space, ., ,, ←, →, ↑, ↓, Esc, A, D-pad →,
-        // D-pad ←, L, R, D-pad ↑ / ↓, Start) must appear on hover.
+        // D-pad ←, L, R, D-pad ↑ / ↓, Start) must appear on hover, with arrows painted as crisp
+        // vector line segments rather than missing-glyph Unicode characters.
         assert!(
             hovered_rects >= baseline_rects + 15,
             "expected keycap pill frames in shortcut tooltip (baseline={baseline_rects}, hovered={hovered_rects})"
+        );
+        let arrow_lines = hovered
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::epaint::Shape::LineSegment { .. }))
+            .count();
+        // 8 vector arrows (←, →, ↑, ↓, D-pad →, D-pad ←, D-pad ↑, D-pad ↓) x 3 segments each.
+        assert!(
+            arrow_lines >= 24,
+            "expected >= 24 vector arrow segments in shortcut tooltip (got {arrow_lines})"
+        );
+        let has_tofu_arrow_glyph = hovered.shapes.iter().any(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) => t
+                .galley
+                .text()
+                .chars()
+                .any(|c| matches!(c, '\u{2190}'..='\u{2193}')),
+            _ => false,
+        });
+        assert!(
+            !has_tofu_arrow_glyph,
+            "shortcut tooltip must paint vector arrows, not missing Unicode arrow glyphs"
         );
     }
 }
