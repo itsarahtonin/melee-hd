@@ -43,7 +43,7 @@ const VULKAN_ICD_OVERRIDE_VARS: [&str; 5] = [
 /// loader always discovers ICDs across its full search path (`XDG_DATA_DIRS`, Flatpak/Nix, custom
 /// prefixes) and layers/ICDs that spawn threads in `vkCreateInstance` can never trap a stale
 /// filter in the process environment.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 const VULKAN_FILTER_OPT_IN_ENV: &str = "MELEE_VULKAN_FILTER_ICDS";
 
 /// Standard Linux Vulkan ICD manifest directories searched by the Khronos Vulkan loader.
