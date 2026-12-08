@@ -2064,8 +2064,7 @@ impl Panel {
     /// The open tab's width, in egui's points.
     fn tab_width(&self) -> f32 {
         match self.tab {
-            Tab::Display | Tab::AudioGame | Tab::Advanced => 540.0,
-            Tab::Recordings => 680.0,
+            Tab::Display | Tab::AudioGame | Tab::Recordings | Tab::Advanced => 540.0,
             Tab::Controllers => 760.0,
             Tab::QuickMatch => 640.0,
         }
@@ -2075,7 +2074,7 @@ impl Panel {
     /// with a margin, in egui's points: over the game, only it is dimmed (`crate::ui`), and the
     /// picture shows beside it.
     pub fn column_width(&self) -> f32 {
-        self.tab_width().max(540.0) + 64.0
+        self.tab_width().max(540.0) + 32.0
     }
 
     /// Lays the panel out; what was pressed, if anything.
@@ -4710,6 +4709,10 @@ mod tests {
             };
         let cases = [
             vec![
+                make_player(1, 25, None, ""),   // Ganondorf (2P)
+                make_player(2, 8, Some(1), ""), // Mario (CPU 1)
+            ],
+            vec![
                 make_player(0, 9, Some(9), ""),  // Marth (CPU 9)
                 make_player(1, 25, None, ""),    // Ganondorf
                 make_player(2, 21, Some(9), ""), // Young Link (CPU 9)
@@ -4722,9 +4725,16 @@ mod tests {
                 make_player(3, 24, None, "FourthLongPlayerNameHere"),
             ],
         ];
+        let mut display_panel = Panel::new(Settings::default(), String::new());
+        display_panel.tab = Tab::Display;
         for players in cases {
             let mut panel = Panel::new(Settings::default(), String::new());
             panel.tab = Tab::Recordings;
+            assert_eq!(
+                panel.column_width(),
+                display_panel.column_width(),
+                "Replays pane must match the slim Display pane width"
+            );
             panel.playing = Some("Game_20261207T153444.slp".to_owned());
             panel.viewer = Some(ViewerView {
                 paused: false,
@@ -4802,9 +4812,33 @@ mod tests {
                 .fold(0.0f32, f32::max);
             assert!(
                 max_visible_x <= col_w + 1.0,
-                "4p Replays painted element max_x {:.1} spilled past left panel column {:.1}",
+                "Replays painted element max_x {:.1} spilled past left panel column {:.1}",
                 max_visible_x,
                 col_w
+            );
+            // Striped stats rows should fill the stats card width cleanly without leaving a wide
+            // dead gap on the right side (in both 2P and 4P).
+            let widest_stripe = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Rect(r)
+                        if r.rect.height() >= 14.0
+                            && r.rect.height() <= 40.0
+                            && r.fill != egui::Color32::TRANSPARENT
+                            && r.stroke == egui::Stroke::NONE =>
+                    {
+                        Some(r.rect.width())
+                    }
+                    _ => None,
+                })
+                .fold(0.0f32, f32::max);
+            let expected_inner = (panel.tab_width() - 14.0 - 22.0) - 8.0;
+            assert!(
+                widest_stripe >= expected_inner,
+                "stats grid stripes ({:.1} pt) left dead space inside card (expected >= {:.1} pt)",
+                widest_stripe,
+                expected_inner
             );
         }
     }

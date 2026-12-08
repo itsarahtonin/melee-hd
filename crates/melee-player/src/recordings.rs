@@ -529,8 +529,16 @@ fn viewer_controls(
     });
     let p = v.position;
     let mut tick = p.tick;
+    let time_str = time_text(&p.at_tick(tick));
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let time_w = ui
+        .painter()
+        .layout_no_wrap(time_str.clone(), font, egui::Color32::WHITE)
+        .size()
+        .x;
     ui.horizontal(|ui| {
-        ui.spacing_mut().slider_width = (ui.available_width() - 190.0).max(120.0);
+        let gap = ui.spacing().item_spacing.x;
+        ui.spacing_mut().slider_width = (ui.available_width() - time_w - gap - 8.0).max(120.0);
         let slider = egui::Slider::new(&mut tick, 1..=p.end.max(1)).show_value(false);
         let resp = ui.add(slider);
         if resp.changed() {
@@ -551,7 +559,7 @@ fn viewer_controls(
                 );
             }
         }
-        ui.label(time_text(&p.at_tick(tick)));
+        ui.label(time_str);
     });
     if let Some(stats) = &v.stats
         && let Some(seek) = match_stats_card(ui, stats, &p, stats_tab)
@@ -672,28 +680,68 @@ fn render_player_badge(ui: &mut egui::Ui, ps: &melee_slippi::stats::PlayerStats)
     });
 }
 
-fn render_player_badge_compact(ui: &mut egui::Ui, ps: &melee_slippi::stats::PlayerStats) {
+fn grid_cell(ui: &mut egui::Ui, width: f32, add_contents: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 0.0),
+        egui::Layout::top_down(egui::Align::LEFT),
+        |ui| {
+            ui.set_width(width);
+            ui.set_max_width(width);
+            add_contents(ui);
+        },
+    );
+}
+
+fn render_player_column_header(
+    ui: &mut egui::Ui,
+    ps: &melee_slippi::stats::PlayerStats,
+    col_w: f32,
+    compact: bool,
+) {
     let color = crate::viewer::port_color(ps.port);
     let full = format!("P{} {}", ps.port + 1, player_header_label(ps));
-    ui.vertical(|ui| {
+    let sub = player_subtitle(ps);
+    grid_cell(ui, col_w, |ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
-        ui.set_max_width(115.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(
-                egui::RichText::new(format!("P{}", ps.port + 1))
-                    .color(color)
-                    .strong(),
-            );
+        if compact {
+            // Line 1: port badge + muted CPU/tag; Line 2: full-width character name.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(
+                    egui::RichText::new(format!("P{}", ps.port + 1))
+                        .color(color)
+                        .small()
+                        .strong(),
+                );
+                if let Some(sub) = &sub {
+                    ui.add(egui::Label::new(egui::RichText::new(sub).weak().small()).truncate())
+                        .on_hover_text(&full);
+                }
+            });
             ui.add(
                 egui::Label::new(egui::RichText::new(character(ps.character_kind)).strong())
                     .truncate(),
             )
             .on_hover_text(&full);
-        });
-        if let Some(sub) = player_subtitle(ps) {
-            ui.add(egui::Label::new(egui::RichText::new(sub).weak().small()).truncate())
+        } else {
+            // 2-player header: port + character on line 1, optional muted CPU/tag on line 2.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(
+                    egui::RichText::new(format!("P{}", ps.port + 1))
+                        .color(color)
+                        .strong(),
+                );
+                ui.add(
+                    egui::Label::new(egui::RichText::new(character(ps.character_kind)).strong())
+                        .truncate(),
+                )
                 .on_hover_text(&full);
+            });
+            if let Some(sub) = &sub {
+                ui.add(egui::Label::new(egui::RichText::new(sub).weak().small()).truncate())
+                    .on_hover_text(&full);
+            }
         }
     });
 }
@@ -770,7 +818,7 @@ fn match_stats_card(
                         .id_salt("match-stats-overall-hscroll")
                         .max_width(inner_w)
                         .auto_shrink([false, true])
-                        .show(ui, |ui| stats_overall_view(ui, stats));
+                        .show(ui, |ui| stats_overall_view(ui, stats, inner_w));
                 }
                 StatsTab::Kills => seek = stats_kills_view(ui, stats, pos, inner_w),
                 StatsTab::Openings => seek = stats_openings_view(ui, stats, pos, inner_w),
@@ -779,29 +827,34 @@ fn match_stats_card(
     seek
 }
 
-fn stats_overall_view(ui: &mut egui::Ui, stats: &melee_slippi::stats::MatchStats) {
+fn stats_overall_view(ui: &mut egui::Ui, stats: &melee_slippi::stats::MatchStats, inner_w: f32) {
     use crate::text::Text;
     if stats.players.is_empty() {
         return;
     }
-    let is_singles = stats.players.len() == 2;
-    let compact = stats.players.len() > 2;
-    let cols = 1 + stats.players.len();
-    let col_gap = if compact { 10.0 } else { 18.0 };
+    let n = stats.players.len();
+    let is_singles = n == 2;
+    let compact = n > 2;
+    let cols = 1 + n;
+    let col_gap = if compact { 6.0 } else { 12.0 };
+    let label_w = if compact {
+        152.0_f32.min(inner_w * 0.34)
+    } else {
+        200.0_f32.min(inner_w * 0.42)
+    };
+    let remaining = (inner_w - label_w - col_gap * n as f32).max(0.0);
+    let player_w = (remaining / n as f32).max(76.0);
 
     egui::Grid::new("match-stats-overall")
         .num_columns(cols)
+        .min_col_width(0.0)
         .spacing([col_gap, 4.0])
         .striped(true)
         .show(ui, |ui| {
-            // Player column headers.
-            ui.label("");
+            // Player column headers divide all remaining card width evenly.
+            grid_cell(ui, label_w, |_| {});
             for ps in &stats.players {
-                if compact {
-                    render_player_badge_compact(ui, ps);
-                } else {
-                    render_player_badge(ui, ps);
-                }
+                render_player_column_header(ui, ps, player_w, compact);
             }
             ui.end_row();
 
@@ -818,14 +871,9 @@ fn stats_overall_view(ui: &mut egui::Ui, stats: &melee_slippi::stats::MatchStats
                             values: &[String],
                             scores: &[Option<f64>],
                             better: Option<Better>| {
-                if compact {
-                    ui.scope(|ui| {
-                        ui.set_max_width(185.0);
-                        ui.add(egui::Label::new(label.get()).wrap());
-                    });
-                } else {
-                    ui.label(label.get());
-                }
+                grid_cell(ui, label_w, |ui| {
+                    ui.add(egui::Label::new(label.get()).wrap());
+                });
                 let winners = match (is_singles, better) {
                     (true, Some(b)) => two_player_winners(scores[0], scores[1], b),
                     _ => [false, false],
@@ -1131,10 +1179,14 @@ fn stats_kills_view(
         .max_height(300.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            let table_w = (max_width - 14.0).max(260.0);
             if side_by_side {
                 ui.columns(2, |cols| {
                     for (idx, ps) in stats.players.iter().enumerate() {
-                        if let Some(c) = stats_kills_player_table(&mut cols[idx], stats, ps, pos) {
+                        let col_w = cols[idx].available_width();
+                        if let Some(c) =
+                            stats_kills_player_table(&mut cols[idx], stats, ps, pos, col_w)
+                        {
                             seek = Some(c);
                         }
                     }
@@ -1144,7 +1196,7 @@ fn stats_kills_view(
                     if idx > 0 {
                         ui.add_space(8.0);
                     }
-                    if let Some(c) = stats_kills_player_table(ui, stats, ps, pos) {
+                    if let Some(c) = stats_kills_player_table(ui, stats, ps, pos, table_w) {
                         seek = Some(c);
                     }
                 }
@@ -1158,6 +1210,7 @@ fn stats_kills_player_table(
     stats: &melee_slippi::stats::MatchStats,
     ps: &melee_slippi::stats::PlayerStats,
     pos: &crate::viewer::Position,
+    table_w: f32,
 ) -> Option<crate::viewer::Control> {
     use crate::text::Text;
     const LEAD_IN_FRAMES: i32 = 180;
@@ -1184,19 +1237,31 @@ fn stats_kills_player_table(
         return None;
     }
 
+    let col_gap = 8.0;
+    let usable = (table_w - col_gap * 4.0).max(260.0);
+    let col_widths = [
+        usable * 0.13,
+        usable * 0.13,
+        usable * 0.36,
+        usable * 0.20,
+        usable * 0.18,
+    ];
     egui::Grid::new(("match-stats-kills-grid", ps.port))
         .num_columns(5)
-        .spacing([10.0, 4.0])
+        .min_col_width(0.0)
+        .spacing([col_gap, 4.0])
         .striped(true)
         .show(ui, |ui| {
-            for h in [
+            for (w, h) in col_widths.into_iter().zip([
                 Text::StatsColStart,
                 Text::StatsColEnd,
                 Text::StatsColKillMove,
                 Text::StatsColDirection,
                 Text::StatsColPercent,
-            ] {
-                ui.strong(h.get());
+            ]) {
+                grid_cell(ui, w, |ui| {
+                    ui.strong(h.get());
+                });
             }
             ui.end_row();
 
@@ -1257,11 +1322,12 @@ fn stats_openings_view(
         .max_height(320.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            let table_w = (max_width - 14.0).max(260.0);
             for (idx, ps) in stats.players.iter().enumerate() {
                 if idx > 0 {
                     ui.add_space(10.0);
                 }
-                if let Some(c) = stats_openings_player_table(ui, stats, ps, pos) {
+                if let Some(c) = stats_openings_player_table(ui, stats, ps, pos, table_w) {
                     seek = Some(c);
                 }
             }
@@ -1274,6 +1340,7 @@ fn stats_openings_player_table(
     stats: &melee_slippi::stats::MatchStats,
     ps: &melee_slippi::stats::PlayerStats,
     pos: &crate::viewer::Position,
+    table_w: f32,
 ) -> Option<crate::viewer::Control> {
     use crate::text::Text;
     use melee_slippi::stats::OpeningType;
@@ -1292,19 +1359,31 @@ fn stats_openings_player_table(
         return None;
     }
 
+    let col_gap = 8.0;
+    let usable = (table_w - col_gap * 4.0).max(260.0);
+    let col_widths = [
+        usable * 0.13,
+        usable * 0.13,
+        usable * 0.31,
+        usable * 0.14,
+        usable * 0.29,
+    ];
     egui::Grid::new(("match-stats-openings-grid", ps.port))
         .num_columns(5)
-        .spacing([12.0, 4.0])
+        .min_col_width(0.0)
+        .spacing([col_gap, 4.0])
         .striped(true)
         .show(ui, |ui| {
-            for h in [
+            for (w, h) in col_widths.into_iter().zip([
                 Text::StatsColStart,
                 Text::StatsColEnd,
                 Text::StatsColDamage,
                 Text::StatsColMoves,
                 Text::StatsColOpening,
-            ] {
-                ui.strong(h.get());
+            ]) {
+                grid_cell(ui, w, |ui| {
+                    ui.strong(h.get());
+                });
             }
             ui.end_row();
 
@@ -2493,7 +2572,7 @@ impl Recordings {
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(crate::text::Text::Search.get());
-            let r = ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(200.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(175.0));
             if r.changed() {
                 self.view_stale = true;
                 self.view_urgent = true;
@@ -2558,7 +2637,12 @@ impl Recordings {
             if play.clicked() {
                 action = Some(Action::Play);
             }
-            ui.weak(crate::text::Text::PlayHelp.get());
+            ui.vertical(|ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(crate::text::Text::PlayHelp.get()).weak())
+                        .wrap(),
+                );
+            });
         });
         if self.needs_repaint() {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -2581,9 +2665,9 @@ impl Recordings {
             .x;
         let last = (length + 8.0).max(52.0);
         let cols = [
-            128.0,
-            (width - 128.0 - 160.0 - last).max(120.0),
-            160.0,
+            124.0,
+            (width - 124.0 - 132.0 - last).max(120.0),
+            132.0,
             last,
         ];
         let cells = |rect: egui::Rect| {
