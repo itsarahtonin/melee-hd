@@ -2189,10 +2189,14 @@ impl Output {
             slot.control.asio_progress_timed_out.load(Ordering::Acquire)
                 || slot.control.asio_fallback.load(Ordering::Acquire)
         }
-        #[cfg(not(windows))]
+        #[cfg(all(not(windows), test))]
         {
             self.control.asio_progress_timed_out.load(Ordering::Acquire)
                 || self.control.asio_fallback.load(Ordering::Acquire)
+        }
+        #[cfg(all(not(windows), not(test)))]
+        {
+            false
         }
     }
 
