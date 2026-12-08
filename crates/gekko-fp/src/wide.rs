@@ -48,7 +48,10 @@ const OFF: u8 = 2;
 /// and checks can run the scalar path on a processor that would take the wide one.
 pub fn set_wide_lanes(on: bool) {
     #[cfg(target_arch = "x86_64")]
-    WIDE.store(if on && supported() { ON } else { OFF }, Ordering::Relaxed);
+    {
+        WIDE.store(if on && supported() { ON } else { OFF }, Ordering::Relaxed);
+        crate::set_hw_fast_wide(on);
+    }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = on;
 }
@@ -113,7 +116,7 @@ fn supported() -> bool {
 fn available() -> bool {
     let mut w = WIDE.load(Ordering::Relaxed);
     if w == UNDECIDED {
-        let detected = if supported() && std::env::var_os("GEKKO_SCALAR_LANES").is_none() {
+        let detected = if supported() && !crate::env_flag_set("GEKKO_SCALAR_LANES") {
             ON
         } else {
             OFF

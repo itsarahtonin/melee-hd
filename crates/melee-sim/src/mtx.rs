@@ -771,3 +771,77 @@ impl Mtx44 {
         m
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concat_translation_hw_matches_scalar_bit_for_bit() {
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
+            return;
+        }
+        struct ResetFp;
+        impl Drop for ResetFp {
+            fn drop(&mut self) {
+                fp::set_portable_fma(false);
+                fp::set_fp_mode(fp::FpMode::Hardware);
+            }
+        }
+        let _reset = ResetFp;
+        fp::set_fp_mode(fp::FpMode::Hardware);
+
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        let mut next_u32 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u32
+        };
+        let normals: &[f32] = &[
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::MAX,
+            -f32::MAX,
+            f32::from_bits(0x3F80_0001),
+            f32::from_bits(0x3980_0001),
+        ];
+        let mut next_normal = || -> f32 {
+            let b = next_u32();
+            if b & 7 == 0 {
+                normals[(b as usize >> 3) % normals.len()]
+            } else {
+                // Guaranteed normal or zero (exp in 1..=254).
+                let exp = 1 + ((b >> 23) % 254);
+                f32::from_bits((b & 0x807F_FFFF) | (exp << 23))
+            }
+        };
+
+        for i in 0..8_000 {
+            let m = Mtx34 {
+                m: std::array::from_fn(|_| std::array::from_fn(|_| next_normal())),
+            };
+            let (tx, ty, tz) = (next_normal(), next_normal(), next_normal());
+
+            fp::set_portable_fma(true);
+            let scalar = m.concat_translation(tx, ty, tz);
+            fp::set_portable_fma(false);
+            // SAFETY: AVX2+FMA checked above, all inputs are normal or zero, and `FpMode::Hardware`
+            // is active on this thread.
+            let hw = unsafe { m.concat_translation_hw(tx, ty, tz) };
+
+            let s_bits = scalar.m.map(|r| r.map(f32::to_bits));
+            let h_bits = hw.m.map(|r| r.map(f32::to_bits));
+            assert_eq!(
+                h_bits, s_bits,
+                "concat_translation_hw mismatch at {i}: t=({tx:?}, {ty:?}, {tz:?})"
+            );
+        }
+    }
+}

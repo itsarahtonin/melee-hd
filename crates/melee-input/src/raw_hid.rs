@@ -74,8 +74,35 @@ pub fn is_xinput_device_path(path: &str) -> bool {
         .any(|w| (w[0] == b'I' || w[0] == b'i') && (w[1] == b'G' || w[1] == b'g') && w[2] == b'_')
 }
 
+/// Environment variable opt-out disabling Windows Raw Input HID completely (leaving all
+/// controllers on `gilrs`).
+pub const NO_RAW_HID_ENV: &str = "MELEE_HD_NO_RAW_HID";
+
+/// Whether an environment variable value disables Raw Input HID (returns `true` for `"1"`,
+/// `"true"`, `"yes"`, `"on"`, or any non-empty value other than `"0"`, `"false"`, `"off"`, `"no"`).
+pub fn is_disabled_env_value(val: Option<&std::ffi::OsStr>) -> bool {
+    let Some(v) = val else {
+        return false;
+    };
+    let s = v.to_string_lossy();
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+/// Whether `MELEE_HD_NO_RAW_HID` is set in the process environment.
+pub fn raw_hid_disabled() -> bool {
+    is_disabled_env_value(std::env::var_os(NO_RAW_HID_ENV).as_deref())
+}
+
 /// Whether Raw Input should claim a HID device. Excludes non-gamepad/joystick usages, GameCube
-/// adapters (`057e:0337`, `2e8a:102b`), recognized HayBox USB boxes, and XInput (`IG_`) paths.
+/// adapters (`057e:0337`, `2e8a:102b`), recognized HayBox USB boxes, XInput (`IG_`) paths, and
+/// `GenericHid` devices (restricted to native decoders: DualShock 4, DualSense, Switch Pro).
 pub fn should_claim_device(
     vendor_id: u16,
     product_id: u16,
@@ -97,7 +124,7 @@ pub fn should_claim_device(
     if is_xinput_device_path(device_path) {
         return false;
     }
-    true
+    classify_protocol(vendor_id, product_id) != Protocol::GenericHid
 }
 
 /// Builds the same 16-byte SDL USB UUID that `gilrs-core`'s Windows WGI backend produces for a
@@ -132,24 +159,54 @@ pub fn fallback_device_name(vendor_id: u16, product_id: u16) -> String {
     }
 }
 
-/// Decrements a `(vendor_id, product_id, count)` claim entry if `gilrs`'s gamepad matches a
-/// controller currently owned by Raw Input, returning `true` when `gilrs` must suppress that
-/// gamepad to guarantee zero double-input.
-pub fn consume_claimed_vid_pid(
-    claimed: &mut [(u16, u16, usize)],
+/// Computes the `(vendor_id, product_id)` pairs that Raw Input unambiguously owns into `out`
+/// without heap allocations after warm-up:
+/// - Only Raw Input devices that have decoded at least one valid report (`snap.has_report`) count
+///   as verified active Raw Input instances.
+/// - A `(vid, pid)` is claimed (suppressing `gilrs` and exposing the Raw Input instances) iff
+///   `raw_verified > 0` AND `gilrs_count <= raw_verified`. If `gilrs` sees more instances of a
+///   `(vid, pid)` than verified active Raw Input instances, none are suppressed so an arbitrary
+///   `gilrs` controller is never silenced.
+pub fn unambiguously_claimed_vid_pids(
+    raw_snapshots: &[DeviceSnapshot],
+    gilrs_vid_pids: &[(Option<u16>, Option<u16>)],
+    out: &mut Vec<(u16, u16)>,
+) {
+    out.clear();
+    for snap in raw_snapshots {
+        if !snap.has_report {
+            continue;
+        }
+        let vp = (snap.vendor_id, snap.product_id);
+        if out.contains(&vp) {
+            continue;
+        }
+        let raw_verified = raw_snapshots
+            .iter()
+            .filter(|s| s.has_report && (s.vendor_id, s.product_id) == vp)
+            .count();
+        let gilrs_count = gilrs_vid_pids
+            .iter()
+            .filter(|&&(v, p)| v == Some(vp.0) && p == Some(vp.1))
+            .count();
+        if raw_verified > 0 && gilrs_count <= raw_verified {
+            out.push(vp);
+        }
+    }
+}
+
+/// Returns `true` when `(vendor_id, product_id)` is in the unambiguously Raw Input-owned set
+/// produced by [`unambiguously_claimed_vid_pids`].
+#[inline]
+pub fn is_claimed_vid_pid(
+    claimed: &[(u16, u16)],
     vendor_id: Option<u16>,
     product_id: Option<u16>,
 ) -> bool {
     let (Some(v), Some(p)) = (vendor_id, product_id) else {
         return false;
     };
-    for entry in claimed.iter_mut() {
-        if entry.0 == v && entry.1 == p && entry.2 > 0 {
-            entry.2 -= 1;
-            return true;
-        }
-    }
-    false
+    claimed.contains(&(v, p))
 }
 
 /// Maps a [`gilrs::Button`] to its dense index in [`bindings::BUTTONS`] (`0..19`).
@@ -277,8 +334,20 @@ impl GamepadState for RawGamepadState {
     }
 }
 
-/// View over [`RawGamepadState`] applying a per-axis stick deadzone when `"No deadzone, exact"`
-/// is off, and passing exact raw stick values straight through when it is on.
+/// Applies `gilrs`'s exact radial deadzone and rescaling to a stick `(x, y)` pair.
+#[inline]
+pub fn apply_radial_deadzone(x: f32, y: f32, threshold: f32) -> (f32, f32) {
+    let magnitude = (x * x + y * y).sqrt().clamp(0.0, 1.0);
+    if magnitude <= threshold {
+        (0.0, 0.0)
+    } else {
+        let norm = ((magnitude - threshold) / (1.0 - threshold)) / magnitude;
+        ((x * norm).clamp(-1.0, 1.0), (y * norm).clamp(-1.0, 1.0))
+    }
+}
+
+/// View over [`RawGamepadState`] applying `gilrs`'s radial stick deadzone and rescaling when
+/// `"No deadzone, exact"` is off, and passing exact raw stick values straight through when on.
 pub struct FilteredRawState<'a> {
     pub state: &'a RawGamepadState,
     pub exact: bool,
@@ -299,20 +368,27 @@ impl GamepadState for FilteredRawState<'_> {
     fn axis_value(&self, a: gilrs::Axis) -> f32 {
         let v = self.state.axis_value(a);
         if self.exact {
-            v
-        } else {
-            let is_stick = matches!(
-                a,
-                gilrs::Axis::LeftStickX
-                    | gilrs::Axis::LeftStickY
-                    | gilrs::Axis::RightStickX
-                    | gilrs::Axis::RightStickY
-            );
-            if is_stick && v.abs() < DEFAULT_DEADZONE {
-                0.0
-            } else {
-                v
+            return v;
+        }
+        use gilrs::Axis;
+        match a {
+            Axis::LeftStickX => {
+                let y = self.state.axis_value(Axis::LeftStickY);
+                apply_radial_deadzone(v, y, DEFAULT_DEADZONE).0
             }
+            Axis::LeftStickY => {
+                let x = self.state.axis_value(Axis::LeftStickX);
+                apply_radial_deadzone(v, x, DEFAULT_DEADZONE).0
+            }
+            Axis::RightStickX => {
+                let y = self.state.axis_value(Axis::RightStickY);
+                apply_radial_deadzone(v, y, DEFAULT_DEADZONE).0
+            }
+            Axis::RightStickY => {
+                let x = self.state.axis_value(Axis::RightStickX);
+                apply_radial_deadzone(v, x, DEFAULT_DEADZONE).0
+            }
+            _ => v,
         }
     }
 }
@@ -327,6 +403,8 @@ pub struct DeviceSnapshot {
     pub state: RawGamepadState,
     pub taps: u32,
     pub last_report: Option<Instant>,
+    /// Sticky flag set once Raw Input has decoded at least one valid report for this device.
+    pub has_report: bool,
 }
 
 // ---- Native protocol decoders ----
@@ -870,7 +948,7 @@ mod win32 {
         Protocol, RawGamepadState, classify_protocol, decode_ds4, decode_dualsense,
         decode_hat_switch, decode_switch_pro, device_key_from_path, fallback_device_name,
         hid_button_usage_to_gilrs, normalize_hid_axis, normalize_hid_trigger,
-        plan_generic_value_caps, should_claim_device, sign_extend,
+        plan_generic_value_caps, raw_hid_disabled, should_claim_device, sign_extend,
     };
 
     type HWND = *mut c_void;
@@ -893,6 +971,7 @@ mod win32 {
 
     const GIDC_ARRIVAL: WPARAM = 1;
     const GIDC_REMOVAL: WPARAM = 2;
+    const RIM_INPUT: WPARAM = 0;
 
     const RIDEV_INPUTSINK: u32 = 0x0000_0100;
     const RIDEV_DEVNOTIFY: u32 = 0x0000_2000;
@@ -1482,6 +1561,7 @@ mod win32 {
         game_taps: u32,
         ui_taps: u32,
         fresh_report: Option<Instant>,
+        has_report: bool,
     }
 
     #[derive(Default)]
@@ -1602,6 +1682,7 @@ mod win32 {
                     game_taps: 0,
                     ui_taps: 0,
                     fresh_report: None,
+                    has_report: false,
                 });
             }
         }
@@ -1755,6 +1836,7 @@ mod win32 {
                     slot.game_taps |= new_taps;
                     slot.ui_taps |= new_taps;
                     slot.fresh_report = Some(now);
+                    slot.has_report = true;
                 }
             }
         }
@@ -1874,7 +1956,14 @@ mod win32 {
                     // SAFETY: Single-threaded window procedure owning `ThreadCtx`.
                     unsafe { (*ctx_ptr).on_wm_input(l_param as HANDLE) };
                 }
-                0
+                if (w_param & 0xFF) == RIM_INPUT {
+                    // SAFETY: Per Microsoft's `WM_INPUT` contract, foreground input (`RIM_INPUT`)
+                    // must always invoke `DefWindowProcW` for system cleanup even when the report
+                    // decoder rejects or ignores the report.
+                    unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+                } else {
+                    0
+                }
             }
             WM_INPUT_DEVICE_CHANGE => {
                 if !ctx_ptr.is_null() {
@@ -2047,6 +2136,9 @@ mod win32 {
 
     impl RawHid {
         pub fn start() -> Option<Self> {
+            if raw_hid_disabled() {
+                return None;
+            }
             let shared = Arc::new(Shared {
                 state: Mutex::new(SharedState::default()),
                 control: Mutex::new(ControlState::default()),
@@ -2089,6 +2181,7 @@ mod win32 {
                     state: dev.state,
                     taps,
                     last_report,
+                    has_report: dev.has_report,
                 });
             }
         }
@@ -2290,7 +2383,8 @@ mod tests {
             generic_path,
         ));
 
-        // DualSense, DS4, Switch Pro, and generic HID gamepads/joysticks ARE claimed.
+        // DualSense, DS4, and Switch Pro native decoders ARE claimed; generic HID devices
+        // (Raphnet, Mayflash, 8BitDo, split-report pads) stay on `gilrs`.
         assert!(should_claim_device(
             VID_SONY,
             PID_DUALSENSE,
@@ -2299,12 +2393,46 @@ mod tests {
             generic_path,
         ));
         assert!(should_claim_device(
+            VID_SONY,
+            PID_DS4_V2,
+            HID_USAGE_PAGE_GENERIC,
+            HID_USAGE_GENERIC_GAMEPAD,
+            generic_path,
+        ));
+        assert!(should_claim_device(
+            VID_NINTENDO,
+            PID_SWITCH_PRO,
+            HID_USAGE_PAGE_GENERIC,
+            HID_USAGE_GENERIC_GAMEPAD,
+            generic_path,
+        ));
+        assert!(!should_claim_device(
             0x1234,
             0xBEAD,
             HID_USAGE_PAGE_GENERIC,
             HID_USAGE_GENERIC_JOYSTICK,
             r"\\?\HID#VID_1234&PID_BEAD#...",
         ));
+        assert!(!should_claim_device(
+            0x289B, // Raphnet
+            0x002B,
+            HID_USAGE_PAGE_GENERIC,
+            HID_USAGE_GENERIC_GAMEPAD,
+            r"\\?\HID#VID_289B&PID_002B#...",
+        ));
+    }
+
+    #[test]
+    fn env_opt_out_disables_raw_hid() {
+        use std::ffi::OsStr;
+        assert!(!is_disabled_env_value(None));
+        assert!(!is_disabled_env_value(Some(OsStr::new(""))));
+        assert!(!is_disabled_env_value(Some(OsStr::new("0"))));
+        assert!(!is_disabled_env_value(Some(OsStr::new("false"))));
+        assert!(!is_disabled_env_value(Some(OsStr::new("OFF"))));
+        assert!(is_disabled_env_value(Some(OsStr::new("1"))));
+        assert!(is_disabled_env_value(Some(OsStr::new("true"))));
+        assert!(is_disabled_env_value(Some(OsStr::new("yes"))));
     }
 
     #[test]
@@ -2555,73 +2683,205 @@ mod tests {
     }
 
     #[test]
-    fn filtered_raw_state_applies_deadzone_only_when_not_exact() {
-        let mut s = RawGamepadState::default();
-        s.set_axis(Axis::LeftStickX, 0.05);
-        s.set_axis(Axis::LeftStickY, -0.5);
-        s.set_trigger(Button::LeftTrigger2, 0.05);
+    fn filtered_raw_state_matches_gilrs_radial_deadzone_and_pad_status() {
+        let bindings = bindings::Bindings::gamepad();
+        let gilrs_deadzone = |x: f32, y: f32| -> (f32, f32) {
+            let mag = (x * x + y * y).sqrt().clamp(0.0, 1.0);
+            if mag <= DEFAULT_DEADZONE {
+                (0.0, 0.0)
+            } else {
+                let norm = ((mag - DEFAULT_DEADZONE) / (1.0 - DEFAULT_DEADZONE)) / mag;
+                ((x * norm).clamp(-1.0, 1.0), (y * norm).clamp(-1.0, 1.0))
+            }
+        };
 
-        let standard = FilteredRawState {
-            state: &s,
+        let cases = [
+            (0.0, 0.0),
+            (0.05, 0.0),
+            (0.06, 0.06),
+            (0.1, 0.0),
+            (0.5, 0.0),
+            (0.0, -0.5),
+            (0.05, -0.5),
+            (0.08, 0.08),
+            (0.7, -0.4),
+            (-1.0, 0.0),
+            (1.0, 1.0),
+        ];
+
+        for (lx, ly) in cases {
+            let mut raw = RawGamepadState::default();
+            raw.set_axis(Axis::LeftStickX, lx);
+            raw.set_axis(Axis::LeftStickY, ly);
+            raw.set_axis(Axis::RightStickX, -ly);
+            raw.set_axis(Axis::RightStickY, lx);
+            raw.set_trigger(Button::LeftTrigger2, 0.05);
+
+            // Default mode: radial deadzone + rescaling matching `gilrs`.
+            let (exp_lx, exp_ly) = gilrs_deadzone(lx, ly);
+            let (exp_rx, exp_ry) = gilrs_deadzone(-ly, lx);
+            let filtered = FilteredRawState {
+                state: &raw,
+                exact: false,
+            };
+            assert!(
+                (filtered.axis_value(Axis::LeftStickX) - exp_lx).abs() < 1e-6,
+                "lx mismatch for ({lx}, {ly}): got {}, expected {exp_lx}",
+                filtered.axis_value(Axis::LeftStickX)
+            );
+            assert!(
+                (filtered.axis_value(Axis::LeftStickY) - exp_ly).abs() < 1e-6,
+                "ly mismatch for ({lx}, {ly}): got {}, expected {exp_ly}",
+                filtered.axis_value(Axis::LeftStickY)
+            );
+            assert!((filtered.button_value(Button::LeftTrigger2) - 0.05).abs() < 1e-5);
+
+            // Build reference gilrs-filtered RawGamepadState and compare exact `PadStatus` bytes.
+            let mut ref_filtered = RawGamepadState::default();
+            ref_filtered.set_axis(Axis::LeftStickX, exp_lx);
+            ref_filtered.set_axis(Axis::LeftStickY, exp_ly);
+            ref_filtered.set_axis(Axis::RightStickX, exp_rx);
+            ref_filtered.set_axis(Axis::RightStickY, exp_ry);
+            ref_filtered.set_trigger(Button::LeftTrigger2, 0.05);
+
+            let got_default = bindings.pad(&bindings::GamepadReader {
+                state: &filtered,
+                taps: &[],
+                exact: false,
+            });
+            let want_default = bindings.pad(&bindings::GamepadReader {
+                state: &ref_filtered,
+                taps: &[],
+                exact: false,
+            });
+            assert_eq!(
+                got_default, want_default,
+                "default PadStatus mismatch for ({lx}, {ly})"
+            );
+
+            // Exact mode: raw values pass straight through without deadzone or rescaling.
+            let exact = FilteredRawState {
+                state: &raw,
+                exact: true,
+            };
+            assert!((exact.axis_value(Axis::LeftStickX) - lx).abs() < 1e-6);
+            assert!((exact.axis_value(Axis::LeftStickY) - ly).abs() < 1e-6);
+            let got_exact = bindings.pad(&bindings::GamepadReader {
+                state: &exact,
+                taps: &[],
+                exact: true,
+            });
+            let want_exact = bindings.pad(&bindings::GamepadReader {
+                state: &raw,
+                taps: &[],
+                exact: true,
+            });
+            assert_eq!(
+                got_exact, want_exact,
+                "exact PadStatus mismatch for ({lx}, {ly})"
+            );
+        }
+
+        // Spot-check the concrete (0.5, 0.0) case: (0.5 - 0.1) / (1.0 - 0.1) = 4/9 ≈ 0.4444.
+        let mut half = RawGamepadState::default();
+        half.set_axis(Axis::LeftStickX, 0.5);
+        let filtered = FilteredRawState {
+            state: &half,
             exact: false,
         };
-        assert_eq!(standard.axis_value(Axis::LeftStickX), 0.0);
-        assert_eq!(standard.axis_value(Axis::LeftStickY), -0.5);
-        assert!((standard.button_value(Button::LeftTrigger2) - 0.05).abs() < 1e-5);
-
-        let exact = FilteredRawState {
-            state: &s,
-            exact: true,
-        };
-        assert!((exact.axis_value(Axis::LeftStickX) - 0.05).abs() < 1e-5);
-        assert_eq!(exact.axis_value(Axis::LeftStickY), -0.5);
+        assert!((filtered.axis_value(Axis::LeftStickX) - (0.4 / 0.9)).abs() < 1e-6);
+        let pad = bindings.pad(&bindings::GamepadReader {
+            state: &filtered,
+            taps: &[],
+            exact: false,
+        });
+        assert_eq!(pad.stick_x, ((0.4f32 / 0.9) * 127.0).round() as i8);
     }
 
     #[test]
-    fn zero_double_input_deduplication_counts_instances_per_vid_pid() {
-        // Two DualSenses claimed by Raw Input, one Switch Pro claimed by Raw Input.
-        let mut claimed = vec![
-            (VID_SONY, PID_DUALSENSE, 2),
-            (VID_NINTENDO, PID_SWITCH_PRO, 1),
+    fn unambiguous_vid_pid_claiming_requires_decoded_report_and_matching_counts() {
+        let mk_snap = |key: u64, vid: u16, pid: u16, has_report: bool| DeviceSnapshot {
+            key,
+            vendor_id: vid,
+            product_id: pid,
+            state: RawGamepadState::default(),
+            taps: 0,
+            last_report: has_report.then(Instant::now),
+            has_report,
+        };
+
+        let mut claimed = Vec::new();
+
+        // 1. Enumerated Raw HID device that has NOT decoded any report yet must NOT suppress gilrs.
+        let snaps = [mk_snap(1, VID_SONY, PID_DUALSENSE, false)];
+        let gilrs = [(Some(VID_SONY), Some(PID_DUALSENSE))];
+        unambiguously_claimed_vid_pids(&snaps, &gilrs, &mut claimed);
+        assert!(claimed.is_empty());
+        assert!(!is_claimed_vid_pid(
+            &claimed,
+            Some(VID_SONY),
+            Some(PID_DUALSENSE)
+        ));
+
+        // 2. Once a report is decoded (`has_report == true`) and counts match (1 <= 1), claim it.
+        let snaps = [mk_snap(1, VID_SONY, PID_DUALSENSE, true)];
+        unambiguously_claimed_vid_pids(&snaps, &gilrs, &mut claimed);
+        assert_eq!(claimed, vec![(VID_SONY, PID_DUALSENSE)]);
+        assert!(is_claimed_vid_pid(
+            &claimed,
+            Some(VID_SONY),
+            Some(PID_DUALSENSE)
+        ));
+
+        // 3. Ambiguous count: 2 gilrs DualSenses but only 1 verified active Raw HID DualSense ->
+        // must NOT suppress either gilrs instance!
+        let snaps = [
+            mk_snap(1, VID_SONY, PID_DUALSENSE, true),
+            mk_snap(2, VID_SONY, PID_DUALSENSE, false),
         ];
+        let two_gilrs = [
+            (Some(VID_SONY), Some(PID_DUALSENSE)),
+            (Some(VID_SONY), Some(PID_DUALSENSE)),
+        ];
+        unambiguously_claimed_vid_pids(&snaps, &two_gilrs, &mut claimed);
+        assert!(
+            claimed.is_empty(),
+            "ambiguous count (2 gilrs > 1 verified raw) must not suppress gilrs"
+        );
 
-        // Both gilrs DualSense instances are suppressed.
-        assert!(consume_claimed_vid_pid(
-            &mut claimed,
+        // 4. Both DualSenses verified (`2 <= 2`), plus 1 unverified Switch Pro and 1 Xbox pad:
+        // DualSense is claimed, Switch Pro and Xbox stay on gilrs.
+        let snaps = [
+            mk_snap(1, VID_SONY, PID_DUALSENSE, true),
+            mk_snap(2, VID_SONY, PID_DUALSENSE, true),
+            mk_snap(3, VID_NINTENDO, PID_SWITCH_PRO, false),
+        ];
+        let mixed_gilrs = [
+            (Some(VID_SONY), Some(PID_DUALSENSE)),
+            (Some(VID_SONY), Some(PID_DUALSENSE)),
+            (Some(VID_NINTENDO), Some(PID_SWITCH_PRO)),
+            (Some(0x045E), Some(0x02FF)),
+            (None, None),
+        ];
+        unambiguously_claimed_vid_pids(&snaps, &mixed_gilrs, &mut claimed);
+        assert_eq!(claimed, vec![(VID_SONY, PID_DUALSENSE)]);
+        assert!(is_claimed_vid_pid(
+            &claimed,
             Some(VID_SONY),
             Some(PID_DUALSENSE)
         ));
-        assert!(consume_claimed_vid_pid(
-            &mut claimed,
-            Some(VID_SONY),
-            Some(PID_DUALSENSE)
-        ));
-        // A hypothetical 3rd gilrs DualSense not claimed by Raw Input would NOT be suppressed.
-        assert!(!consume_claimed_vid_pid(
-            &mut claimed,
-            Some(VID_SONY),
-            Some(PID_DUALSENSE)
-        ));
-
-        // Xbox XInput controller is never claimed by Raw Input, so gilrs keeps it.
-        assert!(!consume_claimed_vid_pid(
-            &mut claimed,
-            Some(0x045E),
-            Some(0x02FF)
-        ));
-        // Unknown VID/PID (None) is never suppressed.
-        assert!(!consume_claimed_vid_pid(&mut claimed, None, None));
-        // Switch Pro is suppressed once.
-        assert!(consume_claimed_vid_pid(
-            &mut claimed,
+        assert!(!is_claimed_vid_pid(
+            &claimed,
             Some(VID_NINTENDO),
             Some(PID_SWITCH_PRO)
         ));
-        assert!(!consume_claimed_vid_pid(
-            &mut claimed,
-            Some(VID_NINTENDO),
-            Some(PID_SWITCH_PRO)
-        ));
+        assert!(!is_claimed_vid_pid(&claimed, Some(0x045E), Some(0x02FF)));
+        assert!(!is_claimed_vid_pid(&claimed, None, None));
+
+        // 5. Verified Raw HID device when gilrs sees 0 instances (`0 <= 1`) is still claimed.
+        let snaps = [mk_snap(3, VID_NINTENDO, PID_SWITCH_PRO, true)];
+        unambiguously_claimed_vid_pids(&snaps, &[], &mut claimed);
+        assert_eq!(claimed, vec![(VID_NINTENDO, PID_SWITCH_PRO)]);
     }
 
     #[test]

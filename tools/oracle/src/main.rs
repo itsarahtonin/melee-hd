@@ -78,6 +78,12 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Vec<String>) -> ExitCode {
+    if std::env::var_os("GEKKO_SCALAR_LANES").is_some_and(|v| v != "0") {
+        melee_sim::gekko_fp::set_wide_lanes(false);
+    }
+    if std::env::var_os("GEKKO_PORTABLE_FMA").is_some_and(|v| v != "0") {
+        melee_sim::gekko_fp::set_portable_fma(true);
+    }
     // The comparer compares a handle that outlived its object by its slot's past addresses.
     melee_sim::hsd::pool::keep_history();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {

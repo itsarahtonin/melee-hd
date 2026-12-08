@@ -155,9 +155,21 @@ pub(super) fn spawn(ring: &Arc<Ring>, control: &Arc<Control>) -> Started {
         // notification client, which only sets flags.
         unsafe {
             let _com = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
-            keep(&ring, &ctl, tx);
+            keep(&ring, &ctl, Some(tx));
         }
     })
+}
+
+/// Runs the WASAPI keep-alive loop on the current worker thread as an automatic fallback after an
+/// ASIO backend fails asynchronously or stalls. Caller must have already exited STA COM before
+/// calling this function so MTA COM can be initialized cleanly.
+pub(super) fn run_fallback(ring: &Arc<Ring>, control: &Arc<Control>) {
+    // SAFETY: Caller exited STA COM before invoking fallback; COM MTA is initialized once and
+    // uninitialized on return.
+    unsafe {
+        let _com = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
+        keep(ring, control, None);
+    }
 }
 
 /// Tells the output's thread of every change to the system's devices.
@@ -321,7 +333,7 @@ impl DeviceWatch {
 ///
 /// # Safety
 /// COM is initialized on this thread.
-unsafe fn keep(ring: &Arc<Ring>, control: &Arc<Control>, first: mpsc::Sender<First>) {
+unsafe fn keep(ring: &Arc<Ring>, control: &Arc<Control>, first: Option<mpsc::Sender<First>>) {
     // SAFETY: plain COM calls on this thread's objects.
     unsafe {
         let enumerator: IMMDeviceEnumerator =
@@ -329,15 +341,18 @@ unsafe fn keep(ring: &Arc<Ring>, control: &Arc<Control>, first: mpsc::Sender<Fir
                 Ok(e) => e,
                 Err(e) => {
                     let e = format!("the device enumerator: {e}");
-                    match first.send(First::Failed(e.clone())) {
-                        Ok(()) => return,
-                        Err(_) if control.stopping() => return,
-                        Err(_) => {
-                            eprintln!("sound: WASAPI: {e}; trying cpal");
-                            super::run_cpal(ring, control, None);
-                            return;
+                    if let Some(first) = first {
+                        match first.send(First::Failed(e.clone())) {
+                            Ok(()) => return,
+                            Err(_) if control.stopping() => return,
+                            Err(_) => {}
                         }
+                    } else if control.stopping() {
+                        return;
                     }
+                    eprintln!("sound: WASAPI: {e}; trying cpal");
+                    super::run_cpal(ring, control, None);
+                    return;
                 }
             };
         let notify: IMMNotificationClient = Notify(control.clone()).into();
@@ -346,7 +361,7 @@ unsafe fn keep(ring: &Arc<Ring>, control: &Arc<Control>, first: mpsc::Sender<Fir
             .is_ok();
         let watch = DeviceWatch::new();
         let watch_thread = watch.spawn(control, listening);
-        let mut first = Some(first);
+        let mut first = first;
         let mut said = false;
         while !control.stopping() {
             control.recheck.store(false, Ordering::Relaxed);
@@ -465,7 +480,8 @@ unsafe fn endpoint(
             let device = enumerator.GetDevice(&HSTRING::from(id.id())).ok()?;
             Some((device, id.id().to_owned()))
         };
-        if let Some(want) = &options.device
+        if !options.asio
+            && let Some(want) = &options.device
             && let Some((device, id)) = named(want)
         {
             return Ok((device, id, want.clone()));

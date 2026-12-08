@@ -2325,4 +2325,140 @@ mod tests {
             "{skipped_moving} {hits_moving}"
         );
     }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn hw_collision_kernels_match_scalar_bit_for_bit() {
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
+            return;
+        }
+        struct ResetFp;
+        impl Drop for ResetFp {
+            fn drop(&mut self) {
+                fp::set_portable_fma(false);
+                fp::set_fp_mode(fp::FpMode::Hardware);
+            }
+        }
+        let _reset = ResetFp;
+        fp::set_fp_mode(fp::FpMode::Hardware);
+
+        let mut seed = 0xC011_1510_ABCD_EF01u64;
+        let mut next_u32 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u32
+        };
+        let specials: &[f32] = &[
+            0.0,
+            -0.0,
+            0.00005,
+            0.0001,
+            -0.0001,
+            0.05,
+            -0.05,
+            1.0,
+            -1.0,
+            50.0,
+            -50.0,
+            f32::MIN_POSITIVE,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        let mut coord = |i: usize| -> f64 {
+            let b = next_u32();
+            let v = if i.is_multiple_of(11) {
+                specials[(b as usize) % specials.len()]
+            } else {
+                // Stage-like coordinates in roughly [-100, 100] so intersections actually hit.
+                ((b as i32) as f32) * (100.0 / i32::MAX as f32)
+            };
+            reg(v)
+        };
+        let opt_xy_bits = |o: Option<(f32, f32)>| o.map(|(x, y)| (x.to_bits(), y.to_bits()));
+        let opt_xyb_bits =
+            |o: Option<(f32, f32, bool)>| o.map(|(x, y, s)| (x.to_bits(), y.to_bits(), s));
+
+        let mut hits_r5 = 0usize;
+        let mut hits_h = 0usize;
+        let mut hits_v = 0usize;
+        let mut hits_cross = 0usize;
+        for i in 0..10_000 {
+            let (a0x, a0y) = (coord(i), coord(i + 1));
+            let (mut a1x, mut a1y) = (coord(i + 2), coord(i + 3));
+            // Exercise both axis-aligned (within 0.0001) and sloped lines.
+            match i % 4 {
+                0 => a1y = a0y,
+                1 => a1x = a0x,
+                _ => {}
+            }
+            let (b0x, b0y) = (coord(i + 4), coord(i + 5));
+            let (b1x, b1y) = (coord(i + 6), coord(i + 7));
+
+            // 1. `intersect_r5` vs `intersect_r5_hw`
+            let mut s_r5 = true;
+            let mut h_r5 = true;
+            fp::set_portable_fma(true);
+            let s_hit = intersect_r5(a0x, a0y, a1x, a1y, b0x, b0y, b1x, b1y, &mut s_r5);
+            fp::set_portable_fma(false);
+            // SAFETY: AVX2+FMA checked above and `FpMode::Hardware` is active.
+            let h_hit =
+                unsafe { intersect_r5_hw(a0x, a0y, a1x, a1y, b0x, b0y, b1x, b1y, &mut h_r5) };
+            assert_eq!(
+                (opt_xy_bits(h_hit), h_r5),
+                (opt_xy_bits(s_hit), s_r5),
+                "intersect_r5_hw mismatch at {i}"
+            );
+            hits_r5 += usize::from(h_hit.is_some());
+
+            // 2. `intersect_h` vs `intersect_h_hw`
+            fp::set_portable_fma(true);
+            let s_h = intersect_h(a0x, a0y, a1x, b0x, b0y, b1x, b1y);
+            fp::set_portable_fma(false);
+            let h_h = unsafe { intersect_h_hw(a0x, a0y, a1x, b0x, b0y, b1x, b1y) };
+            assert_eq!(
+                opt_xy_bits(h_h),
+                opt_xy_bits(s_h),
+                "intersect_h_hw mismatch at {i}"
+            );
+            hits_h += usize::from(h_h.is_some());
+
+            // 3. `intersect_v` vs `intersect_v_hw`
+            fp::set_portable_fma(true);
+            let s_v = intersect_v(a0x, a0y, a1y, b0x, b0y, b1x, b1y);
+            fp::set_portable_fma(false);
+            let h_v = unsafe { intersect_v_hw(a0x, a0y, a1y, b0x, b0y, b1x, b1y) };
+            assert_eq!(
+                opt_xy_bits(h_v),
+                opt_xy_bits(s_v),
+                "intersect_v_hw mismatch at {i}"
+            );
+            hits_v += usize::from(h_v.is_some());
+
+            // 4. `Surface::cross_r5` vs `Surface::cross_r5_hw`
+            let surface = [
+                Surface::Floor,
+                Surface::Ceiling,
+                Surface::LeftWall,
+                Surface::RightWall,
+            ][i % 4];
+            fp::set_portable_fma(true);
+            let (s_c, s_cr5) = surface.cross_r5(a0x, a0y, a1x, a1y, b0x, b0y, b1x, b1y);
+            fp::set_portable_fma(false);
+            let (h_c, h_cr5) =
+                unsafe { surface.cross_r5_hw(a0x, a0y, a1x, a1y, b0x, b0y, b1x, b1y) };
+            assert_eq!(
+                (opt_xyb_bits(h_c), h_cr5),
+                (opt_xyb_bits(s_c), s_cr5),
+                "cross_r5_hw mismatch at {i} ({surface:?})"
+            );
+            hits_cross += usize::from(h_c.is_some());
+        }
+        assert!(
+            hits_r5 > 50 && hits_h > 50 && hits_v > 50 && hits_cross > 50,
+            "expected substantive hit coverage: r5={hits_r5} h={hits_h} v={hits_v} cross={hits_cross}"
+        );
+    }
 }

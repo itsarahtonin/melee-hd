@@ -198,7 +198,8 @@ pub struct Inputs {
     connected_scratch: Vec<gilrs::GamepadId>,
     connected_raw_scratch: Vec<u64>,
     raw_snapshot_scratch: Vec<raw_hid::DeviceSnapshot>,
-    raw_claimed_scratch: Vec<(u16, u16, usize)>,
+    raw_claimed_scratch: Vec<(u16, u16)>,
+    gilrs_vid_pids_scratch: Vec<(Option<u16>, Option<u16>)>,
     suppressed_gilrs_scratch: Vec<gilrs::GamepadId>,
     present_scratch: Vec<DeviceId>,
     ports_scratch: Vec<Option<u8>>,
@@ -248,6 +249,7 @@ impl Inputs {
             connected_raw_scratch: Vec::new(),
             raw_snapshot_scratch: Vec::new(),
             raw_claimed_scratch: Vec::new(),
+            gilrs_vid_pids_scratch: Vec::new(),
             suppressed_gilrs_scratch: Vec::new(),
             present_scratch: Vec::new(),
             ports_scratch: Vec::new(),
@@ -304,22 +306,24 @@ impl Inputs {
             .max()
     }
 
-    /// Rebuilds the per-`(vendor_id, product_id)` instance counts currently owned by Raw HID so
-    /// `connect_with_gilrs` suppresses matching `gilrs` instances with zero double-input.
-    fn rebuild_raw_claimed(&mut self) {
-        self.raw_claimed_scratch.clear();
-        for snap in &self.raw_snapshot_scratch {
-            if let Some(entry) = self
-                .raw_claimed_scratch
-                .iter_mut()
-                .find(|e| e.0 == snap.vendor_id && e.1 == snap.product_id)
-            {
-                entry.2 += 1;
-            } else {
-                self.raw_claimed_scratch
-                    .push((snap.vendor_id, snap.product_id, 1));
+    /// Rebuilds the unambiguously Raw HID-owned `(vendor_id, product_id)` set: only VID/PIDs with
+    /// at least one verified decoded Raw HID report (`has_report == true`) and at most as many
+    /// `gilrs` instances as verified Raw HID instances are claimed.
+    fn rebuild_raw_claimed(&mut self, g: Option<&gilrs::Gilrs>) {
+        self.gilrs_vid_pids_scratch.clear();
+        if let Some(g) = g {
+            for (_, gp) in g.gamepads() {
+                if !is_adapter(&gp) {
+                    self.gilrs_vid_pids_scratch
+                        .push((gp.vendor_id(), gp.product_id()));
+                }
             }
         }
+        raw_hid::unambiguously_claimed_vid_pids(
+            &self.raw_snapshot_scratch,
+            &self.gilrs_vid_pids_scratch,
+            &mut self.raw_claimed_scratch,
+        );
     }
 
     /// Takes in Raw HID snapshots and gilrs's events: the gamepads connected and the buttons
@@ -415,7 +419,7 @@ impl Inputs {
     /// `(vendor_id, product_id)` is claimed by Raw HID, assigns stable ordinals, and drops
     /// disconnected devices.
     fn connect_with_gilrs(&mut self, g: Option<&gilrs::Gilrs>) {
-        self.rebuild_raw_claimed();
+        self.rebuild_raw_claimed(g);
         let mut connected = std::mem::take(&mut self.connected_scratch);
         let mut connected_raw = std::mem::take(&mut self.connected_raw_scratch);
         let mut suppressed = std::mem::take(&mut self.suppressed_gilrs_scratch);
@@ -430,10 +434,10 @@ impl Inputs {
                 if is_adapter(&gp) {
                     continue;
                 }
-                // Any controller claimed by Windows Raw Input is suppressed from gilrs so it
-                // never produces double input or a duplicate device entry.
-                if raw_hid::consume_claimed_vid_pid(
-                    &mut self.raw_claimed_scratch,
+                // Any controller unambiguously owned by verified Windows Raw Input is suppressed
+                // from gilrs so it never produces double input or a duplicate device entry.
+                if raw_hid::is_claimed_vid_pid(
+                    &self.raw_claimed_scratch,
                     gp.vendor_id(),
                     gp.product_id(),
                 ) {
@@ -497,6 +501,13 @@ impl Inputs {
 
         for i in 0..self.raw_snapshot_scratch.len() {
             let snap = self.raw_snapshot_scratch[i];
+            if !snap.has_report
+                || !self
+                    .raw_claimed_scratch
+                    .contains(&(snap.vendor_id, snap.product_id))
+            {
+                continue;
+            }
             connected_raw.push(snap.key);
             if !self
                 .pads
@@ -1260,6 +1271,7 @@ mod tests {
             connected_raw_scratch: Vec::new(),
             raw_snapshot_scratch: Vec::new(),
             raw_claimed_scratch: Vec::new(),
+            gilrs_vid_pids_scratch: Vec::new(),
             suppressed_gilrs_scratch: Vec::new(),
             present_scratch: Vec::new(),
             ports_scratch: Vec::new(),
@@ -1716,6 +1728,21 @@ mod tests {
         state.set_trigger(gilrs::Button::LeftTrigger2, 1.0);
         let start_tap = 1u32 << raw_hid::button_index(gilrs::Button::Start).unwrap();
 
+        // An unverified Raw HID device (`has_report == false`) must not be exposed yet.
+        inputs.raw_snapshot_scratch.push(raw_hid::DeviceSnapshot {
+            key: key_a,
+            vendor_id: raw_hid::VID_SONY,
+            product_id: raw_hid::PID_DUALSENSE,
+            state,
+            taps: start_tap,
+            last_report: None,
+            has_report: false,
+        });
+        let unverified = inputs.read();
+        assert_eq!(unverified[0].button, 0);
+        inputs.raw_snapshot_scratch.clear();
+
+        // Once Raw HID decodes a valid report (`has_report == true`), it is claimed and read.
         inputs.raw_snapshot_scratch.push(raw_hid::DeviceSnapshot {
             key: key_a,
             vendor_id: raw_hid::VID_SONY,
@@ -1723,6 +1750,7 @@ mod tests {
             state,
             taps: start_tap,
             last_report: Some(Instant::now()),
+            has_report: true,
         });
 
         let pads = inputs.read();
@@ -1769,6 +1797,7 @@ mod tests {
             state: raw_hid::RawGamepadState::default(),
             taps: 0,
             last_report: None,
+            has_report: true,
         });
         let info = inputs.look(&cfg);
         assert!(info.iter().any(|d| d.id == dev0 && d.port == Some(0)));
@@ -1785,6 +1814,7 @@ mod tests {
             state: raw_hid::RawGamepadState::default(),
             taps: 0,
             last_report: None,
+            has_report: true,
         });
         let info_after = inputs.look(&cfg);
         assert!(

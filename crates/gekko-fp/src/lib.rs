@@ -179,33 +179,55 @@ fn round_c_slow(bits: u64) -> f64 {
     f64::from_bits((bits & keep).wrapping_add(bits & round))
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn env_flag_set(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v != "0")
+}
+
 /// Packed FMA3 detection and per-thread portable override state:
 /// - `0`: FMA3 hardware available and zero threads requested portable FMA (single-load fast path).
 /// - bit 0 (`1`): CPU feature detection has not run yet.
-/// - bit 1 (`2`): CPU lacks FMA3 hardware.
+/// - bit 1 (`2`): CPU lacks FMA3 hardware or `GEKKO_PORTABLE_FMA` is set in the environment.
 /// - bits 2.. (`+= 4` / `-= 4`): count of threads that currently have [`set_portable_fma`] on.
 #[cfg(target_arch = "x86_64")]
-const FMA_UNDETECTED: usize = 1;
+const FMA_UNDETECTED: usize = 1 << 0;
 #[cfg(target_arch = "x86_64")]
-const FMA_NO_HW: usize = 2;
+const FMA_NO_HW: usize = 1 << 1;
 #[cfg(target_arch = "x86_64")]
-const FMA_PORTABLE_ONE: usize = 4;
+const FMA_PORTABLE_ONE: usize = 1 << 2;
 #[cfg(target_arch = "x86_64")]
 static FMA_STATE: AtomicUsize = AtomicUsize::new(FMA_UNDETECTED);
 
 #[cfg(target_arch = "x86_64")]
-const HW_FAST_UNDETECTED: usize = 1;
+const HW_FAST_UNDETECTED: usize = 1 << 0;
 #[cfg(target_arch = "x86_64")]
-const HW_FAST_NO_ISA: usize = 2;
+const HW_FAST_NO_ISA: usize = 1 << 1;
 #[cfg(target_arch = "x86_64")]
-const HW_FAST_SLOW_ONE: usize = 4;
-/// Packed AVX2+FMA3 detection, per-thread portable FMA count, and per-thread Slippi mode count:
-/// `0` means AVX2 and FMA3 are available and no thread is in Slippi mode or portable FMA mode.
+const HW_FAST_SCALAR: usize = 1 << 2;
+#[cfg(target_arch = "x86_64")]
+const HW_FAST_ENV_PORTABLE: usize = 1 << 3;
+#[cfg(target_arch = "x86_64")]
+const HW_FAST_SLOW_ONE: usize = 1 << 4;
+/// Packed AVX2+FMA3 detection, scalar-lane override (`GEKKO_SCALAR_LANES` / `set_wide_lanes`),
+/// `GEKKO_PORTABLE_FMA`, per-thread portable FMA count, and per-thread Slippi mode count:
+/// `0` means AVX2 and FMA3 are available, wide lanes are enabled, and no thread is in Slippi mode
+/// or portable FMA mode.
 #[cfg(target_arch = "x86_64")]
 static HW_FAST_STATE: AtomicUsize = AtomicUsize::new(HW_FAST_UNDETECTED);
 
 thread_local! {
     static PORTABLE_HERE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Synchronizes [`HW_FAST_STATE`]'s scalar-lanes bit with [`set_wide_lanes`].
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn set_hw_fast_wide(on: bool) {
+    let _ = detect_hw_fast_state();
+    if on {
+        HW_FAST_STATE.fetch_and(!HW_FAST_SCALAR, Ordering::Relaxed);
+    } else {
+        HW_FAST_STATE.fetch_or(HW_FAST_SCALAR, Ordering::Relaxed);
+    }
 }
 
 /// Makes this thread's fused multiply-adds take the portable path (`f64::mul_add`) even where
@@ -231,8 +253,9 @@ pub fn set_portable_fma(portable: bool) {
 }
 
 /// Whether this thread may run x86-64 `avx2,fma` specialized [`FpMode::Hardware`] kernels:
-/// true iff the processor has AVX2 and FMA3, [`FpMode::Hardware`] is active on this thread,
-/// and [`set_portable_fma`] is off on this thread.
+/// true iff the processor has AVX2 and FMA3, wide lanes are enabled (neither `GEKKO_SCALAR_LANES`
+/// nor [`set_wide_lanes`]`(false)`), neither `GEKKO_PORTABLE_FMA` nor [`set_portable_fma`]`(true)`
+/// is active, and [`FpMode::Hardware`] is active on this thread.
 #[inline]
 pub fn hw_fma_fast() -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -249,18 +272,36 @@ pub fn hw_fma_fast() -> bool {
 #[cfg(target_arch = "x86_64")]
 #[cold]
 #[inline(never)]
-fn hw_fma_fast_slow() -> bool {
+fn detect_hw_fast_state() -> usize {
     let mut state = HW_FAST_STATE.load(Ordering::Relaxed);
     if state & HW_FAST_UNDETECTED != 0 {
+        let mut flags = 0usize;
         if !(std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma"))
         {
-            HW_FAST_STATE.fetch_or(HW_FAST_NO_ISA, Ordering::Relaxed);
+            flags |= HW_FAST_NO_ISA;
+        }
+        if env_flag_set("GEKKO_SCALAR_LANES") {
+            flags |= HW_FAST_SCALAR;
+        }
+        if env_flag_set("GEKKO_PORTABLE_FMA") {
+            flags |= HW_FAST_ENV_PORTABLE;
+        }
+        if flags != 0 {
+            HW_FAST_STATE.fetch_or(flags, Ordering::Relaxed);
         }
         state =
             HW_FAST_STATE.fetch_and(!HW_FAST_UNDETECTED, Ordering::Relaxed) & !HW_FAST_UNDETECTED;
     }
-    state & HW_FAST_NO_ISA == 0
+    state
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn hw_fma_fast_slow() -> bool {
+    let state = detect_hw_fast_state();
+    state & (HW_FAST_NO_ISA | HW_FAST_SCALAR | HW_FAST_ENV_PORTABLE) == 0
         && !PORTABLE_HERE.with(Cell::get)
         && FP_MODE.with(Cell::get) == FpMode::Hardware
 }
@@ -308,7 +349,7 @@ pub fn portable_fma() -> bool {
 fn portable_fma_slow() -> bool {
     let mut state = FMA_STATE.load(Ordering::Relaxed);
     if state & FMA_UNDETECTED != 0 {
-        if !std::arch::is_x86_feature_detected!("fma") {
+        if !std::arch::is_x86_feature_detected!("fma") || env_flag_set("GEKKO_PORTABLE_FMA") {
             // Set NO_HW before clearing UNDETECTED so state never transiently becomes 0.
             FMA_STATE.fetch_or(FMA_NO_HW, Ordering::Relaxed);
         }

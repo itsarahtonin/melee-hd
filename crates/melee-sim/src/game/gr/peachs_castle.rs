@@ -1676,3 +1676,140 @@ pub fn turn_to_wind(r: &mut Running, pole: Option<JObjId>) {
 pub fn camera_floor(game: &Game) -> f32 {
     mem(fp::fmuls(50.0, reg(super::ground::scale(game))))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::gr::{GrKind, StageArchive};
+    use crate::game::ruleset::Rules;
+    use crate::game::slippi::CodeSet;
+    use crate::mp::{Bounds, Geometry, Joint, JointDesc, Vec2};
+    use melee_data::archive::Archive;
+
+    fn build_minimal_castle_archive() -> Archive {
+        // Synthetic HAL DAT with a 7-entry `MapHead` (`0..=6`), a 6-joint `HSD_Joint` tree (so
+        // `init_lifts` finds parts 1 and 4), and zeroed `yakumono_param` at `0x380`.
+        const ENTRIES_OFF: u32 = 0x40;
+        const JOINTS_OFF: u32 = 0x200;
+        const DATA_SIZE: u32 = 0x400;
+
+        let mut data = vec![0u8; DATA_SIZE as usize];
+        let mut relocs: Vec<u32> = Vec::new();
+        let write_u32 = |buf: &mut [u8], off: u32, v: u32| {
+            buf[off as usize..off as usize + 4].copy_from_slice(&v.to_be_bytes());
+        };
+        let write_ptr = |buf: &mut [u8], relocs: &mut Vec<u32>, off: u32, target: u32| {
+            buf[off as usize..off as usize + 4].copy_from_slice(&target.to_be_bytes());
+            relocs.push(off);
+        };
+
+        // `MapHead` at 0x00: `entries` at +0x08, `count = 7` at +0x0C.
+        write_ptr(&mut data, &mut relocs, 0x08, ENTRIES_OFF);
+        write_u32(&mut data, 0x0C, 7);
+
+        // 7 `MapEntry` structs (0x34 bytes each), each pointing its `joint` (+0x00) to `JOINTS_OFF`.
+        for m in 0..7u32 {
+            write_ptr(&mut data, &mut relocs, ENTRIES_OFF + m * 0x34, JOINTS_OFF);
+        }
+
+        // 6 `HSD_Joint` descriptors (0x40 bytes each): root -> child j0 -> next j1..j4.
+        let one_bits = 1.0_f32.to_bits();
+        for k in 0..6u32 {
+            let off = JOINTS_OFF + k * 0x40;
+            write_u32(&mut data, off + 0x24, one_bits);
+            write_u32(&mut data, off + 0x28, one_bits);
+            write_u32(&mut data, off + 0x2C, one_bits);
+        }
+        write_ptr(&mut data, &mut relocs, JOINTS_OFF + 0x08, JOINTS_OFF + 0x40);
+        for k in 1..5u32 {
+            let off = JOINTS_OFF + k * 0x40;
+            write_ptr(&mut data, &mut relocs, off + 0x0C, off + 0x40);
+        }
+
+        let file_size = 32 + DATA_SIZE + (relocs.len() as u32) * 4;
+        let mut dat = Vec::with_capacity(file_size as usize);
+        for word in [file_size, DATA_SIZE, relocs.len() as u32, 0, 0, 0, 0, 0] {
+            dat.extend_from_slice(&word.to_be_bytes());
+        }
+        dat.extend_from_slice(&data);
+        for r in relocs {
+            dat.extend_from_slice(&r.to_be_bytes());
+        }
+        Archive::parse(&dat).expect("synthetic castle DAT archive")
+    }
+
+    fn run_on_init_with_carried_wind(rules: Rules, step: f32, gusts: u8) -> (f32, u8) {
+        let mut archives = Archives::default();
+        let id = archives.add(build_minimal_castle_archive());
+        let mut game = Game {
+            rules,
+            ..Game::default()
+        };
+        setup::prepare(&mut game);
+        game.stage_info.grkind = GrKind::Castle;
+        game.stage_info.yakumono_param = Some(DataRef {
+            archive: id,
+            offset: 0x380,
+        });
+        game.gr.archives[0] = Some(StageArchive {
+            archive: id,
+            map_head: Some(DataRef {
+                archive: id,
+                offset: 0,
+            }),
+            kind: 0,
+            addr: 0,
+        });
+        let mut geo = Geometry::blank();
+        {
+            let parts = geo.raw_parts_mut();
+            parts.joints.resize(
+                16,
+                Joint {
+                    next: None,
+                    desc: JointDesc::default(),
+                    flags: 0,
+                    stamp: 0,
+                    dirty: false,
+                    bounding_min: Vec2::default(),
+                    bounding_max: Vec2::default(),
+                    jobj: None,
+                    ledge_callback: None,
+                    ledge_user_data: None,
+                    callback: None,
+                    user_data: None,
+                },
+            );
+            *parts.bounds = [Bounds::default(); 2];
+        }
+        game.geometry = Some(geo);
+        game.gr.castle.step = step;
+        game.gr.castle.gusts = gusts;
+
+        let mut r = Running {
+            game: &mut game,
+            data: &archives,
+        };
+        on_init(&mut r);
+        (game.gr.castle.step, game.gr.castle.gusts)
+    }
+
+    #[test]
+    fn repeat_stage_wind_reset_under_slippi_3_19_vs_3_20() {
+        let carried_step = -0.017_453_292_f32;
+        let carried_gusts = 0u8;
+
+        // Slippi 3.19 (`Rules::SLIPPI_ONLINE`) preserves carried-over wind statics across matches.
+        let (step_319, gusts_319) =
+            run_on_init_with_carried_wind(Rules::SLIPPI_ONLINE, carried_step, carried_gusts);
+        assert_eq!(step_319.to_bits(), carried_step.to_bits());
+        assert_eq!(gusts_319, carried_gusts);
+
+        // Slippi 3.20 (`CodeSet::V3_20`) resets Castle wind statics on stage init.
+        let rules_320 = Rules::SLIPPI_ONLINE.with_fixes(Some(CodeSet::V3_20));
+        let (step_320, gusts_320) =
+            run_on_init_with_carried_wind(rules_320, carried_step, carried_gusts);
+        assert_eq!(step_320.to_bits(), 0.017_453_292_f32.to_bits());
+        assert_eq!(gusts_320, 1);
+    }
+}

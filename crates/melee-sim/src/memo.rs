@@ -26,9 +26,18 @@ impl<K: Copy, V: Copy> Slot<K, V> {
     }
 }
 
+mod sealed {
+    /// Seals [`super::MemoKey`] to primitive non-reentrant key types so safe code can never
+    /// implement a reentrant `key_eq` that aliases [`super::Memo`]'s `UnsafeCell` storage.
+    pub trait Sealed {}
+    impl<const N: usize> Sealed for [u32; N] {}
+    impl Sealed for u32 {}
+    impl Sealed for u64 {}
+}
+
 /// Inline word-array equality via XOR-OR so LLVM never lowers 40–56 byte key checks in
-/// [`Memo::lookup`] to a PLT `libc::memcmp` call.
-pub(crate) trait MemoKey: Copy + Eq {
+/// [`Memo::lookup`] to a PLT `libc::memcmp` call. Sealed to primitive non-reentrant types.
+pub(crate) trait MemoKey: sealed::Sealed + Copy + Eq {
     fn key_eq(&self, other: &Self) -> bool;
 }
 
@@ -42,6 +51,20 @@ impl<const N: usize> MemoKey for [u32; N] {
             i += 1;
         }
         diff == 0
+    }
+}
+
+impl MemoKey for u32 {
+    #[inline(always)]
+    fn key_eq(&self, other: &Self) -> bool {
+        *self == *other
+    }
+}
+
+impl MemoKey for u64 {
+    #[inline(always)]
+    fn key_eq(&self, other: &Self) -> bool {
+        *self == *other
     }
 }
 
@@ -156,12 +179,30 @@ impl<V: Copy + Default, const BITS: u32> MemoU64<V, BITS> {
             return v;
         }
         let v = f();
+        let need_init = table.with(|t| {
+            // SAFETY: thread-local only; no user code runs while checking `is_empty`.
+            unsafe { (*t.slots.get()).is_empty() }
+        });
+        if need_init {
+            // Compute `V::default()` outside any borrow of `t.slots` so even a reentrant
+            // `Default` implementation cannot create an aliasing borrow of the `UnsafeCell`.
+            let fresh = Self::alloc_slots();
+            table.with(|t| {
+                // SAFETY: thread-local only; no user code runs while writing `slots`.
+                let slots = unsafe { &mut *t.slots.get() };
+                if slots.is_empty() {
+                    *slots = fresh;
+                }
+                // SAFETY: `slots.len() == 1 << BITS` and `i < 1 << BITS`.
+                unsafe {
+                    *slots.get_unchecked_mut(i) = (key, v);
+                }
+            });
+            return v;
+        }
         table.with(|t| {
             // SAFETY: thread-local only; no user code runs while writing `slots`.
             let slots = unsafe { &mut *t.slots.get() };
-            if slots.is_empty() {
-                Self::init_slots(slots);
-            }
             // SAFETY: `slots.len() == 1 << BITS` and `i < 1 << BITS`.
             unsafe {
                 *slots.get_unchecked_mut(i) = (key, v);
@@ -172,8 +213,8 @@ impl<V: Copy + Default, const BITS: u32> MemoU64<V, BITS> {
 
     #[cold]
     #[inline(never)]
-    fn init_slots(slots: &mut Vec<(u64, V)>) {
-        *slots = vec![(0, V::default()); 1 << BITS];
+    fn alloc_slots() -> Vec<(u64, V)> {
+        vec![(0, V::default()); 1 << BITS]
     }
 }
 
@@ -860,6 +901,42 @@ mod tests {
             }
         }
         set_fp_mode(FpMode::Hardware);
+    }
+
+    #[test]
+    fn memo_u64_reentrant_default_is_sound() {
+        use std::cell::Cell;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct ReentrantVal(u32);
+
+        thread_local! {
+            static REENTERED: Cell<bool> = const { Cell::new(false) };
+            static TABLE: super::MemoU64<ReentrantVal, 4> = const { super::MemoU64::new() };
+        }
+
+        impl Default for ReentrantVal {
+            fn default() -> Self {
+                if !REENTERED.with(|r| r.replace(true)) {
+                    let inner = super::MemoU64::get(&TABLE, 2, || ReentrantVal(22));
+                    assert_eq!(inner, ReentrantVal(22));
+                }
+                ReentrantVal(0)
+            }
+        }
+
+        let outer = super::MemoU64::get(&TABLE, 1, || ReentrantVal(11));
+        assert_eq!(outer, ReentrantVal(11));
+        assert!(REENTERED.with(Cell::get));
+        // Both keys remain readable from the initialized table.
+        assert_eq!(
+            super::MemoU64::get(&TABLE, 1, || ReentrantVal(99)),
+            ReentrantVal(11)
+        );
+        assert_eq!(
+            super::MemoU64::get(&TABLE, 2, || ReentrantVal(99)),
+            ReentrantVal(22)
+        );
     }
 
     fn bits(m: &Mtx34) -> [[u32; 4]; 3] {

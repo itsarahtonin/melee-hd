@@ -529,3 +529,84 @@ impl<K: Kinds> Geometry<K> {
         Some(speed)
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remap_hw_matches_scalar_bit_for_bit() {
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
+            return;
+        }
+        struct ResetFp;
+        impl Drop for ResetFp {
+            fn drop(&mut self) {
+                fp::set_portable_fma(false);
+                fp::set_fp_mode(fp::FpMode::Hardware);
+            }
+        }
+        let _reset = ResetFp;
+        fp::set_fp_mode(fp::FpMode::Hardware);
+
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u32 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u32
+        };
+        let specials: &[f32] = &[
+            0.0,
+            -0.0,
+            0.0001,
+            -0.0001,
+            1.0,
+            -1.0,
+            100.0,
+            -100.0,
+            f32::MIN_POSITIVE,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        let mut pick_reg = |i: usize| -> f64 {
+            let b = next_u32();
+            let v = if i.is_multiple_of(9) {
+                specials[(b as usize) % specials.len()]
+            } else if b & 1 == 0 {
+                f32::from_bits((b & 0x807F_FFFF) | ((120 + (b >> 24) % 16) << 23))
+            } else {
+                f32::from_bits(b)
+            };
+            reg(v)
+        };
+
+        for i in 0..10_000 {
+            let (ax0, ay0) = (pick_reg(i), pick_reg(i + 1));
+            // Half the time test degenerate short lines (`dist2 <= 0.0001`), half normal lines.
+            let (ax1, ay1) = if i.is_multiple_of(5) {
+                (ax0, ay0)
+            } else {
+                (pick_reg(i + 2), pick_reg(i + 3))
+            };
+            let (bx0, by0) = (pick_reg(i + 4), pick_reg(i + 5));
+            let (bx1, by1) = (pick_reg(i + 6), pick_reg(i + 7));
+            let (px, py) = (pick_reg(i + 8), pick_reg(i + 9));
+
+            fp::set_portable_fma(true);
+            let (sx, sy) = remap(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1, px, py);
+            fp::set_portable_fma(false);
+            // SAFETY: AVX2+FMA checked above and `FpMode::Hardware` is active on this thread.
+            let (hx, hy) = unsafe { remap_hw(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1, px, py) };
+
+            assert_eq!(
+                (hx.to_bits(), hy.to_bits()),
+                (sx.to_bits(), sy.to_bits()),
+                "remap_hw mismatch at {i}"
+            );
+        }
+    }
+}

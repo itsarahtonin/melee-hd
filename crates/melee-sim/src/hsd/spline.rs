@@ -389,3 +389,83 @@ pub fn tangent(data: &Archives, spline: DataRef, u: f32) -> Option<Vec3> {
         _ => None,
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hermite_f32_hw_matches_scalar_bit_for_bit() {
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
+            return;
+        }
+        struct ResetFp;
+        impl Drop for ResetFp {
+            fn drop(&mut self) {
+                fp::set_portable_fma(false);
+                fp::set_fp_mode(fp::FpMode::Hardware);
+            }
+        }
+        let _reset = ResetFp;
+        fp::set_fp_mode(fp::FpMode::Hardware);
+
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next_u32 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u32
+        };
+        let specials: &[f32] = &[
+            0.0,
+            -0.0,
+            0.25,
+            0.5,
+            1.0,
+            -1.0,
+            1.0 / 30.0,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7FA0_1234),
+        ];
+        let mut pick_reg = |i: usize| -> f64 {
+            let b = next_u32();
+            let v = if i.is_multiple_of(7) {
+                specials[(b as usize) % specials.len()]
+            } else if b & 1 == 0 {
+                f32::from_bits((b & 0x807F_FFFF) | ((119 + (b >> 24) % 16) << 23))
+            } else {
+                f32::from_bits(b)
+            };
+            reg(v)
+        };
+
+        for i in 0..10_000 {
+            let inv_fterm = pick_reg(i);
+            let time = pick_reg(i + 1);
+            let p0 = pick_reg(i + 2);
+            let p1 = pick_reg(i + 3);
+            let d0 = pick_reg(i + 4);
+            let d1 = pick_reg(i + 5);
+
+            fp::set_portable_fma(true);
+            let scalar = hermite_f32(inv_fterm, time, p0, p1, d0, d1);
+            fp::set_portable_fma(false);
+            // SAFETY: AVX2+FMA checked above, all args are widened singles (`reg`), and
+            // `FpMode::Hardware` is active on this thread.
+            let hw = unsafe { hermite_f32_hw(inv_fterm, time, p0, p1, d0, d1) };
+
+            assert_eq!(
+                hw.to_bits(),
+                scalar.to_bits(),
+                "hermite_f32_hw mismatch at {i}: inv={inv_fterm:?} t={time:?} p0={p0:?} p1={p1:?} d0={d0:?} d1={d1:?}"
+            );
+        }
+    }
+}

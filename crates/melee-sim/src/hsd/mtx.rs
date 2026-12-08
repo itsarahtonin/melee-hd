@@ -467,3 +467,84 @@ impl Mtx34 {
         out
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn srt_rot_scale_hw_matches_scalar_bit_for_bit() {
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
+            return;
+        }
+        struct ResetFp;
+        impl Drop for ResetFp {
+            fn drop(&mut self) {
+                fp::set_portable_fma(false);
+                fp::set_fp_mode(fp::FpMode::Hardware);
+            }
+        }
+        let _reset = ResetFp;
+        fp::set_fp_mode(fp::FpMode::Hardware);
+
+        let mut seed = 0xA1B2_C3D4_E5F6_0718u64;
+        let mut next_u32 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u32
+        };
+        let specials: &[f32] = &[
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -2.0,
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        let mut pick_f32 = |i: usize| -> f32 {
+            let b = next_u32();
+            if i.is_multiple_of(8) {
+                specials[(b as usize) % specials.len()]
+            } else {
+                // Mix game-range floats and full arbitrary bit patterns.
+                if b & 1 == 0 {
+                    f32::from_bits((b & 0x807F_FFFF) | ((119 + (b >> 24) % 16) << 23))
+                } else {
+                    f32::from_bits(b)
+                }
+            }
+        };
+
+        for i in 0..8_000 {
+            let scale = Vec3::new(pick_f32(i), pick_f32(i + 1), pick_f32(i + 2));
+            let rotate = Vec3::new(pick_f32(i + 3), pick_f32(i + 4), pick_f32(i + 5));
+            let parent = i
+                .is_multiple_of(2)
+                .then(|| Vec3::new(pick_f32(i + 6), pick_f32(i + 7), pick_f32(i + 8)));
+
+            fp::set_portable_fma(true);
+            let scalar = Mtx34::srt_rot_scale_uncached(scale, rotate, parent);
+            fp::set_portable_fma(false);
+            // SAFETY: AVX2+FMA checked above and `FpMode::Hardware` is active on this thread.
+            let hw = unsafe { Mtx34::srt_rot_scale_hw(scale, rotate, parent) };
+
+            let s_bits = scalar.map(|r| r.map(f32::to_bits));
+            let h_bits = hw.map(|r| r.map(f32::to_bits));
+            assert_eq!(
+                h_bits, s_bits,
+                "srt_rot_scale_hw mismatch at {i}: scale={scale:?} rotate={rotate:?} parent={parent:?}"
+            );
+        }
+    }
+}

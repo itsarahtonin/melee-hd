@@ -1555,3 +1555,141 @@ pub fn check_shadow_render(game: &mut Game, data: &Archives, pos: Vec3, j: Optio
     let b = world_position(&mut game.objs, data, j, None);
     pos.y > b.y
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::ruleset::Rules;
+    use crate::game::slippi::CodeSet;
+    use crate::game::state::{OBJ_JOBJ, Obj, USER_DATA_GROUND};
+    use crate::game::structs::Ground;
+    use crate::mp::{Geometry, Joint, JointDesc, Line, Vec2, Vertex};
+    use melee_data::archive::Archive;
+
+    fn run_init_bridge_with_carried_speeds(rules: Rules, carried: [f32; 15]) -> [f32; 15] {
+        // Build a synthetic big-endian `grKongo_YakumonoParam` table covering offsets 0..0xBC.
+        let mut param_bytes = vec![0u8; 0xBC];
+        let write_f32 = |buf: &mut [u8], off: u32, v: f32| {
+            buf[off as usize..off as usize + 4].copy_from_slice(&v.to_be_bytes());
+        };
+        write_f32(&mut param_bytes, PLANK_LIMIT, 45.0);
+        write_f32(&mut param_bytes, PLANK_PULL, 1.0);
+        write_f32(&mut param_bytes, PLANK_SPEED, 10.0);
+        write_f32(&mut param_bytes, SLACK, 5.0);
+        write_f32(&mut param_bytes, SLACK_PULL, 0.1);
+        write_f32(&mut param_bytes, KICK, 5.0);
+        write_f32(&mut param_bytes, POST_LEAN, 20.0);
+        write_f32(&mut param_bytes, TILT_LIMIT, 45.0);
+        write_f32(&mut param_bytes, JOLT, 100.0);
+        write_f32(&mut param_bytes, SWAY_STEP, 1.0);
+        write_f32(&mut param_bytes, SWAY_LIMIT, 10.0);
+
+        let mut archives = Archives::default();
+        let arch_id = archives.add(Archive::raw(&param_bytes));
+
+        let mut game = Game {
+            rules,
+            ..Game::default()
+        };
+        game.gr.kongo_yakumono = Some(DataRef {
+            archive: arch_id,
+            offset: 0,
+        });
+
+        // Build a GObj with a `Ground` user-data and a 46-joint JObj tree (`0..=0x2D`, covering
+        // all 15 `PLANKS` parts including part `0x2D`, plus both posts `0xB` and `0x21`).
+        let gobj = game.world.create(3, 5, 0);
+        let gid = GroundId(game.grounds.alloc(Ground::default()));
+        game.world.gobjs[gobj.0].user_data_kind = USER_DATA_GROUND;
+        game.world.gobjs[gobj.0].user_data = Some(UserData::Ground(gid));
+
+        let root = jobj::alloc(&mut game.objs);
+        let mut prev: Option<JObjId> = None;
+        for idx in 0..=0x2D {
+            let j = jobj::alloc(&mut game.objs);
+            if idx == 0 {
+                game.objs.jobjs[root].child = Some(j);
+            } else if let Some(p) = prev {
+                game.objs.jobjs[p].next = Some(j);
+            }
+            prev = Some(j);
+        }
+        game.world.set_obj(gobj, OBJ_JOBJ, Obj::JObj(root));
+        {
+            let v = game.grounds[gid.0].u.kongo();
+            v.left_post = Some(root);
+            v.left_post2 = Some(root);
+            v.right_post = Some(root);
+            v.right_post2 = Some(root);
+        }
+
+        // Build minimal geometry covering `BRIDGE_JOINT` (4) and lines `0x27..=0x45`.
+        let mut geo = Geometry::blank();
+        {
+            let parts = geo.raw_parts_mut();
+            parts.vertices.resize(2, Vertex::default());
+            parts.lines.resize(
+                0x46,
+                Line {
+                    v0: 0,
+                    v1: 1,
+                    ..Line::default()
+                },
+            );
+            parts.joints.resize(
+                5,
+                Joint {
+                    next: None,
+                    desc: JointDesc::default(),
+                    flags: 0,
+                    stamp: 0,
+                    dirty: false,
+                    bounding_min: Vec2::default(),
+                    bounding_max: Vec2::default(),
+                    jobj: None,
+                    ledge_callback: None,
+                    ledge_user_data: None,
+                    callback: None,
+                    user_data: None,
+                },
+            );
+        }
+        game.geometry = Some(geo);
+
+        for (i, &spd) in carried.iter().enumerate() {
+            game.gr.kongo.planks[i].speed = spd;
+        }
+
+        let mut r = Running {
+            game: &mut game,
+            data: &archives,
+        };
+        init_bridge(&mut r, gobj);
+        std::array::from_fn(|i| game.gr.kongo.planks[i].speed)
+    }
+
+    #[test]
+    fn repeat_stage_bridge_planks_reset_under_slippi_3_19_vs_3_20() {
+        let carried: [f32; 15] = std::array::from_fn(|i| 0.005 * (i as f32 + 1.0));
+
+        // Slippi 3.19 (`Rules::SLIPPI_ONLINE`) preserves carried-over plank speeds across matches.
+        let speeds_319 = run_init_bridge_with_carried_speeds(Rules::SLIPPI_ONLINE, carried);
+        for (i, &spd) in speeds_319.iter().enumerate() {
+            assert!(
+                spd > 0.0,
+                "3.19 should preserve non-zero carried plank[{i}].speed, got {spd}"
+            );
+        }
+
+        // Slippi 3.20 (`CodeSet::V3_20`) resets all 15 plank speeds to 0.0 on bridge init.
+        let rules_320 = Rules::SLIPPI_ONLINE.with_fixes(Some(CodeSet::V3_20));
+        let speeds_320 = run_init_bridge_with_carried_speeds(rules_320, carried);
+        for (i, &spd) in speeds_320.iter().enumerate() {
+            assert_eq!(
+                spd.to_bits(),
+                0.0_f32.to_bits(),
+                "3.20 must reset plank[{i}].speed to 0.0, got {spd}"
+            );
+        }
+    }
+}

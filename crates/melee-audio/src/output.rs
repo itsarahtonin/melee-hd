@@ -25,7 +25,7 @@
 //! the shared endpoint buffer on a push event (keeping one period plus adaptive margin queued
 //! instead of two full periods behind a separate ring), or with [`OutputOptions::exclusive`] the
 //! device itself in exclusive mode; elsewhere, and if that fails, it goes through cpal asking for
-//! a power-of-two buffer near 2.7 ms (falling back to 5 ms, then the device's default).
+//! a 5 ms buffer (falling back to power-of-two candidates, then the device's default).
 //!
 //! **Decision: the output follows the device (2026-11-14).** The device used to be picked once
 //! at the start, and when it went away (headphones unplugged) the output's thread ended or
@@ -243,6 +243,19 @@ impl Ring {
             push_wake: wasapi::PushWake::new(),
             meters: Meters::default(),
         }
+    }
+
+    /// Allocates a fresh `Ring` when replacing a backend whose previous worker thread failed to
+    /// join cleanly, preserving the current volume and advancing the restart generation so two
+    /// consumers can never touch the same SPSC ring concurrently.
+    #[cfg(any(windows, test))]
+    fn fresh_replacement(previous: &Ring) -> Arc<Ring> {
+        let next = Ring::new();
+        next.set_gain(previous.gain());
+        let next_gen = previous.restarts().wrapping_add(1);
+        next.head_and_gen
+            .store(next_gen << HEAD_BITS, Ordering::Release);
+        Arc::new(next)
     }
 
     fn head(&self, order: Ordering) -> usize {
@@ -1408,6 +1421,10 @@ struct Control {
     /// Set by the output worker thread on exit (normal return or unwind) so callers can detect a
     /// dead worker even after [`OPEN_WAIT`] timed out.
     exited: AtomicBool,
+    /// Set by the Windows ASIO worker when delayed startup failure, sustained callback stall, or
+    /// slot poisoning forced fallback to WASAPI.
+    #[cfg(windows)]
+    asio_fallback: AtomicBool,
     /// Devices opened, the first included.
     opened: AtomicU32,
     /// A test's stand-in for a device that goes away.
@@ -1425,6 +1442,8 @@ impl Control {
             fatal_errors: AtomicU32::new(0),
             stop: AtomicBool::new(false),
             exited: AtomicBool::new(false),
+            #[cfg(windows)]
+            asio_fallback: AtomicBool::new(false),
             opened: AtomicU32::new(0),
             #[cfg(test)]
             fail: AtomicBool::new(false),
@@ -1547,12 +1566,19 @@ impl Player {
     }
 
     /// Stops the thread and waits for it to end: up to [`CLOSE_WAIT`] once a device has opened,
-    /// not at all before (the thread is still in the backend's first open).
-    fn close(&mut self) {
+    /// not at all before (the thread is still in the backend's first open). Returns `true` iff the
+    /// worker thread exited cleanly (no lingering consumer holds its `Arc<Ring>`).
+    fn close(&mut self) -> bool {
+        self.close_within(CLOSE_WAIT)
+    }
+
+    fn close_within(&mut self, max_wait: Duration) -> bool {
         self.control.stop.store(true, Ordering::Relaxed);
-        let Some(t) = self.thread.take() else { return };
+        let Some(t) = self.thread.take() else {
+            return true;
+        };
         let most = if self.control.opened.load(Ordering::Relaxed) > 0 {
-            CLOSE_WAIT
+            max_wait
         } else {
             Duration::ZERO
         };
@@ -1562,7 +1588,32 @@ impl Player {
         }
         if t.is_finished() {
             let _ = t.join();
+            true
+        } else {
+            false
         }
+    }
+}
+
+/// Closes `old_player` and returns the `Arc<Ring>` safe for a replacement backend consumer to
+/// take ownership of: reuses the current ring (with `ask_restart`) when the previous worker
+/// exited cleanly, or allocates and installs a fresh `Arc<Ring>` in `ring_slot` whenever `close`
+/// timed out so two consumers can never concurrently touch the same SPSC `Ring`.
+#[cfg(any(windows, test))]
+fn switch_backend_ring(
+    ring_slot: &Mutex<Arc<Ring>>,
+    old_player: &mut Player,
+    close_wait: Duration,
+) -> Arc<Ring> {
+    if old_player.close_within(close_wait) {
+        let cur = ring_slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        cur.ask_restart();
+        cur
+    } else {
+        let mut cur = ring_slot.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = Ring::fresh_replacement(&cur);
+        *cur = fresh.clone();
+        fresh
     }
 }
 
@@ -1629,7 +1680,7 @@ struct ActiveBackend {
 
 /// The audio output: push each tick's samples.
 pub struct Output {
-    ring: Arc<Ring>,
+    ring: Mutex<Arc<Ring>>,
     #[cfg(windows)]
     backend: Mutex<ActiveBackend>,
     #[cfg(not(windows))]
@@ -1753,7 +1804,7 @@ impl Output {
             player,
         });
         Output {
-            ring,
+            ring: Mutex::new(ring),
             backend,
             rate,
             buffer,
@@ -1767,7 +1818,7 @@ impl Output {
     fn with(ring: Arc<Ring>, control: Arc<Control>, player: Player, first: FirstState) -> Output {
         let (rate, buffer, describe, waiting) = Self::first_fields(first);
         Output {
-            ring,
+            ring: Mutex::new(ring),
             control,
             _player: player,
             rate,
@@ -1775,6 +1826,16 @@ impl Output {
             describe,
             waiting,
         }
+    }
+
+    #[inline]
+    fn ring_arc(&self) -> Arc<Ring> {
+        self.ring.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    #[inline]
+    fn ring_mut(&mut self) -> &Arc<Ring> {
+        self.ring.get_mut().unwrap_or_else(|e| e.into_inner())
     }
 
     fn first_fields(first: FirstState) -> (u32, Option<u32>, String, bool) {
@@ -1801,14 +1862,14 @@ impl Output {
     /// Queues 32 kHz stereo samples; never waits (what doesn't fit is dropped). Takes `&mut self`
     /// so the borrow checker enforces the SPSC ring's single-producer invariant.
     pub fn push(&mut self, samples: &[[i16; 2]]) -> usize {
-        self.ring.push(samples, false)
+        self.ring_mut().push(samples, false)
     }
 
     /// Queues a long tick's samples (a scene's load: more than a tick of Melee's time), which
     /// play whole however long they last, never dropped as a stall's catch-up: the player waits
     /// their length before its next tick. Returns how many samples fit in the ring.
     pub fn push_long(&mut self, samples: &[[i16; 2]]) -> usize {
-        self.ring.push(samples, true)
+        self.ring_mut().push(samples, true)
     }
 
     /// Publishes buffered handoff samples only if the output's restart generation still equals
@@ -1820,42 +1881,42 @@ impl Output {
         whole: bool,
         expected_restarts: u64,
     ) -> Option<usize> {
-        self.ring
+        self.ring_mut()
             .push_for_restart(samples, whole, expected_restarts)
     }
 
     /// Whether [`Output::discard_queued`] is still waiting for the audio callback to free
     /// abandoned pre-cutoff ring slots.
     pub fn has_pending_discard(&self) -> bool {
-        self.ring.has_pending_discard()
+        self.ring_arc().has_pending_discard()
     }
 
     /// Wrapping restart generation incremented each time the output device restarts its ring to
     /// play only the newest samples (device switch or slow first open).
     pub fn restarts(&self) -> u64 {
-        self.ring.restarts()
+        self.ring_arc().restarts()
     }
 
     /// What the output has measured.
     pub fn stats(&self) -> OutputStats {
-        self.ring.stats()
+        self.ring_arc().stats()
     }
 
     /// Cumulative silence played after underruns since the output started.
     pub fn silent_total(&self) -> Duration {
-        self.ring.silent_total()
+        self.ring_arc().silent_total()
     }
 
     /// Discards samples currently queued in the ring (e.g. on replay handoff or timeline seek)
     /// without dropping any new samples pushed after this call.
     pub fn discard_queued(&mut self) {
-        self.ring.discard_queued();
+        self.ring_mut().discard_queued();
     }
 
     /// Plays every sample from now on multiplied by `gain`, 0 to 1 (1 plays the mix as it is,
     /// 0 is silence). Non-finite values are ignored.
     pub fn set_volume(&self, gain: f32) {
-        self.ring.set_gain(gain);
+        self.ring_arc().set_gain(gain);
     }
 
     /// Plays by `options` from now on: the device is opened again if they change which device
@@ -1868,10 +1929,11 @@ impl Output {
                 return;
             }
             slot.last_options = options.clone();
-            if options.asio != slot.asio {
-                slot.player.close();
-                self.ring.ask_restart();
-                match Self::spawn_windows_backend(&self.ring, options) {
+            let backend_switched = options.asio != slot.asio
+                || (options.asio && slot.control.asio_fallback.load(Ordering::Acquire));
+            if backend_switched {
+                let target_ring = switch_backend_ring(&self.ring, &mut slot.player, CLOSE_WAIT);
+                match Self::spawn_windows_backend(&target_ring, options) {
                     Ok((actual_asio, control, player, first)) => {
                         if let FirstState::Opened(info) = first {
                             eprintln!("sound: now {} Hz, {}", info.rate, info.describe);
@@ -2164,17 +2226,19 @@ fn cpal_device(
 }
 
 /// Ordered `cpal::BufferSize::Fixed` candidates for Linux PipeWire/ALSA, macOS CoreAudio, and
-/// Windows fallback: prefer a power-of-two quantum near ~2.7 ms (128 frames at 44.1/48 kHz, 256 at
-/// 88.2/96 kHz), then the conservative 5 ms target (`sample_rate / 200`), clamped to the device's
-/// advertised `[min, max]` range and deduplicated.
+/// Windows fallback: put the proven 5 ms target (`sample_rate / 200`) first, followed by its
+/// next power-of-two quantum (~5.3–5.8 ms for backends requiring power-of-two periods) and a
+/// smaller power-of-two quantum (~2.7 ms), clamped to the device's advertised `[min, max]` range
+/// and deduplicated.
 fn cpal_buffer_candidates(sample_rate: u32, supported: &cpal::SupportedBufferSize) -> Vec<u32> {
     let cpal::SupportedBufferSize::Range { min, max } = *supported else {
         return Vec::new();
     };
+    let safe_5ms = (sample_rate / 200).max(1);
+    let pow2_5ms = safe_5ms.next_power_of_two();
     let low_latency = (sample_rate / 375).max(1).next_power_of_two();
-    let fallback_5ms = (sample_rate / 200).max(1);
-    let mut out = Vec::with_capacity(2);
-    for want in [low_latency, fallback_5ms] {
+    let mut out = Vec::with_capacity(3);
+    for want in [safe_5ms, pow2_5ms, low_latency] {
         let clamped = want.clamp(min, max);
         if !out.contains(&clamped) {
             out.push(clamped);
@@ -2183,8 +2247,50 @@ fn cpal_buffer_candidates(sample_rate: u32, supported: &cpal::SupportedBufferSiz
     out
 }
 
-/// A device through cpal, shared, requesting a low-latency power-of-two buffer near 2.7 ms where
-/// supported (falling back to ~5 ms, then the device's default).
+/// Tries each `Fixed(n)` buffer candidate in order and then `Default`, running `play` inside the
+/// candidate loop and dropping any stream whose `play` fails before trying the next candidate.
+fn open_cpal_with_candidates<S>(
+    candidates: &[u32],
+    stopping: impl Fn() -> bool,
+    mut on_before_play: impl FnMut(),
+    mut build: impl FnMut(cpal::BufferSize) -> Result<S, String>,
+    mut play: impl FnMut(&S) -> Result<(), String>,
+) -> Result<(S, Option<u32>), String> {
+    let mut last_err = None;
+    for (buf_size, chosen) in candidates
+        .iter()
+        .copied()
+        .map(|n| (cpal::BufferSize::Fixed(n), Some(n)))
+        .chain(std::iter::once((cpal::BufferSize::Default, None)))
+    {
+        if stopping() {
+            return Err("stopping".into());
+        }
+        let stream = match build(buf_size) {
+            Ok(s) => s,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        if stopping() {
+            drop(stream);
+            return Err("stopping".into());
+        }
+        on_before_play();
+        match play(&stream) {
+            Ok(()) => return Ok((stream, chosen)),
+            Err(e) => {
+                drop(stream);
+                last_err = Some(format!("starting the audio stream: {e}"));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "opening the audio stream failed".into()))
+}
+
+/// A device through cpal, shared, requesting a 5 ms buffer first (falling back to power-of-two
+/// candidates, then the device's default).
 fn open_cpal(
     device: &cpal::Device,
     ring: &Arc<Ring>,
@@ -2221,45 +2327,36 @@ fn open_cpal(
         ));
     }
     let format = supported.sample_format();
-    let build = |config: &cpal::StreamConfig| match format {
-        cpal::SampleFormat::I8 => stream::<i8>(device, config, ring, control),
-        cpal::SampleFormat::U8 => stream::<u8>(device, config, ring, control),
-        cpal::SampleFormat::I16 => stream::<i16>(device, config, ring, control),
-        cpal::SampleFormat::U16 => stream::<u16>(device, config, ring, control),
-        cpal::SampleFormat::I32 => stream::<i32>(device, config, ring, control),
-        cpal::SampleFormat::U32 => stream::<u32>(device, config, ring, control),
-        cpal::SampleFormat::F32 => stream::<f32>(device, config, ring, control),
-        cpal::SampleFormat::F64 => stream::<f64>(device, config, ring, control),
-        other => Err(format!("unsupported audio sample format: {other:?}")),
-    };
-    let candidates = cpal_buffer_candidates(config.sample_rate, supported.buffer_size());
-    let mut opened = None;
-    for n in candidates {
-        config.buffer_size = cpal::BufferSize::Fixed(n);
-        if let Ok(s) = build(&config) {
-            opened = Some((s, Some(n)));
-            break;
-        }
-    }
-    let (stream, buffer) = match opened {
-        Some(o) => o,
-        None => {
-            config.buffer_size = cpal::BufferSize::Default;
-            (build(&config)?, None)
-        }
-    };
-    if control.stopping() {
-        return Err("stopping".into());
-    }
-    // Request a consumer-side restart right before `play()` so stale PCM queued during a slow
-    // reopen is dropped even on cpal backends that auto-start callbacks inside `build_output_stream`.
-    if reopen {
-        ring.ask_restart();
-    }
-    stream
-        .play()
-        .map_err(|e| format!("starting the audio stream: {e}"))?;
-    Ok((stream, config.sample_rate, buffer))
+    let sample_rate = config.sample_rate;
+    let candidates = cpal_buffer_candidates(sample_rate, supported.buffer_size());
+    let (stream, buffer) = open_cpal_with_candidates(
+        &candidates,
+        || control.stopping(),
+        || {
+            // Request a consumer-side restart right before `play()` so stale PCM queued during a
+            // slow reopen is dropped even on cpal backends that auto-start callbacks inside
+            // `build_output_stream`.
+            if reopen {
+                ring.ask_restart();
+            }
+        },
+        |buf_size| {
+            config.buffer_size = buf_size;
+            match format {
+                cpal::SampleFormat::I8 => stream::<i8>(device, &config, ring, control),
+                cpal::SampleFormat::U8 => stream::<u8>(device, &config, ring, control),
+                cpal::SampleFormat::I16 => stream::<i16>(device, &config, ring, control),
+                cpal::SampleFormat::U16 => stream::<u16>(device, &config, ring, control),
+                cpal::SampleFormat::I32 => stream::<i32>(device, &config, ring, control),
+                cpal::SampleFormat::U32 => stream::<u32>(device, &config, ring, control),
+                cpal::SampleFormat::F32 => stream::<f32>(device, &config, ring, control),
+                cpal::SampleFormat::F64 => stream::<f64>(device, &config, ring, control),
+                other => Err(format!("unsupported audio sample format: {other:?}")),
+            }
+        },
+        |s| s.play().map_err(|e| e.to_string()),
+    )?;
+    Ok((stream, sample_rate, buffer))
 }
 
 fn cpal_format_supported(format: cpal::SampleFormat) -> bool {
@@ -2668,9 +2765,9 @@ mod tests {
         out.active_control().fail.store(true, Ordering::Relaxed);
         play_silence(&mut out, 1000);
         assert_eq!(out.opened(), 2, "a device opened again");
-        let taken = out.ring.tail.load(Ordering::Relaxed);
+        let taken = out.ring_arc().tail.load(Ordering::Relaxed);
         play_silence(&mut out, 500);
-        let played = out.ring.tail.load(Ordering::Relaxed) - taken;
+        let played = out.ring_arc().tail.load(Ordering::Relaxed) - taken;
         assert!(
             played > RATE as usize * 4 / 10,
             "{played} samples played in the half second after"
@@ -2895,14 +2992,15 @@ mod tests {
         release.send(()).expect("the stuck thread");
         // The thread counts the device opened before it hands the answer on: wait for the
         // answer's restart too, or the callback below can come between the two.
-        wait_for(|| out.opened() > 0 && out.ring.restart_asked.load(Ordering::Acquire));
+        wait_for(|| out.opened() > 0 && out.ring_arc().restart_asked.load(Ordering::Acquire));
         assert_eq!(out.opened(), 1, "the device answered");
         // The device's first callback.
-        let mut r = Resampler::new(out.ring.clone(), 48_000);
+        let ring = out.ring_arc();
+        let mut r = Resampler::new(ring.clone(), 48_000);
         r.fill(240, |_| {});
         let (head, tail) = (
-            out.ring.head(Ordering::Relaxed),
-            out.ring.tail.load(Ordering::Relaxed),
+            ring.head(Ordering::Relaxed),
+            ring.tail.load(Ordering::Relaxed),
         );
         assert_eq!(head, 60 * TICK);
         assert_eq!(tail, head, "the second queued while waiting dropped");
@@ -3350,11 +3448,12 @@ mod tests {
         wait_for(|| out.opened() == 1);
         assert_eq!(out.opened(), 1);
         // `ring.restart()` on the retry iteration drops stale queued backlog.
-        let mut r = Resampler::new(out.ring.clone(), 48_000);
+        let ring = out.ring_arc();
+        let mut r = Resampler::new(ring.clone(), 48_000);
         r.fill(240, |_| {});
         assert_eq!(
-            out.ring.tail.load(Ordering::Relaxed),
-            out.ring.head(Ordering::Relaxed)
+            ring.tail.load(Ordering::Relaxed),
+            ring.head(Ordering::Relaxed)
         );
     }
 
@@ -3753,22 +3852,22 @@ mod tests {
         }
     }
 
-    /// `cpal_buffer_candidates` prefers a power-of-two ~2.7 ms quantum, falls back to 5 ms,
-    /// respects `[min, max]` constraints, and deduplicates clamped values.
+    /// `cpal_buffer_candidates` puts the proven 5 ms target first, followed by power-of-two
+    /// fallbacks, respects `[min, max]` constraints, and deduplicates clamped values.
     #[test]
-    fn cpal_buffer_candidates_prefers_low_latency_pow2_with_5ms_fallback() {
+    fn cpal_buffer_candidates_prefers_5ms_first_with_pow2_fallbacks() {
         let range = |min, max| cpal::SupportedBufferSize::Range { min, max };
         assert_eq!(
             cpal_buffer_candidates(48_000, &range(14, 4096)),
-            vec![128, 240]
+            vec![240, 256, 128]
         );
         assert_eq!(
             cpal_buffer_candidates(44_100, &range(14, 4096)),
-            vec![128, 220]
+            vec![220, 256, 128]
         );
         assert_eq!(
             cpal_buffer_candidates(96_000, &range(14, 8192)),
-            vec![256, 480]
+            vec![480, 512, 256]
         );
         assert_eq!(cpal_buffer_candidates(48_000, &range(256, 4096)), vec![256]);
         assert_eq!(cpal_buffer_candidates(48_000, &range(32, 96)), vec![96]);
@@ -3776,5 +3875,185 @@ mod tests {
             cpal_buffer_candidates(48_000, &cpal::SupportedBufferSize::Unknown),
             Vec::<u32>::new()
         );
+    }
+
+    /// Moving `stream.play()` inside the candidate loop ensures a `play()` failure drops that
+    /// stream immediately before building the next buffer candidate, and falls through cleanly to
+    /// later `Fixed` candidates and finally `Default`.
+    #[test]
+    fn open_cpal_play_failure_drops_stream_and_falls_through_to_next_candidate() {
+        struct MockStream {
+            size: cpal::BufferSize,
+            live_count: Arc<AtomicUsize>,
+        }
+        impl Drop for MockStream {
+            fn drop(&mut self) {
+                self.live_count.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let mut built = Vec::new();
+        let mut restarts = 0usize;
+        let (stream, chosen) = open_cpal_with_candidates(
+            &[240, 256, 128],
+            || false,
+            || restarts += 1,
+            |buf_size| {
+                // Previous failed stream must already be dropped before building the next one.
+                assert_eq!(
+                    live.load(Ordering::SeqCst),
+                    0,
+                    "previous stream still alive when building {buf_size:?}"
+                );
+                built.push(buf_size);
+                live.fetch_add(1, Ordering::SeqCst);
+                Ok(MockStream {
+                    size: buf_size,
+                    live_count: live.clone(),
+                })
+            },
+            |s| match s.size {
+                cpal::BufferSize::Fixed(240) => Err("PipeWire rejected 240 on play()".into()),
+                cpal::BufferSize::Fixed(256) => Ok(()),
+                other => panic!("unexpected play() attempt for {other:?}"),
+            },
+        )
+        .expect("second candidate should succeed after first play() failed");
+
+        assert_eq!(chosen, Some(256));
+        assert_eq!(
+            built,
+            vec![cpal::BufferSize::Fixed(240), cpal::BufferSize::Fixed(256)]
+        );
+        assert_eq!(restarts, 2);
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+        drop(stream);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+
+        // If every `Fixed` candidate fails `play()`, fall through to `BufferSize::Default`.
+        let mut built_default = Vec::new();
+        let (stream, chosen) = open_cpal_with_candidates(
+            &[240, 256],
+            || false,
+            || {},
+            |buf_size| {
+                assert_eq!(live.load(Ordering::SeqCst), 0);
+                built_default.push(buf_size);
+                live.fetch_add(1, Ordering::SeqCst);
+                Ok(MockStream {
+                    size: buf_size,
+                    live_count: live.clone(),
+                })
+            },
+            |s| match s.size {
+                cpal::BufferSize::Default => Ok(()),
+                _ => Err("fixed buffer rejected on play()".into()),
+            },
+        )
+        .expect("Default buffer should succeed after Fixed candidates fail play()");
+        assert_eq!(chosen, None);
+        assert_eq!(
+            built_default,
+            vec![
+                cpal::BufferSize::Fixed(240),
+                cpal::BufferSize::Fixed(256),
+                cpal::BufferSize::Default,
+            ]
+        );
+        drop(stream);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    /// When `Player::close` times out with the old worker still running, `switch_backend_ring`
+    /// allocates a brand-new `Arc<Ring>` (preserving volume and advancing the restart generation)
+    /// and installs it in `ring_slot` so the replacement consumer NEVER shares a `Ring` with the
+    /// lingering old worker.
+    #[test]
+    fn timed_out_worker_close_allocates_fresh_ring_for_replacement_consumer() {
+        use std::sync::Condvar;
+
+        let initial_ring = Arc::new(Ring::new());
+        initial_ring.set_gain(0.42);
+        let gen_before = initial_ring.restarts();
+        let ring_slot = Mutex::new(initial_ring.clone());
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_gate = gate.clone();
+        let old_ring_seen = initial_ring.clone();
+        let old_ctl = Arc::new(Control::new(OutputOptions::default()));
+        let old_ctl_worker = old_ctl.clone();
+        let (mut old_player, first) = Player::spawn(&old_ctl, move |tx| {
+            old_ctl_worker.opened.fetch_add(1, Ordering::Relaxed);
+            let _ = tx.send(First::Opened(info()));
+            // Simulate a stuck backend worker that ignores `stopping()` while still owning
+            // `old_ring_seen` (and consuming from it once unblocked).
+            let (lock, cv) = &*worker_gate;
+            let mut release = lock.lock().unwrap();
+            while !*release {
+                release = cv.wait(release).unwrap();
+            }
+            let mut r = Resampler::new(old_ring_seen, 48_000);
+            r.fill(128, |_| {});
+        })
+        .expect("old worker opened");
+        assert!(matches!(first, FirstState::Opened(_)));
+
+        // Switch backend while old worker is stuck -> close times out and must allocate a fresh Ring.
+        let replacement_ring =
+            switch_backend_ring(&ring_slot, &mut old_player, Duration::from_millis(30));
+        assert!(
+            !Arc::ptr_eq(&initial_ring, &replacement_ring),
+            "replacement consumer must NEVER share the old Ring after a timed-out close"
+        );
+        let active_ring = ring_slot.lock().unwrap().clone();
+        assert!(
+            Arc::ptr_eq(&active_ring, &replacement_ring),
+            "Output's ring slot must point to the newly allocated Ring"
+        );
+        assert_eq!(replacement_ring.gain(), 0.42, "volume must carry over");
+        assert_eq!(
+            replacement_ring.restarts(),
+            gen_before.wrapping_add(1),
+            "restart generation must advance monotonically"
+        );
+
+        // Producer pushes into the replacement ring are consumed independently of the stuck worker.
+        replacement_ring.push(&tone(2 * TICK, 0), false);
+        let mut new_consumer = Resampler::new(replacement_ring.clone(), 48_000);
+        let mut played = Vec::new();
+        new_consumer.fill(480, |s| played.push(s));
+        assert!(played.iter().any(|s| *s != [0.0; 2]));
+        assert_eq!(initial_ring.head(Ordering::Relaxed), 0);
+
+        // Unblock the old stuck worker and let it finish cleanly.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !old_player.control.exited.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(old_player.control.exited.load(Ordering::Acquire));
+
+        // Clean close (worker already exited) reuses the current Ring and asks for a restart.
+        let clean_ctl = Arc::new(Control::new(OutputOptions::default()));
+        let clean_ctl_worker = clean_ctl.clone();
+        let (mut clean_player, _) = Player::spawn(&clean_ctl, move |tx| {
+            clean_ctl_worker.opened.fetch_add(1, Ordering::Relaxed);
+            let _ = tx.send(First::Opened(info()));
+            while !clean_ctl_worker.stopping() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+        .expect("clean worker opened");
+        let reused_ring = switch_backend_ring(&ring_slot, &mut clean_player, CLOSE_WAIT);
+        assert!(
+            Arc::ptr_eq(&reused_ring, &replacement_ring),
+            "cleanly joined worker may safely reuse the Ring"
+        );
+        assert!(reused_ring.restart_asked.load(Ordering::Acquire));
     }
 }
