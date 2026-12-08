@@ -208,20 +208,10 @@ pub fn rate_lines(rate: f64) -> (String, Option<&'static str>) {
     )
 }
 
-/// How long Rebind… waits for each input before skipping it.
-pub const WAIT: Duration = Duration::from_secs(5);
+/// How long a single click-to-rebind waits for an input before cancelling automatically.
+pub const WAIT: Duration = Duration::from_secs(3);
 
-/// Rebind…'s prompt for `t`.
-pub fn press(t: Target) -> String {
-    Text::PressKeyOrButton.with(&[("target", &target_name(t))])
-}
-
-/// Rebind…'s prompt for a box layout's button.
-pub fn press_box(b: haybox::Button) -> String {
-    Text::PressKey.with(&[("button", &box_function(b))])
-}
-
-/// What a box layout's Rebind… asks for, in turn.
+/// The box layout's buttons in display order.
 fn box_buttons() -> &'static [haybox::Button] {
     &haybox::Button::ALL
 }
@@ -265,44 +255,45 @@ pub struct Controllers {
     offline_phob_open: bool,
 }
 
-/// Rebind… running.
+/// Which single target is currently awaiting a click-to-rebind press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureTarget {
+    Standard(Target),
+    Box(haybox::Button),
+}
+
+/// Single-target click-to-rebind capture running (times out after [`WAIT`] or cancels on Esc).
 struct Capture {
     device: DeviceId,
-    /// The target asked for now, of [`Target::ALL`].
-    at: usize,
+    target: CaptureTarget,
     since: Instant,
     /// What the device held at the last offer (none before the first): only a new press binds.
     held: Option<Vec<Source>>,
-    /// The input pressed for the target, bound at the next frame.
+    /// The input pressed for `target`, committed on the next frame.
     pressed: Option<Source>,
-    /// Rebinding a box layout's keys (`at` then indexes [`box_buttons`]).
-    boxed: bool,
 }
 
 impl Capture {
-    fn new(device: DeviceId, boxed: bool) -> Capture {
+    fn new(device: DeviceId, target: CaptureTarget) -> Capture {
         Capture {
             device,
-            at: 0,
+            target,
             since: Instant::now(),
             held: None,
             pressed: None,
-            boxed,
         }
     }
 
-    /// How many inputs it asks for.
-    fn len(&self) -> usize {
-        if self.boxed {
-            box_buttons().len()
-        } else {
-            Target::ALL.len()
-        }
+    fn remaining_secs(&self) -> u32 {
+        WAIT.saturating_sub(self.since.elapsed())
+            .as_secs_f32()
+            .ceil()
+            .clamp(1.0, WAIT.as_secs() as f32) as u32
     }
 }
 
 impl Controllers {
-    /// The device Rebind… is reading, while it runs.
+    /// The device currently awaiting a rebind press, if any.
     pub fn capturing(&self) -> Option<&DeviceId> {
         self.capture.as_ref().map(|c| &c.device)
     }
@@ -327,8 +318,7 @@ impl Controllers {
     }
 
     /// What the device being rebound holds now: an input it didn't hold at the last offer binds
-    /// the target asked for. What it held when Rebind… began (the button that pressed Rebind…)
-    /// binds nothing.
+    /// the target clicked. What was already held when capture started binds nothing.
     pub fn offer(&mut self, held: Vec<Source>) {
         let Some(c) = &mut self.capture else { return };
         if let Some(before) = &c.held {
@@ -337,15 +327,17 @@ impl Controllers {
                 .filter(|s| !before.contains(s))
                 .cloned()
                 .collect();
-            if c.pressed.is_none() {
-                c.pressed = bindings::pick(Target::ALL[c.at], &new);
+            if c.pressed.is_none()
+                && let CaptureTarget::Standard(target) = c.target
+            {
+                c.pressed = bindings::pick(target, &new);
             }
         }
         c.held = Some(held);
     }
 
-    /// A key pressed in the window, while the panel is open: it binds the target asked for when
-    /// the keyboard is being rebound. True when it was taken.
+    /// A key pressed in the window while the panel is open: binds the target clicked when the
+    /// keyboard is being rebound. True when it was taken.
     pub fn key(&mut self, name: &str) -> bool {
         match &mut self.capture {
             Some(c) if c.device == DeviceId::Keyboard => {
@@ -357,19 +349,19 @@ impl Controllers {
         }
     }
 
-    /// Esc: skips the target asked for, leaving its binding as it was.
+    /// Esc: cancels the active single-binding capture without changing the binding.
     pub fn skip(&mut self) {
-        self.next();
+        self.capture = None;
     }
 
-    /// Rebind… stops (the panel closed, tab changed, or selection left the captured device).
+    /// Stops any active rebind capture (panel closed, tab changed, or port/bindings collapsed).
     pub fn stop(&mut self) {
         self.capture = None;
     }
 
     #[cfg(test)]
     pub(crate) fn start_capture_for_test(&mut self, device: DeviceId) {
-        self.capture = Some(Capture::new(device, false));
+        self.capture = Some(Capture::new(device, CaptureTarget::Standard(Target::A)));
     }
 
     #[cfg(test)]
@@ -392,16 +384,19 @@ impl Controllers {
         }
     }
 
-    /// Whether any expanded port currently displays `id`'s inspector.
-    fn device_is_visible(&self, id: &DeviceId) -> bool {
+    /// Whether any expanded port currently shows `id`'s interactive bindings table.
+    fn device_bindings_visible(&self, id: &DeviceId) -> bool {
         self.devices.iter().any(|d| {
             d.id == *id
-                && d.port
-                    .is_some_and(|p| self.expanded_ports.get(usize::from(p)) == Some(&true))
+                && d.port.is_some_and(|p| {
+                    let idx = usize::from(p);
+                    self.expanded_ports.get(idx) == Some(&true)
+                        && self.bindings_open.get(idx) == Some(&true)
+                })
         })
     }
 
-    /// Sets a port's expanded state, cancelling any `Rebind…` capture whose device is no longer
+    /// Sets a port's expanded state, cancelling any rebind capture whose device is no longer
     /// visible on an expanded port.
     fn set_port_expanded(&mut self, port: usize, expanded: bool) {
         self.expanded_ports[port] = expanded;
@@ -411,23 +406,14 @@ impl Controllers {
         if self
             .capture
             .as_ref()
-            .is_some_and(|c| !self.device_is_visible(&c.device))
+            .is_some_and(|c| !self.device_bindings_visible(&c.device))
         {
             self.stop();
         }
     }
 
-    fn next(&mut self) {
-        let Some(c) = &mut self.capture else { return };
-        c.at += 1;
-        c.since = Instant::now();
-        c.pressed = None;
-        if c.at == c.len() {
-            self.capture = None;
-        }
-    }
-
-    /// Binds what Rebind… took, or skips a target it waited on too long.
+    /// Commits a captured single-target press (swapping on collision), or cancels if [`WAIT`]
+    /// elapsed without input.
     fn take(&mut self, config: &mut Config) {
         let Some(c) = &mut self.capture else { return };
         if !self.devices.iter().any(|d| d.id == c.device && d.connected) {
@@ -435,20 +421,24 @@ impl Controllers {
             return;
         }
         if let Some(s) = c.pressed.take() {
-            if c.boxed {
-                if let (Source::Key(k), Some(mut keys)) = (s, config.box_layout(&c.device).cloned())
-                {
-                    keys.set(box_buttons()[c.at], Some(k));
-                    config.set_box_layout(&c.device, Some(keys));
+            match c.target {
+                CaptureTarget::Box(btn) => {
+                    if let (Source::Key(k), Some(mut keys)) =
+                        (s, config.box_layout(&c.device).cloned())
+                    {
+                        keys.rebind_swap(btn, k);
+                        config.set_box_layout(&c.device, Some(keys));
+                    }
                 }
-            } else {
-                let mut b = config.bindings(&c.device);
-                b.set(Target::ALL[c.at], Some(s));
-                config.set_bindings(&c.device, b);
+                CaptureTarget::Standard(target) => {
+                    let mut b = config.bindings(&c.device);
+                    b.rebind_swap(target, s);
+                    config.set_bindings(&c.device, b);
+                }
             }
-            self.next();
+            self.capture = None;
         } else if c.since.elapsed() >= WAIT {
-            self.next();
+            self.capture = None;
         }
     }
 
@@ -484,7 +474,7 @@ impl Controllers {
         if self
             .capture
             .as_ref()
-            .is_some_and(|c| !self.device_is_visible(&c.device))
+            .is_some_and(|c| !self.device_bindings_visible(&c.device))
         {
             self.stop();
         }
@@ -931,8 +921,9 @@ impl Controllers {
         }
     }
 
-    /// Prominent framed Bindings bar with highlighted `Rebind…`, `Reset to default`, active
-    /// capture prompt, and a toggleable 2-pair full-width binding table.
+    /// Prominent framed Bindings bar: `Rebind…` opens the interactive 2-pair binding table where
+    /// clicking any individual binding waits 3 seconds for one input (swapping on collision), and
+    /// right-clicking clears it.
     fn show_bindings_section(
         &mut self,
         ui: &mut egui::Ui,
@@ -942,148 +933,214 @@ impl Controllers {
         keys: Option<&BoxKeys>,
         rebound: bool,
     ) {
-        let idle = self.capture.is_none();
         let title = if keys.is_some() {
             Text::BoxKeys.get()
         } else {
             Text::Bindings.get()
         };
         let open = self.bindings_open[port_idx];
+        let mut toggled = false;
+        let mut header_row_rect = egui::Rect::NOTHING;
+        let mut reset_rect = egui::Rect::NOTHING;
 
-        egui::Frame::group(ui.style())
+        let frame_resp = egui::Frame::group(ui.style())
             .fill(ui.visuals().extreme_bg_color.gamma_multiply(0.5))
             .inner_margin(egui::Margin::symmetric(10, 7))
             .corner_radius(6.0)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.strong(title);
-                    ui.add_space(4.0);
-                    let rebind_enabled = idle && d.connected;
-                    let mut rebind_btn = egui::Button::new(
-                        egui::RichText::new(Text::Rebind.get()).color(if rebind_enabled {
-                            egui::Color32::WHITE
-                        } else {
-                            ui.visuals().weak_text_color()
-                        }),
-                    );
-                    if rebind_enabled {
-                        rebind_btn = rebind_btn.fill(ui.visuals().selection.bg_fill);
-                    }
-                    if ui.add_enabled(rebind_enabled, rebind_btn).clicked() {
-                        self.capture = Some(Capture::new(d.id.clone(), keys.is_some()));
-                    }
-                    if ui
-                        .add_enabled(
-                            idle && rebound,
-                            egui::Button::new(Text::ResetToDefault.get()),
-                        )
-                        .clicked()
-                    {
-                        if keys.is_some() {
-                            config.set_box_layout(&d.id, Some(BoxKeys::default()));
-                        } else {
-                            config.set_bindings(&d.id, config.default_bindings(&d.id));
+                header_row_rect = ui
+                    .horizontal(|ui| {
+                        ui.strong(title);
+                        ui.add_space(4.0);
+                        let mut toggle_btn = egui::Button::new(
+                            egui::RichText::new(if open {
+                                Text::HideBindings.get()
+                            } else {
+                                Text::Rebind.get()
+                            })
+                            .color(if !open {
+                                egui::Color32::WHITE
+                            } else {
+                                ui.visuals().text_color()
+                            }),
+                        );
+                        if !open {
+                            toggle_btn = toggle_btn.fill(ui.visuals().selection.bg_fill);
                         }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let toggle_label = if open {
-                            Text::HideBindings.get()
-                        } else {
-                            Text::ViewBindings.get()
-                        };
-                        if ui.button(toggle_label).clicked() {
-                            self.bindings_open[port_idx] = !open;
+                        if ui.add(toggle_btn).clicked() {
+                            toggled = true;
                         }
-                    });
-                });
-
-                if let Some(c) = &self.capture
-                    && c.device == d.id
-                {
-                    let prompt = if c.boxed {
-                        press_box(box_buttons()[c.at])
-                    } else {
-                        press(Target::ALL[c.at])
-                    };
-                    ui.add_space(6.0);
-                    egui::Frame::group(ui.style())
-                        .stroke(egui::Stroke::new(1.0, ui.visuals().selection.stroke.color))
-                        .inner_margin(8.0)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(prompt);
-                            ui.weak(Text::RebindStep.with(&[("n", &(c.at + 1)), ("of", &c.len())]));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let r = ui.add_enabled(
+                                rebound,
+                                egui::Button::new(Text::ResetToDefault.get()),
+                            );
+                            reset_rect = r.rect;
+                            if r.clicked() {
+                                if self.capture.as_ref().is_some_and(|c| c.device == d.id) {
+                                    self.stop();
+                                }
+                                if keys.is_some() {
+                                    config.set_box_layout(&d.id, Some(BoxKeys::default()));
+                                } else {
+                                    config.set_bindings(&d.id, config.default_bindings(&d.id));
+                                }
+                            }
                         });
-                }
+                    })
+                    .response
+                    .rect;
 
-                if self.bindings_open[port_idx] {
+                if open {
                     ui.add_space(6.0);
                     ui.separator();
+                    ui.add_space(3.0);
+                    ui.weak(egui::RichText::new(Text::RebindCancelHint.get()).small());
                     ui.add_space(4.0);
-                    let pairs: Vec<(String, String)> = if let Some(keys) = keys {
-                        box_buttons()
-                            .iter()
-                            .map(|&b| {
-                                (
-                                    box_function(b).to_owned(),
-                                    keys.get(b).map_or_else(
-                                        || Text::ControllersNone.get().to_owned(),
-                                        key_name,
-                                    ),
-                                )
-                            })
-                            .collect()
-                    } else {
-                        let b = config.bindings(&d.id);
-                        Target::ALL
-                            .iter()
-                            .map(|&t| {
-                                (
-                                    target_name(t).to_owned(),
-                                    b.get(t).map_or_else(
-                                        || Text::ControllersNone.get().to_owned(),
-                                        source_name,
-                                    ),
-                                )
-                            })
-                            .collect()
-                    };
-                    let half = pairs.len().div_ceil(2);
+
+                    let entries: Vec<(CaptureTarget, String, String, bool)> =
+                        if let Some(keys) = keys {
+                            box_buttons()
+                                .iter()
+                                .map(|&b| {
+                                    let bound = keys.get(b);
+                                    (
+                                        CaptureTarget::Box(b),
+                                        box_function(b).to_owned(),
+                                        bound.map_or_else(
+                                            || Text::ControllersNone.get().to_owned(),
+                                            key_name,
+                                        ),
+                                        bound.is_some(),
+                                    )
+                                })
+                                .collect()
+                        } else {
+                            let b = config.bindings(&d.id);
+                            Target::ALL
+                                .iter()
+                                .map(|&t| {
+                                    let bound = b.get(t);
+                                    (
+                                        CaptureTarget::Standard(t),
+                                        target_name(t).to_owned(),
+                                        bound.map_or_else(
+                                            || Text::ControllersNone.get().to_owned(),
+                                            source_name,
+                                        ),
+                                        bound.is_some(),
+                                    )
+                                })
+                                .collect()
+                        };
+
+                    let half = entries.len().div_ceil(2);
                     let avail = ui.available_width();
-                    let col_w = ((avail - 16.0) / 2.0).max(160.0);
+                    let col_w = ((avail - 12.0) / 2.0).max(160.0);
                     let id_salt = if keys.is_some() {
                         ("box-key-grid", d.id.key())
                     } else {
                         ("binding-grid", d.id.key())
                     };
+                    let mut start_capture: Option<CaptureTarget> = None;
+                    let mut cancel_capture = false;
+                    let mut clear_target: Option<CaptureTarget> = None;
+
                     egui::Grid::new(id_salt)
                         .num_columns(2)
-                        .spacing([16.0, 3.0])
+                        .spacing([12.0, 4.0])
                         .striped(true)
                         .show(ui, |ui| {
                             for row in 0..half {
-                                for pair in [pairs.get(row), pairs.get(row + half)] {
+                                for item in [entries.get(row), entries.get(row + half)] {
                                     ui.allocate_ui_with_layout(
                                         egui::vec2(col_w, 0.0),
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
                                             ui.set_width(col_w);
-                                            if let Some((label, bound)) = pair {
-                                                ui.weak(egui::RichText::new(label).small());
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
+                                            if let Some((target, label, bound, is_bound)) = item {
+                                                let active_secs =
+                                                    self.capture.as_ref().and_then(|c| {
+                                                        (c.device == d.id && c.target == *target)
+                                                            .then(|| c.remaining_secs())
+                                                    });
+                                                let pill_text = if let Some(s) = active_secs {
+                                                    let t = if keys.is_some() {
+                                                        Text::RebindWaitKey
+                                                    } else {
+                                                        Text::RebindWait
+                                                    };
+                                                    t.with(&[("s", &s)])
+                                                } else {
+                                                    bound.clone()
+                                                };
+                                                let pill_color = if active_secs.is_some() {
+                                                    egui::Color32::WHITE
+                                                } else if *is_bound {
+                                                    ui.visuals().text_color()
+                                                } else {
+                                                    ui.visuals().weak_text_color()
+                                                };
+                                                let pill_fill = if active_secs.is_some() {
+                                                    ui.visuals().selection.bg_fill
+                                                } else {
+                                                    ui.visuals().widgets.inactive.bg_fill
+                                                };
+                                                let pill_stroke = if active_secs.is_some() {
+                                                    ui.visuals().selection.stroke
+                                                } else {
+                                                    ui.visuals().widgets.inactive.bg_stroke
+                                                };
+
+                                                // Label on the left, interactive binding pill on
+                                                // the right.
+                                                let gap = ui.spacing().item_spacing.x;
+                                                let pill_w = 112.0_f32.min(col_w * 0.48);
+                                                let label_w = (col_w - pill_w - gap).max(40.0);
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(label_w, 20.0),
+                                                    egui::Layout::left_to_right(
                                                         egui::Align::Center,
                                                     ),
                                                     |ui| {
+                                                        ui.set_max_width(label_w);
                                                         ui.add(
                                                             egui::Label::new(
-                                                                egui::RichText::new(bound).small(),
+                                                                egui::RichText::new(label)
+                                                                    .small()
+                                                                    .weak(),
                                                             )
                                                             .truncate(),
                                                         );
                                                     },
                                                 );
+                                                let resp = ui
+                                                    .add_enabled_ui(d.connected, |ui| {
+                                                        let btn = egui::Button::new(
+                                                            egui::RichText::new(&pill_text)
+                                                                .small()
+                                                                .color(pill_color),
+                                                        )
+                                                        .fill(pill_fill)
+                                                        .stroke(pill_stroke)
+                                                        .corner_radius(4.0)
+                                                        .truncate();
+                                                        ui.add_sized(egui::vec2(pill_w, 20.0), btn)
+                                                    })
+                                                    .inner;
+                                                let help = Text::RebindClickHelp
+                                                    .with(&[("target", label)]);
+                                                let resp = with_help(ui, resp, &help);
+                                                if resp.clicked() {
+                                                    if active_secs.is_some() {
+                                                        cancel_capture = true;
+                                                    } else {
+                                                        start_capture = Some(*target);
+                                                    }
+                                                } else if resp.secondary_clicked() {
+                                                    clear_target = Some(*target);
+                                                }
                                             }
                                         },
                                     );
@@ -1091,8 +1148,68 @@ impl Controllers {
                                 ui.end_row();
                             }
                         });
+
+                    if cancel_capture {
+                        self.stop();
+                    } else if let Some(target) = start_capture {
+                        self.capture = Some(Capture::new(d.id.clone(), target));
+                    } else if let Some(target) = clear_target {
+                        if self
+                            .capture
+                            .as_ref()
+                            .is_some_and(|c| c.device == d.id && c.target == target)
+                        {
+                            self.stop();
+                        }
+                        match target {
+                            CaptureTarget::Box(btn) => {
+                                if let Some(mut keys) = config.box_layout(&d.id).cloned() {
+                                    keys.set(btn, None);
+                                    config.set_box_layout(&d.id, Some(keys));
+                                }
+                            }
+                            CaptureTarget::Standard(t) => {
+                                let mut b = config.bindings(&d.id);
+                                b.set(t, None);
+                                config.set_bindings(&d.id, b);
+                            }
+                        }
+                    }
                 }
             });
+
+        // Allow clicking anywhere on the Bindings header bar (outside Reset to default) to
+        // expand/collapse the interactive binding table.
+        if !toggled && !ui.ctx().any_popup_open() {
+            let header_band = if open {
+                egui::Rect::from_min_max(
+                    frame_resp.response.rect.min,
+                    egui::pos2(
+                        frame_resp.response.rect.max.x,
+                        (header_row_rect.max.y + 7.0).min(frame_resp.response.rect.max.y),
+                    ),
+                )
+            } else {
+                frame_resp.response.rect
+            };
+            let clicked_bar = ui.input(|inp| {
+                inp.pointer.primary_clicked()
+                    && inp
+                        .pointer
+                        .interact_pos()
+                        .is_some_and(|pos| header_band.contains(pos) && !reset_rect.contains(pos))
+            });
+            if clicked_bar {
+                toggled = true;
+            }
+        }
+        if toggled {
+            let next_open = !open;
+            self.bindings_open[port_idx] = next_open;
+            if !next_open && self.capture.as_ref().is_some_and(|c| c.device == d.id) {
+                self.stop();
+            }
+        }
     }
 }
 
@@ -1235,65 +1352,77 @@ mod tests {
         }
     }
 
-    /// Rebind… takes one input after another: a new press binds the target asked for, what
-    /// was held already binds nothing, Esc skips, and the end stops it.
+    /// Single-target click-to-rebind binds only the clicked target, stops immediately, swaps on
+    /// collision, and cancels cleanly on Esc or 3-second timeout.
     #[test]
-    fn rebind_takes_each_input_in_turn() {
+    fn rebind_single_target_swaps_collisions_and_cancels_on_esc() {
         let mut c = Controllers {
             devices: vec![keyboard()],
             ..Controllers::default()
         };
         let mut config = Config::default();
-        c.capture = Some(Capture::new(DeviceId::Keyboard, false));
-        assert!(c.key("Space"));
+        // Rebind A (default KeyX) onto B's key (KeyZ) -> swaps A <-> B and stops capturing.
+        c.capture = Some(Capture::new(
+            DeviceId::Keyboard,
+            CaptureTarget::Standard(Target::A),
+        ));
+        assert!(c.key("KeyZ"));
         c.take(&mut config);
-        c.skip();
-        assert!(c.key("KeyM"));
-        c.take(&mut config);
+        assert!(
+            c.capturing().is_none(),
+            "single-target capture stops immediately after one press"
+        );
+        assert!(!c.key("KeyN"), "nothing takes a key once capture ends");
         let b = config.bindings(&DeviceId::Keyboard);
-        assert_eq!(b.get(Target::A), Some(&Source::Key("Space".into())));
-        // B skipped: its default stays.
-        assert_eq!(b.get(Target::B), Some(&Source::Key("KeyZ".into())));
-        assert_eq!(b.get(Target::X), Some(&Source::Key("KeyM".into())));
-        for _ in 3..Target::ALL.len() {
-            c.skip();
-        }
+        assert_eq!(b.get(Target::A), Some(&Source::Key("KeyZ".into())));
+        assert_eq!(b.get(Target::B), Some(&Source::Key("KeyX".into())));
+
+        // Esc cancels without modifying the binding.
+        c.capture = Some(Capture::new(
+            DeviceId::Keyboard,
+            CaptureTarget::Standard(Target::X),
+        ));
+        c.skip();
         assert!(c.capturing().is_none());
-        assert!(!c.key("KeyN"), "nothing takes a key once it's done");
+        assert_eq!(
+            config.bindings(&DeviceId::Keyboard).get(Target::X),
+            Some(&Source::Key("KeyC".into()))
+        );
     }
 
-    /// The keyboard in the box layout: Rebind… asks for each of the box's buttons and sets
-    /// the layout's keys, leaving its bindings alone.
+    /// Rebinding a single Box layout key updates only that button (swapping collisions) and
+    /// leaves standard bindings untouched.
     #[test]
-    fn rebind_sets_a_box_layouts_keys() {
+    fn rebind_sets_a_single_box_key_and_swaps_collisions() {
         let mut c = Controllers {
             devices: vec![keyboard()],
             ..Controllers::default()
         };
         let mut config = Config::default();
         config.set_box_layout(&DeviceId::Keyboard, Some(BoxKeys::default()));
-        c.capture = Some(Capture::new(DeviceId::Keyboard, true));
-        assert!(c.key("KeyQ"));
+        let old_lf4 = BoxKeys::default()
+            .get(haybox::Button::Lf4)
+            .unwrap()
+            .to_owned();
+        let old_lf3 = BoxKeys::default()
+            .get(haybox::Button::Lf3)
+            .unwrap()
+            .to_owned();
+
+        c.capture = Some(Capture::new(
+            DeviceId::Keyboard,
+            CaptureTarget::Box(haybox::Button::Lf4),
+        ));
+        assert!(c.key(&old_lf3));
         c.take(&mut config);
-        c.skip();
-        assert!(c.key("Digit1"));
-        c.take(&mut config);
-        let keys = config.box_layout(&DeviceId::Keyboard).unwrap();
-        assert_eq!(keys.get(box_buttons()[0]), Some("KeyQ"));
-        assert_eq!(box_buttons()[0], haybox::Button::Lf4);
-        assert_eq!(
-            keys.get(box_buttons()[1]),
-            BoxKeys::default().get(box_buttons()[1])
-        );
-        assert_eq!(keys.get(box_buttons()[2]), Some("Digit1"));
-        assert!(config.bindings.is_empty());
-        for _ in 3..box_buttons().len() {
-            c.skip();
-        }
         assert!(c.capturing().is_none());
+        let keys = config.box_layout(&DeviceId::Keyboard).unwrap();
+        assert_eq!(keys.get(haybox::Button::Lf4), Some(old_lf3.as_str()));
+        assert_eq!(keys.get(haybox::Button::Lf3), Some(old_lf4.as_str()));
+        assert!(config.bindings.is_empty());
     }
 
-    /// What a gamepad held as Rebind… began binds nothing; its next press does.
+    /// What a gamepad held when capture began binds nothing; its next press binds and swaps.
     #[test]
     fn rebind_waits_for_a_new_press() {
         let pad = DeviceInfo {
@@ -1310,18 +1439,24 @@ mod tests {
             ..Controllers::default()
         };
         let mut config = Config::default();
-        c.capture = Some(Capture::new(pad.id.clone(), false));
+        c.capture = Some(Capture::new(
+            pad.id.clone(),
+            CaptureTarget::Standard(Target::A),
+        ));
         let a = Source::Button(melee_input::gilrs::Button::South);
         let b = Source::Button(melee_input::gilrs::Button::East);
         c.offer(vec![a.clone()]);
         c.take(&mut config);
         assert!(config.bindings.is_empty());
-        c.offer(vec![a, b.clone()]);
+        c.offer(vec![a.clone(), b.clone()]);
         c.take(&mut config);
+        assert!(c.capturing().is_none());
         assert_eq!(config.bindings(&pad.id).get(Target::A), Some(&b));
+        // East was default X, so A <-> X swapped cleanly.
+        assert_eq!(config.bindings(&pad.id).get(Target::X), Some(&a));
     }
 
-    /// Collapsing a port cancels Rebind… capture for its device, while expanding another port
+    /// Collapsing a port cancels rebind capture for its device, while expanding another port
     /// simultaneously keeps capture active.
     #[test]
     fn collapsing_port_cancels_rebind_capture() {
@@ -1330,7 +1465,11 @@ mod tests {
             ..Controllers::default()
         };
         c.set_port_expanded(0, true);
-        c.capture = Some(Capture::new(DeviceId::Keyboard, false));
+        c.bindings_open[0] = true;
+        c.capture = Some(Capture::new(
+            DeviceId::Keyboard,
+            CaptureTarget::Standard(Target::A),
+        ));
         assert_eq!(c.capturing(), Some(&DeviceId::Keyboard));
 
         // Expanding a second port keeps Port 1's capture active (multiple ports allowed).

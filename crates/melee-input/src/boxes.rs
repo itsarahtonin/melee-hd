@@ -608,6 +608,21 @@ impl BoxKeys {
         self.keys[index(b)] = key;
     }
 
+    /// Rebinds box button `b` to `key`, swapping `b`'s previous key into any other box button
+    /// that already uses `key`.
+    pub fn rebind_swap(&mut self, b: haybox::Button, key: String) {
+        let prev = self.keys[index(b)].clone();
+        if prev.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        for other in haybox::Button::ALL {
+            if other != b && self.keys[index(other)].as_deref() == Some(key.as_str()) {
+                self.keys[index(other)] = prev.clone();
+            }
+        }
+        self.keys[index(b)] = Some(key);
+    }
+
     /// Whether a button is on the key `name`.
     pub fn uses_key(&self, name: &str) -> bool {
         self.keys.iter().any(|k| k.as_deref() == Some(name))

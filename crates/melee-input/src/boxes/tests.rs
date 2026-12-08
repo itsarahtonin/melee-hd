@@ -631,3 +631,13 @@ fn box_layouts_round_trip_as_text() {
     }
     assert_eq!(keys.len(), 20);
 }
+
+#[test]
+fn box_keys_rebind_swap_exchanges_colliding_keys() {
+    let mut k = BoxKeys::default();
+    let old_lf4 = k.get(Button::Lf4).unwrap().to_owned();
+    let old_lf3 = k.get(Button::Lf3).unwrap().to_owned();
+    k.rebind_swap(Button::Lf4, old_lf3.clone());
+    assert_eq!(k.get(Button::Lf4), Some(old_lf3.as_str()));
+    assert_eq!(k.get(Button::Lf3), Some(old_lf4.as_str()));
+}

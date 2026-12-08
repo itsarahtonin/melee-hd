@@ -413,7 +413,6 @@ texts! {
     AdapterSetupMacos = "Plug in a Wii U or Mayflash (Wii U mode) GameCube adapter. You can still edit PhobGCC profiles offline below.";
     AdapterRateHz = "{n} Hz";
     AdapterPortShort = "GC Port {n}";
-    ViewBindings = "View bindings";
     HideBindings = "Hide bindings";
     ConfigurePhob = "Configure\u{2026}";
     ClosePhob = "Close";
@@ -421,10 +420,11 @@ texts! {
     HideOfflinePhob = "Hide profiles";
     PhobSummaryOn = "PhobGCC: {profile}";
     PhobSummaryOff = "PhobGCC: Pass-through";
-    /// Rebind…'s prompts, and how far it has come.
-    PressKeyOrButton = "Press the key or button for {target} (Esc skips it)";
-    PressKey = "Press the key for {button} (Esc skips it)";
-    RebindStep = "{n} / {of}";
+    /// Interactive click-to-rebind countdown, tooltip, and hint.
+    RebindWait = "Press input\u{2026} ({s}s)";
+    RebindWaitKey = "Press key\u{2026} ({s}s)";
+    RebindClickHelp = "Click to rebind {target} (3 s, Esc cancels). Right-click to clear.";
+    RebindCancelHint = "Click any binding to rebind it (Esc cancels). Colliding bindings swap.";
     Exact = "No deadzone, exact";
     ExactLine = "For box controllers and other devices whose values must reach Melee exactly.";
     Layout = "Layout";

@@ -657,6 +657,34 @@ impl Bindings {
         self.sources[t.index()] = s;
     }
 
+    /// Rebinds `t` to `s`, swapping `t`'s previous binding into any other target that already
+    /// uses `s` (except between the analog/click halves of the same trigger, `LAnalog`/`LClick`
+    /// and `RAnalog`/`RClick`, which may intentionally share one input).
+    pub fn rebind_swap(&mut self, t: Target, s: Source) {
+        let same_trigger_pair = |a: Target, b: Target| {
+            matches!(
+                (a, b),
+                (Target::LAnalog, Target::LClick)
+                    | (Target::LClick, Target::LAnalog)
+                    | (Target::RAnalog, Target::RClick)
+                    | (Target::RClick, Target::RAnalog)
+            )
+        };
+        let prev = self.sources[t.index()].clone();
+        if prev.as_ref() == Some(&s) {
+            return;
+        }
+        for other in Target::ALL {
+            if other != t
+                && !same_trigger_pair(t, other)
+                && self.sources[other.index()].as_ref() == Some(&s)
+            {
+                self.sources[other.index()] = prev.clone();
+            }
+        }
+        self.sources[t.index()] = Some(s);
+    }
+
     /// Whether a target is bound to the key `name`.
     pub fn uses_key(&self, name: &str) -> bool {
         (self.sources.iter()).any(|s| matches!(s, Some(Source::Key(k)) if k == name))
@@ -1179,5 +1207,26 @@ mod tests {
                 .read(&Source::Axis(gilrs::Axis::LeftZ, true), true, 127.0)
                 .pressed
         );
+    }
+
+    #[test]
+    fn rebind_swap_exchanges_colliding_bindings_and_preserves_trigger_pairs() {
+        let mut b = Bindings::keyboard();
+        // Swapping A (KeyX) onto B's key (KeyZ) swaps A and B cleanly.
+        b.rebind_swap(Target::A, Source::Key("KeyZ".into()));
+        assert_eq!(b.get(Target::A), Some(&Source::Key("KeyZ".into())));
+        assert_eq!(b.get(Target::B), Some(&Source::Key("KeyX".into())));
+
+        // Rebinding an unbound target onto an existing source moves it and clears the old slot.
+        b.set(Target::Modifier, None);
+        b.rebind_swap(Target::Modifier, Source::Key("KeyD".into()));
+        assert_eq!(b.get(Target::Modifier), Some(&Source::Key("KeyD".into())));
+        assert_eq!(b.get(Target::Z), None);
+
+        // Sharing a single trigger key between LAnalog and LClick does not steal from its twin.
+        b.set(Target::LClick, Some(Source::Key("KeyE".into())));
+        b.rebind_swap(Target::LClick, Source::Key("KeyQ".into()));
+        assert_eq!(b.get(Target::LAnalog), Some(&Source::Key("KeyQ".into())));
+        assert_eq!(b.get(Target::LClick), Some(&Source::Key("KeyQ".into())));
     }
 }
