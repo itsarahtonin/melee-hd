@@ -645,6 +645,13 @@ pub struct Viewer {
     pub scrub: ScrubState,
     /// Tier 1 match summary and stock-loss timeline computed once from the replay.
     pub stats: Option<std::sync::Arc<melee_slippi::stats::MatchStats>>,
+    /// Decoded online display names by controller port (`0..4`), cached once from the replay.
+    pub player_names: [Option<String>; 4],
+    /// Latest rendered frame's HUD camera + active player display names in HUD world space, kept
+    /// alongside the presented frame so paused/seeking still frames project exact name plates.
+    pub hud_names: Option<HudNameSnapshot>,
+    /// Opacity transition for in-game player name plates (fades out while the seek bar is visible).
+    pub name_fade: NamePlateFade,
 }
 
 /// Where a replay is: the ticks its session has run, the replay's frame it last read, the
@@ -691,6 +698,7 @@ impl Viewer {
             && clip_end.is_none_or(|e| crate::comm::playable_latest(r).is_none_or(|p| p < e));
         let stats = (!live_growing)
             .then(|| std::sync::Arc::new(melee_slippi::stats::MatchStats::from_replay(r)));
+        let player_names = std::array::from_fn(|p| r.player_display_name(p));
         let mut v = Viewer {
             keyframes: Keyframes::new(KEYFRAME_TICKS, MAX_KEYFRAMES),
             ahead: None,
@@ -723,6 +731,9 @@ impl Viewer {
             finished: false,
             leave: LEAVE_QUITS,
             stats,
+            player_names,
+            hud_names: None,
+            name_fade: NamePlateFade::new(),
         };
         // The interval the thinning would come to at the replay's end, from the start.
         v.keyframes = Keyframes::new(interval(v.end()), MAX_KEYFRAMES);
@@ -812,6 +823,11 @@ impl Viewer {
             if let Some(last) = viewer_last(r, true, Some(clip_end)) {
                 let cap = clip_end.max(self.first);
                 self.last = self.last.max(last.max(self.first)).min(cap);
+            }
+            for (p, slot) in self.player_names.iter_mut().enumerate() {
+                if slot.is_none() {
+                    *slot = r.player_display_name(p);
+                }
             }
         }
     }
@@ -2110,16 +2126,301 @@ pub struct BarText {
     pub has_panel: bool,
 }
 
-/// Result of painting one frame of the interactive replay bar.
+/// Result of painting one frame of the interactive replay bar (test convenience wrapper).
+#[cfg(test)]
 pub struct BarOutput {
     /// Bar bounds in physical window pixels (for cursor hover hit-testing).
     pub rect: crate::cursor::Rect,
+}
+
+/// Result of painting one frame of the combined replay overlay (in-game player name plates and/or
+/// the interactive seek bar).
+pub struct OverlayOutput {
+    /// Bar bounds in physical window pixels when the seek bar was drawn this frame.
+    pub bar_rect: Option<crate::cursor::Rect>,
     /// Control emitted by clicking a transport button or scrubbing the seek track this frame.
     pub control: Option<Control>,
-    /// Repaint delay requested by egui (if finite), for hover/tooltip updates while paused.
+    /// Earliest repaint delay requested by egui, lazy CJK font loading, or name-plate fading.
     pub repaint_after: Option<Duration>,
     /// GPU submission index of the overlay render pass.
     pub submission: wgpu::SubmissionIndex,
+}
+
+/// Slippi's `InitInGame.asm` horizontal offset from `ifAll_GetPlayerHUDPosition(slot).x` to the
+/// center of the player name plate background in Melee HUD world space.
+const SLIPPI_NAME_PLATE_X_OFFSET: f32 = 0.775;
+/// Slippi's `InitInGame.asm` vertical coordinate (`BG_Y_POS`) in Melee HUD world space, directly
+/// beneath each player's percent HUD.
+const SLIPPI_NAME_PLATE_Y: f32 = -24.06;
+/// Fade duration for player name plates when the bottom interactive replay seek bar appears/hides.
+const NAME_PLATE_FADE_SECS: f32 = 0.16;
+
+/// One player's in-game replay name plate projected into normalized `[0, 1] × [0, 1]` coordinates
+/// of the presented game picture (`present::picture`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerNamePlate {
+    /// Display name text (never includes a connect code).
+    pub name: String,
+    /// Horizontal center in `[0, 1]` across the presented game picture.
+    pub u: f32,
+    /// Vertical center in `[0, 1]` across the presented game picture.
+    pub v: f32,
+}
+
+/// Snapshot of the rendered frame's HUD camera and active players' Slippi display names in Melee
+/// HUD world space, captured purely from presentation state (never mutating `melee-sim`).
+#[derive(Clone, Debug)]
+pub struct HudNameSnapshot {
+    pub cam: melee_sim::hsd::display::CameraView,
+    pub entries: Vec<(String, [f32; 3])>,
+}
+
+impl HudNameSnapshot {
+    /// Captures the active players' display names and HUD positions for the frame just rendered.
+    /// Returns `None` when the HUD camera did not draw this frame, Melee is paused, or no active
+    /// port has an online display name.
+    pub fn capture(
+        game: &melee_sim::game::state::Game,
+        draws: &[melee_sim::hsd::display::Draw],
+        player_names: &[Option<String>; 4],
+    ) -> Option<Self> {
+        if player_names.iter().all(Option::is_none)
+            || game.is_hud_hidden()
+            || game.gm.pause.slot != melee_sim::game::gm::pause::NO_PAUSER
+        {
+            return None;
+        }
+        let hud_gobj = game.hud_gobj()?;
+        let Some(melee_sim::game::state::Obj::CObj(hud_cobj)) = game.world.gobj(hud_gobj).obj
+        else {
+            return None;
+        };
+        let cam_idx = draws.iter().find_map(|d| match *d {
+            melee_sim::hsd::display::Draw::Camera(id, idx) if id == hud_cobj => Some(idx),
+            _ => None,
+        })?;
+        let cam = *game.objs.display.cameras.get(usize::from(cam_idx))?;
+        let mut entries = Vec::new();
+        for slot in 0..4i32 {
+            if game.player_pkind(slot) == melee_sim::game::pl::player::PlayerKind::None {
+                continue;
+            }
+            let port = game.player_port(slot);
+            if !(0..4).contains(&port) {
+                continue;
+            }
+            let Some(name) = player_names[port as usize].as_ref() else {
+                continue;
+            };
+            let pos = game.player_hud_position(slot);
+            entries.push((
+                name.clone(),
+                [pos.x + SLIPPI_NAME_PLATE_X_OFFSET, SLIPPI_NAME_PLATE_Y, 0.0],
+            ));
+        }
+        (!entries.is_empty()).then_some(Self { cam, entries })
+    }
+
+    /// Projects the captured HUD world positions into normalized game-picture coordinates for the
+    /// current presentation `aspect` (matching `melee-render`'s widescreen camera widening).
+    pub fn project(&self, aspect: crate::present::Aspect) -> Vec<PlayerNamePlate> {
+        self.entries
+            .iter()
+            .filter_map(|(name, world)| {
+                let (u, v) = project_hud_point(&self.cam, aspect, *world)?;
+                Some(PlayerNamePlate {
+                    name: name.clone(),
+                    u,
+                    v,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Projects a Melee HUD world point `world` through the HUD camera `cam` widened for `aspect`,
+/// returning normalized `(u, v)` coordinates in `[0, 1] × [0, 1]` of the 640×480 EFB frame.
+fn project_hud_point(
+    cam: &melee_sim::hsd::display::CameraView,
+    aspect: crate::present::Aspect,
+    world: [f32; 3],
+) -> Option<(f32, f32)> {
+    use melee_sim::hsd::cobj;
+    use melee_sim::mtx::Mtx44;
+
+    let mut proj = cam.projection;
+    if let Some(w) = aspect.widescreen() {
+        let k = w / melee_render::frame::GAME_ASPECT;
+        match cam.projection_type {
+            cobj::PERSPECTIVE => proj[1] *= k,
+            cobj::FRUSTUM | cobj::ORTHO => {
+                let [_, _, l, r] = proj;
+                let (c, h) = ((l + r) * 0.5, (r - l) * 0.5 * k);
+                proj[2] = c - h;
+                proj[3] = c + h;
+            }
+            _ => {}
+        }
+    }
+    let pm = match cam.projection_type {
+        cobj::PERSPECTIVE => Mtx44::perspective(proj[0], proj[1], cam.near, cam.far),
+        cobj::FRUSTUM => Mtx44::frustum(proj[0], proj[1], proj[2], proj[3], cam.near, cam.far),
+        cobj::ORTHO => Mtx44::ortho(proj[0], proj[1], proj[2], proj[3], cam.near, cam.far),
+        _ => return None,
+    };
+
+    let vm = &cam.view_mtx.m;
+    let [wx, wy, wz] = world;
+    let vx = vm[0][0] * wx + vm[0][1] * wy + vm[0][2] * wz + vm[0][3];
+    let vy = vm[1][0] * wx + vm[1][1] * wy + vm[1][2] * wz + vm[1][3];
+    let vz = vm[2][0] * wx + vm[2][1] * wy + vm[2][2] * wz + vm[2][3];
+
+    let m = &pm.m;
+    let cx = m[0][0] * vx + m[0][1] * vy + m[0][2] * vz + m[0][3];
+    let cy = m[1][0] * vx + m[1][1] * vy + m[1][2] * vz + m[1][3];
+    let cw = m[3][0] * vx + m[3][1] * vy + m[3][2] * vz + m[3][3];
+    if !cw.is_finite() || cw.abs() <= 1e-6 {
+        return None;
+    }
+    let ndc_x = cx / cw;
+    let ndc_y = cy / cw;
+    let [xmin, xmax, ymin, ymax] = cam.viewport;
+    let fb_x = xmin + (ndc_x * 0.5 + 0.5) * (xmax - xmin);
+    let fb_y = ymin + (0.5 - ndc_y * 0.5) * (ymax - ymin);
+    let u = fb_x / 640.0;
+    let v = fb_y / 480.0;
+    (u.is_finite() && v.is_finite()).then_some((u, v))
+}
+
+/// Smooth opacity transition for in-game player name plates so they fade out when the interactive
+/// replay seek bar is visible and fade back in once it hides.
+#[derive(Clone, Copy, Debug)]
+pub struct NamePlateFade {
+    alpha: f32,
+    last_at: Option<Instant>,
+}
+
+impl Default for NamePlateFade {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NamePlateFade {
+    pub fn new() -> Self {
+        Self {
+            alpha: 1.0,
+            last_at: None,
+        }
+    }
+
+    /// Resets the transition so the next sample snaps directly to its target opacity (used when
+    /// toggling the setting or leaving a non-HUD scene).
+    pub fn reset(&mut self) {
+        self.last_at = None;
+    }
+
+    /// Advances opacity toward `visible` (`1.0` when true, `0.0` when false) at `now`, returning
+    /// `(alpha, next_repaint_delay)`. Returns `None` for the delay once fully settled.
+    pub fn advance(&mut self, visible: bool, now: Instant) -> (f32, Option<Duration>) {
+        let target = if visible { 1.0 } else { 0.0 };
+        let Some(prev) = self.last_at else {
+            self.alpha = target;
+            self.last_at = Some(now);
+            return (self.alpha, None);
+        };
+        let dt = now.saturating_duration_since(prev).as_secs_f32();
+        self.last_at = Some(now);
+        let step = dt / NAME_PLATE_FADE_SECS;
+        if self.alpha < target {
+            self.alpha = (self.alpha + step).min(target);
+        } else if self.alpha > target {
+            self.alpha = (self.alpha - step).max(target);
+        }
+        let settling = (self.alpha - target).abs() > 1e-4;
+        (self.alpha, settling.then_some(Duration::from_millis(16)))
+    }
+}
+
+/// Paints Slippi-style player name plates directly onto a non-interactive background layer inside
+/// `pic_rect` (logical egui coordinates of `present::picture`).
+fn paint_name_plates(
+    ctx: &egui::Context,
+    plates: &[PlayerNamePlate],
+    alpha: f32,
+    pic_rect: egui::Rect,
+) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if plates.is_empty() || alpha <= 1e-4 || pic_rect.height() <= 0.0 || pic_rect.width() <= 0.0 {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Background,
+        egui::Id::new("melee-hd player name plates"),
+    ));
+    let pic_h = pic_rect.height();
+    let hud_w = pic_h * melee_render::frame::GAME_ASPECT;
+    let base_font_size = (pic_h * 0.024).max(9.0);
+    let pad_x = base_font_size * 0.55;
+    let pad_y = base_font_size * 0.22;
+    let min_plate_w = hud_w * 0.105;
+    let max_plate_w = (hud_w * 0.195).max(min_plate_w);
+    let max_text_w = (max_plate_w - 2.0 * pad_x).max(base_font_size * 2.0);
+    let uniform_h = base_font_size * 1.15 + 2.0 * pad_y;
+    let fill = egui::Color32::from_rgba_unmultiplied(10, 12, 18, (170.0 * alpha).round() as u8);
+    let stroke = egui::Stroke::new(
+        (pic_h * 0.0018).clamp(0.75, 1.5),
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, (38.0 * alpha).round() as u8),
+    );
+    let text_color =
+        egui::Color32::from_rgba_unmultiplied(245, 247, 252, (255.0 * alpha).round() as u8);
+    let shadow_color =
+        egui::Color32::from_rgba_unmultiplied(0, 0, 0, (140.0 * alpha).round() as u8);
+    let shadow_offset = egui::vec2(0.0, (pic_h * 0.0016).clamp(0.75, 1.5));
+
+    for plate in plates {
+        let layout_single_line = |size: f32, clamp_width: Option<f32>| {
+            ctx.fonts_mut(|f| {
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    plate.name.clone(),
+                    egui::FontId::proportional(size),
+                    egui::Color32::PLACEHOLDER,
+                );
+                if let Some(w) = clamp_width {
+                    job.wrap.max_width = w;
+                    job.wrap.max_rows = 1;
+                    job.wrap.break_anywhere = true;
+                }
+                f.layout_job(job)
+            })
+        };
+        let initial = layout_single_line(base_font_size, None);
+        let galley = if initial.size().x > max_text_w && initial.size().x > 0.0 {
+            let shrunk = (base_font_size * (max_text_w / initial.size().x))
+                .max((base_font_size * 0.65).max(8.0));
+            layout_single_line(shrunk, Some(max_text_w))
+        } else {
+            initial
+        };
+        let plate_w = (galley.size().x + 2.0 * pad_x).clamp(min_plate_w, max_plate_w);
+        let plate_h = uniform_h.max(galley.size().y + 2.0 * pad_y);
+        let raw_cx = pic_rect.left() + plate.u * pic_rect.width();
+        let raw_cy = pic_rect.top() + plate.v * pic_rect.height();
+        let min_cx = pic_rect.left() + plate_w * 0.5 + 2.0;
+        let max_cx = (pic_rect.right() - plate_w * 0.5 - 2.0).max(min_cx);
+        let min_cy = pic_rect.top() + plate_h * 0.5 + 2.0;
+        let max_cy = (pic_rect.bottom() - plate_h * 0.5 - 2.0).max(min_cy);
+        let center = egui::pos2(raw_cx.clamp(min_cx, max_cx), raw_cy.clamp(min_cy, max_cy));
+        let rect = egui::Rect::from_center_size(center, egui::vec2(plate_w, plate_h));
+        let radius = plate_h * 0.22;
+        painter.rect(rect, radius, fill, stroke, egui::StrokeKind::Inside);
+        let text_pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos + shadow_offset, galley.clone(), shadow_color);
+        painter.galley(text_pos, galley, text_color);
+    }
 }
 
 /// A seek still running after this shows a meter of how far it's got.
@@ -2259,7 +2560,8 @@ fn paint_seek_tooltip(
 }
 
 /// Runs one egui frame of the interactive replay bar without painting to a GPU target (shared by
-/// [`bar`] and headless unit tests).
+/// headless unit tests).
+#[cfg(test)]
 fn bar_ui(
     ctx: &egui::Context,
     input: egui::RawInput,
@@ -2267,13 +2569,45 @@ fn bar_ui(
     scrub: &mut ScrubState,
     now: Instant,
 ) -> (egui::Rect, Option<Control>, egui::FullOutput) {
+    let (area_rect, control, out) = overlay_ui(
+        ctx,
+        input,
+        Some(text),
+        &[],
+        0.0,
+        egui::Rect::NOTHING,
+        scrub,
+        now,
+    );
+    (area_rect.unwrap_or(egui::Rect::NOTHING), control, out)
+}
+
+/// Runs one egui frame of the combined replay overlay (optional in-game player name plates plus
+/// optional interactive seek bar) without painting to a GPU target.
+#[allow(clippy::too_many_arguments)]
+fn overlay_ui(
+    ctx: &egui::Context,
+    input: egui::RawInput,
+    bar: Option<&BarText>,
+    name_plates: &[PlayerNamePlate],
+    name_alpha: f32,
+    pic_rect: egui::Rect,
+    scrub: &mut ScrubState,
+    now: Instant,
+) -> (Option<egui::Rect>, Option<Control>, egui::FullOutput) {
     if ctx.global_style().interaction.tooltip_delay != 0.0 {
         ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.0);
     }
     let size = input.screen_rect.expect("overlay screen rect").size();
-    let mut area_rect = egui::Rect::NOTHING;
+    let mut area_rect = None;
     let mut control = None;
     let out = ctx.run_ui(input, |ui| {
+        if !name_plates.is_empty() && name_alpha > 1e-4 {
+            paint_name_plates(ui.ctx(), name_plates, name_alpha, pic_rect);
+        }
+        let Some(text) = bar else {
+            return;
+        };
         let resp = egui::Area::new(egui::Id::new("replay-bar"))
             .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -12.0])
             .show(ui.ctx(), |ui| {
@@ -2618,14 +2952,13 @@ fn bar_ui(
                         });
                     });
             });
-        area_rect = resp.response.rect;
+        area_rect = Some(resp.response.rect);
     });
     (area_rect, control, out)
 }
 
-/// Interactive video-player overlay bar over a frame `w` by `h`: draggable seek track with
-/// stock-loss markers and hover tooltips, compact transport buttons, status, monospace timestamp,
-/// and `?` shortcuts badge.
+/// Test convenience wrapper around [`overlay`] that paints only the interactive replay bar.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn bar(
     painter: &mut crate::ui::Painter,
@@ -2639,25 +2972,88 @@ pub fn bar(
     h: u32,
     scale: f32,
 ) -> BarOutput {
+    let out = overlay(
+        painter,
+        gpu,
+        Some(text),
+        &[],
+        0.0,
+        bar_input,
+        scrub,
+        now,
+        view,
+        w,
+        h,
+        scale,
+    );
+    BarOutput {
+        rect: out.bar_rect.unwrap_or(crate::cursor::Rect {
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: 0.0,
+            max_y: 0.0,
+        }),
+    }
+}
+
+/// Paints the combined replay overlay (in-game player name plates and/or the interactive replay
+/// seek bar) in a single egui pass over a frame `w` by `h`.
+#[allow(clippy::too_many_arguments)]
+pub fn overlay(
+    painter: &mut crate::ui::Painter,
+    gpu: &crate::present::Gpu,
+    bar: Option<&BarText>,
+    name_plates: &[PlayerNamePlate],
+    name_alpha: f32,
+    bar_input: &mut BarInput,
+    scrub: &mut ScrubState,
+    now: Instant,
+    view: &wgpu::TextureView,
+    w: u32,
+    h: u32,
+    scale: f32,
+) -> OverlayOutput {
+    painter.sync_fonts();
     let (mut input, ppp) = crate::present::overlay_input(&painter.ctx, w, h, scale);
-    let (events, time) = bar_input.drain_for_egui(ppp, now);
-    input.events = events;
-    input.time = Some(time);
-    let (area_rect, control, out) = bar_ui(&painter.ctx, input, text, scrub, now);
-    let repaint_after = out
+    if bar.is_some() {
+        let (events, time) = bar_input.drain_for_egui(ppp, now);
+        input.events = events;
+        input.time = Some(time);
+    }
+    let pic = crate::present::picture(w, h);
+    let pic_rect = egui::Rect::from_min_size(
+        egui::pos2(pic[0] / ppp, pic[1] / ppp),
+        egui::vec2(pic[2] / ppp, pic[3] / ppp),
+    );
+    let (area_rect, control, out) = overlay_ui(
+        &painter.ctx,
+        input,
+        bar,
+        name_plates,
+        name_alpha,
+        pic_rect,
+        scrub,
+        now,
+    );
+    let egui_repaint = out
         .viewport_output
         .get(&egui::ViewportId::ROOT)
         .map(|v| v.repaint_delay)
         .filter(|d| *d < Duration::from_secs(60));
+    let font_repaint = painter.finish_overlay_fonts(&out.shapes);
+    let repaint_after = match (egui_repaint, font_repaint) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     let out_ppp = out.pixels_per_point;
     let submission = painter.paint(gpu, out, view, w, h);
-    BarOutput {
-        rect: crate::cursor::Rect {
-            min_x: area_rect.min.x * out_ppp,
-            min_y: area_rect.min.y * out_ppp,
-            max_x: area_rect.max.x * out_ppp,
-            max_y: area_rect.max.y * out_ppp,
-        },
+    OverlayOutput {
+        bar_rect: area_rect.map(|r| crate::cursor::Rect {
+            min_x: r.min.x * out_ppp,
+            min_y: r.min.y * out_ppp,
+            max_x: r.max.x * out_ppp,
+            max_y: r.max.y * out_ppp,
+        }),
         control,
         repaint_after,
         submission,
@@ -4464,5 +4860,133 @@ mod tests {
         let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 96);
         assert_eq!(ctrl, None);
         assert!(!scrub.is_dragging());
+    }
+
+    #[test]
+    fn hud_projection_keeps_plates_centered_in_widescreen_middle() {
+        use crate::present::Aspect;
+        use melee_render::frame::GAME_ASPECT;
+        use melee_sim::hsd::cobj;
+        use melee_sim::hsd::display::CameraView;
+        use melee_sim::mtx::Mtx34;
+
+        // Perspective HUD camera centered at z = 60 looking at origin (standard Melee IfAll setup).
+        let persp = CameraView {
+            viewport: [0.0, 640.0, 0.0, 480.0],
+            scissor: [0, 640, 0, 480],
+            projection_type: cobj::PERSPECTIVE,
+            projection: [45.0, GAME_ASPECT, 0.1, 1000.0],
+            near: 0.1,
+            far: 1000.0,
+            view_mtx: Mtx34::translation(0.0, 0.0, -60.0),
+        };
+        let p = [10.0 + SLIPPI_NAME_PLATE_X_OFFSET, SLIPPI_NAME_PLATE_Y, 0.0];
+        let (u_base, v_base) = project_hud_point(&persp, Aspect::GAME, p).expect("native proj");
+        let (u_wide, v_wide) =
+            project_hud_point(&persp, Aspect::wide(16.0 / 9.0), p).expect("16:9 proj");
+        let (u_ultra, v_ultra) =
+            project_hud_point(&persp, Aspect::wide(21.0 / 9.0), p).expect("21:9 proj");
+
+        // Vertical position is invariant under widescreen widening; horizontal offset from center
+        // shrinks by `GAME_ASPECT / shown_aspect` so the plate stays locked to the 73:60 HUD.
+        assert!((v_base - v_wide).abs() < 1e-5);
+        assert!((v_base - v_ultra).abs() < 1e-5);
+        assert!(v_base > 0.85 && v_base < 1.0, "v_base={v_base}");
+        let k16 = (16.0 / 9.0) / GAME_ASPECT;
+        let k21 = (21.0 / 9.0) / GAME_ASPECT;
+        assert!(((u_wide - 0.5) - (u_base - 0.5) / k16).abs() < 1e-4);
+        assert!(((u_ultra - 0.5) - (u_base - 0.5) / k21).abs() < 1e-4);
+
+        // Orthographic HUD camera obeys the same center-preserving widening rule.
+        let ortho = CameraView {
+            viewport: [0.0, 640.0, 0.0, 480.0],
+            scissor: [0, 640, 0, 480],
+            projection_type: cobj::ORTHO,
+            projection: [26.0, -26.0, -31.633, 31.633],
+            near: -100.0,
+            far: 100.0,
+            view_mtx: Mtx34::IDENTITY,
+        };
+        let (ou_base, ov_base) = project_hud_point(&ortho, Aspect::GAME, p).expect("ortho base");
+        let (ou_wide, ov_wide) =
+            project_hud_point(&ortho, Aspect::wide(16.0 / 9.0), p).expect("ortho wide");
+        assert!((ov_base - ov_wide).abs() < 1e-5);
+        assert!(((ou_wide - 0.5) - (ou_base - 0.5) / k16).abs() < 1e-4);
+    }
+
+    #[test]
+    fn name_plate_fade_transitions_and_settles_without_spurious_repaints() {
+        let t0 = Instant::now();
+        let mut fade = NamePlateFade::new();
+
+        // First sample snaps straight to target (no initial flash when starting paused with bar).
+        let (a, r) = fade.advance(false, t0);
+        assert_eq!(a, 0.0);
+        assert_eq!(r, None);
+
+        // Bar hides -> smoothly fades in toward 1.0 over NAME_PLATE_FADE_SECS.
+        let (a1, r1) = fade.advance(true, t0 + Duration::from_millis(80));
+        assert!(a1 > 0.3 && a1 < 0.7, "mid fade-in alpha={a1}");
+        assert!(r1.is_some());
+
+        // After full fade duration, settles at 1.0 with zero repaint delay.
+        let (a2, r2) = fade.advance(true, t0 + Duration::from_millis(200));
+        assert_eq!(a2, 1.0);
+        assert_eq!(r2, None);
+
+        // Bar appears -> fades back out smoothly and settles at 0.0.
+        let (a3, r3) = fade.advance(false, t0 + Duration::from_millis(280));
+        assert!(a3 > 0.3 && a3 < 0.7, "mid fade-out alpha={a3}");
+        assert!(r3.is_some());
+        let (a4, r4) = fade.advance(false, t0 + Duration::from_millis(450));
+        assert_eq!(a4, 0.0);
+        assert_eq!(r4, None);
+
+        // Reset makes the next sample snap cleanly again.
+        fade.reset();
+        let (a5, r5) = fade.advance(true, t0 + Duration::from_millis(460));
+        assert_eq!(a5, 1.0);
+        assert_eq!(r5, None);
+    }
+
+    #[test]
+    fn overlay_ui_paints_name_plates_without_seek_bar_and_hides_at_zero_alpha() {
+        let ctx = egui::Context::default();
+        let now = Instant::now();
+        let mut scrub = ScrubState::default();
+        let pic_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        let plates = vec![
+            PlayerNamePlate {
+                name: "Zain".to_owned(),
+                u: 0.3,
+                v: 0.94,
+            },
+            PlayerNamePlate {
+                name: "VeryLongNetplayDisplayNamePlayer".to_owned(),
+                u: 0.7,
+                v: 0.94,
+            },
+        ];
+
+        let run = |alpha: f32, scrub: &mut ScrubState| {
+            let (input, _) = crate::present::overlay_input(&ctx, 1280, 720, 1.0);
+            overlay_ui(&ctx, input, None, &plates, alpha, pic_rect, scrub, now)
+        };
+
+        let (bar_rect, ctrl, out_visible) = run(1.0, &mut scrub);
+        assert!(bar_rect.is_none(), "no bar rect when seek bar is hidden");
+        assert_eq!(ctrl, None);
+        assert!(
+            !out_visible.shapes.is_empty(),
+            "visible name plates must emit egui shapes"
+        );
+
+        let (bar_rect2, ctrl2, out_hidden) = run(0.0, &mut scrub);
+        assert!(bar_rect2.is_none());
+        assert_eq!(ctrl2, None);
+        assert!(
+            out_hidden.shapes.is_empty(),
+            "zero-alpha name plates must emit no shapes"
+        );
     }
 }

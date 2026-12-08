@@ -383,6 +383,41 @@ impl Painter {
         out
     }
 
+    /// Syncs lazy system CJK fonts into this painter's context before an overlay frame.
+    pub fn sync_fonts(&mut self) {
+        if self.system_fonts {
+            crate::fonts::sync(&self.ctx, &mut self.fonts);
+        }
+    }
+
+    /// Scans rendered overlay shapes for CJK glyphs so non-Latin player names or tooltips trigger
+    /// lazy system font loads without retaining unused CJK fonts for ASCII-only frames. Returns a
+    /// bounded repaint delay if fonts changed or a background load is still in flight.
+    pub fn finish_overlay_fonts(
+        &mut self,
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> Option<Duration> {
+        if !self.system_fonts {
+            return None;
+        }
+        let text_mask = crate::fonts::scripts_in_shapes(shapes, crate::text::script());
+        if text_mask != 0 {
+            crate::fonts::want_async_mask(text_mask);
+        }
+        let (changed, still_loading) = sync_fonts_after_frame(
+            || crate::fonts::sync(&self.ctx, &mut self.fonts),
+            crate::fonts::loading,
+        );
+        if changed {
+            self.fonts_dirty = true;
+            Some(Duration::ZERO)
+        } else if still_loading {
+            Some(FONT_LOAD_POLL)
+        } else {
+            None
+        }
+    }
+
     /// Paints a frame's shapes into `view`, `w` by `h` pixels.
     pub fn paint(
         &mut self,

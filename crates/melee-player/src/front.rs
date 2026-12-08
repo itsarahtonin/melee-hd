@@ -390,6 +390,9 @@ pub struct Settings {
     pub compress_replays: bool,
     /// Left-clicking the video canvas outside the replay bar toggles pause/play (off by default).
     pub click_video_to_pause: bool,
+    /// Draws Slippi-style online display name plates beneath each player's HUD during replay
+    /// playback (on by default; presentation-only).
+    pub show_player_names: bool,
     /// Records each session from power-on (`session_rec`).
     pub record_sessions: bool,
     /// The developer setting: the debug level Melee's next power-on raises `DbLevel` to
@@ -826,6 +829,7 @@ impl Default for Settings {
             replays: String::new(),
             compress_replays: false,
             click_video_to_pause: false,
+            show_player_names: true,
             record_sessions: true,
             debug_level: 0,
             volume: 100,
@@ -918,12 +922,13 @@ impl Settings {
             on(self.update_check),
             self.language.key()
         ) + &*format!(
-            "no-screen-shake = {}\npal-stock-icons = {}\nhide-cursor = {}\npause-on-settings = {}\nclick-video-to-pause = {}\nsim-delay = {:.2}\npanel-lag-ms = {}\nreflex = {}\n",
+            "no-screen-shake = {}\npal-stock-icons = {}\nhide-cursor = {}\npause-on-settings = {}\nclick-video-to-pause = {}\nshow-player-names = {}\nsim-delay = {:.2}\npanel-lag-ms = {}\nreflex = {}\n",
             on(self.no_screen_shake),
             on(self.pal_stock_icons),
             on(self.hide_cursor),
             on(self.pause_on_settings),
             on(self.click_video_to_pause),
+            on(self.show_player_names),
             crate::crt_feel::snap_sim_delay(self.sim_delay),
             match self.panel_lag_ms {
                 Some(ms) => format!("{:.1}", ms.clamp(0.0, crate::crt_feel::MAX_PANEL_LAG_MS)),
@@ -1093,6 +1098,11 @@ impl Settings {
                 "click-video-to-pause" => {
                     if let Some(b) = on(v) {
                         self.click_video_to_pause = b;
+                    }
+                }
+                "show-player-names" => {
+                    if let Some(b) = on(v) {
+                        self.show_player_names = b;
                     }
                 }
                 "scale" if !given.scale => {
@@ -3035,6 +3045,15 @@ impl Panel {
                     let r = ui.checkbox(&mut s.click_video_to_pause, "");
                     with_help(ui, r, Text::ClickVideoToPauseHelp.get());
                     ui.end_row();
+
+                    label_help(
+                        ui,
+                        Text::ShowPlayerNames.get(),
+                        Text::ShowPlayerNamesHelp.get(),
+                    );
+                    let r = ui.checkbox(&mut s.show_player_names, "");
+                    with_help(ui, r, Text::ShowPlayerNamesHelp.get());
+                    ui.end_row();
                 });
             if !saves {
                 ui.add_space(4.0);
@@ -3431,6 +3450,7 @@ mod tests {
             replays: "D:/Slippi/melee-hd".to_owned(),
             compress_replays: true,
             click_video_to_pause: true,
+            show_player_names: false,
             record_sessions: false,
             debug_level: 4,
             volume: 35,
@@ -3503,6 +3523,7 @@ mod tests {
             jit_margin: rng.below(33) as f32 / 4.0,
             record: rng.yes(),
             click_video_to_pause: rng.yes(),
+            show_player_names: rng.yes(),
             record_sessions: rng.yes(),
             debug_level: rng.pick(&[0, 3, 4]),
             volume: rng.below(101) as u32,
@@ -3740,6 +3761,43 @@ mod tests {
         // Unrecognized value leaves the setting untouched.
         legacy.restore("click-video-to-pause = maybe\n", &Given::default());
         assert!(!legacy.click_video_to_pause);
+    }
+
+    /// `show-player-names` defaults to on, round-trips `on` and `off`, and stays on when absent
+    /// from an older `settings.txt` file or given an unrecognized value.
+    #[test]
+    fn show_player_names_defaults_on_and_round_trips() {
+        let mut s = Settings::default();
+        assert!(s.show_player_names);
+        assert!(s.save().contains("show-player-names = on\n"));
+
+        s.show_player_names = false;
+        let saved_off = s.save();
+        assert!(saved_off.contains("show-player-names = off\n"));
+        let mut back = Settings::default();
+        back.restore(&saved_off, &Given::default());
+        assert!(!back.show_player_names);
+
+        back.show_player_names = true;
+        let saved_on = back.save();
+        let mut back2 = Settings {
+            show_player_names: false,
+            ..Settings::default()
+        };
+        back2.restore(&saved_on, &Given::default());
+        assert!(back2.show_player_names);
+
+        // Older settings file without `show-player-names` keeps default true.
+        let mut legacy = Settings::default();
+        legacy.restore(
+            "fullscreen = true\nsettings-version = 2\n",
+            &Given::default(),
+        );
+        assert!(legacy.show_player_names);
+
+        // Unrecognized value leaves the setting untouched.
+        legacy.restore("show-player-names = maybe\n", &Given::default());
+        assert!(legacy.show_player_names);
     }
 
     /// Fountain of Dreams reflection and Pokémon Stadium screen default on at 50% / 60%,

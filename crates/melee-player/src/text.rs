@@ -356,6 +356,8 @@ texts! {
     /// Click-to-pause setting in the Replays section (off by default).
     ClickVideoToPause = "Click video to pause";
     ClickVideoToPauseHelp = "Left-clicking the video outside the replay bar pauses or resumes playback. Ignored on the click that focuses the window.";
+    ShowPlayerNames = "Show player names";
+    ShowPlayerNamesHelp = "Shows Slippi online player names beneath each fighter's percent HUD during replay playback. Fades out while the replay bar is visible.";
     RecordSessions = "Record sessions";
     RecordSessionsHelp = "Keeps a recording of each session from power-on, to report a bug.";
 

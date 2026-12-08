@@ -181,6 +181,9 @@ pub struct Replay {
     /// Game language byte from `GAME_START` (default 1 = English when omitted in older versions).
     pub language: u8,
     pub display_names: [[u8; DISPLAY_NAME_BYTES]; 4],
+    /// Netplay display names from UBJSON metadata (`metadata.players["0".."3"].names.netplay`),
+    /// used as a fallback for pre-3.9 Slippi Online replays whose `GAME_START` omits display names.
+    pub metadata_names: [Option<String>; 4],
     /// The Gecko code list the game ran with.
     pub gecko_codes: Vec<u8>,
     pub frames: BTreeMap<i32, Frame>,
@@ -247,6 +250,88 @@ impl Reader<'_> {
             default
         }
     }
+}
+
+/// Decodes a NUL-terminated Slippi display name byte slice (`GAME_START.display_names`, up to 31
+/// bytes), supporting UTF-8/ASCII as well as Shift-JIS full-width ASCII/punctuation and Japanese
+/// Kana.
+pub fn decode_display_name(raw: &[u8]) -> String {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let slice = &raw[..end];
+    if slice.is_empty() {
+        return String::new();
+    }
+    if let Ok(s) = std::str::from_utf8(slice) {
+        return s.trim().to_owned();
+    }
+    let mut out = String::new();
+    let mut i = 0;
+    while i < slice.len() {
+        let b = slice[i];
+        if b < 0x80 {
+            if b >= 0x20 {
+                out.push(b as char);
+            }
+            i += 1;
+        } else if (0xA1..=0xDF).contains(&b) {
+            if let Some(c) = char::from_u32(0xFF61 + u32::from(b - 0xA1)) {
+                out.push(c);
+            }
+            i += 1;
+        } else if i + 1 < slice.len() {
+            let next = slice[i + 1];
+            let mapped = match (b, next) {
+                (0x81, 0x40) => Some(' '),
+                (0x81, 0x43) => Some(','),
+                (0x81, 0x44) => Some('.'),
+                (0x81, 0x46) => Some(':'),
+                (0x81, 0x47) => Some(';'),
+                (0x81, 0x48) => Some('?'),
+                (0x81, 0x49) => Some('!'),
+                (0x81, 0x4F) => Some('^'),
+                (0x81, 0x51) => Some('_'),
+                (0x81, 0x5B) => Some('ー'),
+                (0x81, 0x5E) => Some('/'),
+                (0x81, 0x5F) => Some('\\'),
+                (0x81, 0x60) => Some('~'),
+                (0x81, 0x62) => Some('|'),
+                (0x81, 0x65) => Some('`'),
+                (0x81, 0x66) => Some('\''),
+                (0x81, 0x67 | 0x68) => Some('"'),
+                (0x81, 0x69) => Some('('),
+                (0x81, 0x6A) => Some(')'),
+                (0x81, 0x6D) => Some('['),
+                (0x81, 0x6E) => Some(']'),
+                (0x81, 0x6F) => Some('{'),
+                (0x81, 0x70) => Some('}'),
+                (0x81, 0x7B) => Some('+'),
+                (0x81, 0x7C) => Some('-'),
+                (0x81, 0x81) => Some('='),
+                (0x81, 0x83) => Some('<'),
+                (0x81, 0x84) => Some('>'),
+                (0x81, 0x90) => Some('$'),
+                (0x81, 0x93) => Some('%'),
+                (0x81, 0x94) => Some('#'),
+                (0x81, 0x95) => Some('&'),
+                (0x81, 0x96) => Some('*'),
+                (0x81, 0x97) => Some('@'),
+                (0x82, 0x4F..=0x58) => Some((b'0' + (next - 0x4F)) as char),
+                (0x82, 0x60..=0x79) => Some((b'A' + (next - 0x60)) as char),
+                (0x82, 0x81..=0x9A) => Some((b'a' + (next - 0x81)) as char),
+                (0x82, 0x9F..=0xF1) => char::from_u32(0x3041 + u32::from(next - 0x9F)),
+                (0x83, 0x40..=0x7E) => char::from_u32(0x30A1 + u32::from(next - 0x40)),
+                (0x83, 0x80..=0x96) => char::from_u32(0x30A1 + u32::from(next - 0x41)),
+                _ => None,
+            };
+            if let Some(c) = mapped {
+                out.push(c);
+            }
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    out.trim().to_owned()
 }
 
 /// The raw event stream inside a `.slp` file.
@@ -505,7 +590,7 @@ fn normalized_prefix(bytes: &[u8], raw_len_field: Option<(usize, u8, usize)>) ->
     prefix
 }
 
-type PendingMeta = Option<Option<(Option<melee_sim::game::gm::Unlocks>, Option<String>)>>;
+type PendingMeta = Option<Option<crate::metadata::ParsedMetadata>>;
 
 struct PreparedExtend {
     file_len: u64,
@@ -587,9 +672,10 @@ impl LiveParser {
             raw_live: raw_len_field.is_some() && raw_end.is_none(),
             ..Replay::default()
         };
-        if let Some((unlocks, played_on)) = leading_meta {
-            replay.unlocks = unlocks;
-            replay.played_on = played_on;
+        if let Some(meta) = leading_meta {
+            replay.unlocks = meta.unlocks;
+            replay.played_on = meta.played_on;
+            replay.metadata_names = meta.netplay_names;
             parser.metadata_parsed = true;
         }
         let (valid_len, hit_unknown, _) =
@@ -646,14 +732,14 @@ impl LiveParser {
             if tail_len as u64 > MAX_LIVE_METADATA_BYTES {
                 parser.metadata_parsed = true;
             } else if raw_end <= file.len()
-                && let Some((unlocks, played_on)) =
-                    crate::metadata::parse_trailing_unlocks_and_played_on(
-                        &file[raw_end..],
-                        parser.trailing_header,
-                    )
+                && let Some(meta) = crate::metadata::parse_trailing_metadata(
+                    &file[raw_end..],
+                    parser.trailing_header,
+                )
             {
-                replay.unlocks = unlocks;
-                replay.played_on = played_on;
+                replay.unlocks = meta.unlocks;
+                replay.played_on = meta.played_on;
+                replay.metadata_names = meta.netplay_names;
                 parser.metadata_parsed = true;
             }
         }
@@ -820,9 +906,7 @@ impl LiveParser {
         // Pre-validate trailing UBJSON metadata (if `raw_end` is finalized and metadata bytes are
         // present) BEFORE consuming any raw events or flipping `replay.raw_live`, so conflicting
         // boot-locked metadata returns `LiveError::Reset` without mutating `replay`.
-        let mut pending_meta: Option<
-            Option<(Option<melee_sim::game::gm::Unlocks>, Option<String>)>,
-        > = None;
+        let mut pending_meta: PendingMeta = None;
         let tail_needed = !matches!(
             self.trailing_header,
             crate::metadata::ObjectHeader::Counted(0)
@@ -855,24 +939,21 @@ impl LiveParser {
                     }
                     meta_buf.truncate(filled);
                 }
-                if let Some((unlocks, played_on)) =
-                    crate::metadata::parse_trailing_unlocks_and_played_on(
-                        &meta_buf,
-                        self.trailing_header,
-                    )
+                if let Some(meta) =
+                    crate::metadata::parse_trailing_metadata(&meta_buf, self.trailing_header)
                 {
                     if boot_locked {
-                        if unlocks.is_some() && unlocks != replay_ref.unlocks {
+                        if meta.unlocks.is_some() && meta.unlocks != replay_ref.unlocks {
                             return Err(LiveError::Reset);
                         }
-                        if played_on.as_deref() == Some("ssbm-rs")
+                        if meta.played_on.as_deref() == Some("ssbm-rs")
                             && replay_ref.played_on.as_deref() != Some("ssbm-rs")
                             && !replay_ref.gecko_codes.is_empty()
                         {
                             return Err(LiveError::Reset);
                         }
                     }
-                    pending_meta = Some(Some((unlocks, played_on)));
+                    pending_meta = Some(Some(meta));
                 }
             }
         }
@@ -955,10 +1036,10 @@ impl LiveParser {
                 && (will_stop || start_offset + valid_len as u64 >= raw_end as u64)
         });
         let will_apply_meta = resolved_raw_end.is_some()
-            && matches!(
-                pending_meta,
-                Some(Some((Some(_), _))) | Some(Some((_, Some(_))))
-            );
+            && pending_meta
+                .as_ref()
+                .and_then(Option::as_ref)
+                .is_some_and(|m| !m.is_empty());
 
         Ok(PreparedExtend {
             file_len,
@@ -1054,12 +1135,17 @@ impl LiveParser {
                 progressed = true;
             }
             if let Some(meta) = pending_meta {
-                if let Some((unlocks, played_on)) = meta {
-                    if unlocks.is_some() {
-                        replay.unlocks = unlocks;
+                if let Some(meta) = meta {
+                    if meta.unlocks.is_some() {
+                        replay.unlocks = meta.unlocks;
                     }
-                    if played_on.is_some() {
-                        replay.played_on = played_on;
+                    if meta.played_on.is_some() {
+                        replay.played_on = meta.played_on;
+                    }
+                    for (slot, name) in replay.metadata_names.iter_mut().zip(meta.netplay_names) {
+                        if name.is_some() {
+                            *slot = name;
+                        }
                     }
                     progressed = true;
                 }
@@ -1374,23 +1460,38 @@ impl Replay {
         if !has_game_start {
             return Err(ReplayError::Truncated);
         }
-        let (unlocks, played_on) = match header {
+        let meta = match header {
             Some(h) if h.leading_meta.is_some() => h.leading_meta.unwrap(),
             Some(h) => match h.raw_end {
                 Some(raw_end) if raw_end <= file.len() => {
-                    crate::metadata::parse_trailing_unlocks_and_played_on(
-                        &file[raw_end..],
-                        h.trailing_header,
-                    )
-                    .unwrap_or((None, None))
+                    crate::metadata::parse_trailing_metadata(&file[raw_end..], h.trailing_header)
+                        .unwrap_or_default()
                 }
-                _ => (None, None),
+                _ => crate::metadata::ParsedMetadata::default(),
             },
-            None => (None, None),
+            None => crate::metadata::ParsedMetadata::default(),
         };
-        replay.unlocks = unlocks;
-        replay.played_on = played_on;
+        replay.unlocks = meta.unlocks;
+        replay.played_on = meta.played_on;
+        replay.metadata_names = meta.netplay_names;
         Ok(replay)
+    }
+
+    /// Display name for controller `port` (`0..4`), preferring `GAME_START`'s `display_names`
+    /// (Slippi 3.9+) and falling back to UBJSON `metadata.players["0".."3"].names.netplay`
+    /// (pre-3.9 Slippi Online). Returns `None` when neither carries a non-empty name.
+    pub fn player_display_name(&self, port: usize) -> Option<String> {
+        let raw = self.display_names.get(port)?;
+        let decoded = decode_display_name(raw);
+        if !decoded.is_empty() {
+            return Some(decoded);
+        }
+        self.metadata_names
+            .get(port)
+            .and_then(|n| n.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
     }
 
     fn frame_mut(&mut self, frame: i32, limit: usize) -> Result<&mut Frame, ReplayError> {
@@ -3155,5 +3256,36 @@ mod tests {
             ..Default::default()
         };
         assert!(!f1.bit_eq(&f3));
+    }
+
+    #[test]
+    fn decode_display_name_handles_shift_jis_punctuation_and_kana() {
+        // Full-width "A1-_!" + space
+        let ascii_fw = [
+            0x82, 0x60, 0x82, 0x50, 0x81, 0x7C, 0x81, 0x51, 0x81, 0x49, 0x81, 0x40, 0x00,
+        ];
+        assert_eq!(decode_display_name(&ascii_fw), "A1-_!");
+
+        // Shift-JIS Katakana "アムサ" (ア=83 41, ム=83 80, サ=83 54)
+        let kana = [0x83, 0x41, 0x83, 0x80, 0x83, 0x54, 0x00];
+        assert_eq!(decode_display_name(&kana), "アムサ");
+
+        // Plain UTF-8 trimmed
+        assert_eq!(decode_display_name(b"  Zain \0garbage"), "Zain");
+    }
+
+    #[test]
+    fn player_display_name_prefers_game_start_and_falls_back_to_metadata() {
+        let mut r = Replay::default();
+        r.display_names[0][..4].copy_from_slice(b"Zain");
+        r.metadata_names[0] = Some("OldZain".to_owned());
+        r.metadata_names[1] = Some("Cody".to_owned());
+        r.metadata_names[2] = Some("   ".to_owned());
+
+        assert_eq!(r.player_display_name(0).as_deref(), Some("Zain"));
+        assert_eq!(r.player_display_name(1).as_deref(), Some("Cody"));
+        assert_eq!(r.player_display_name(2), None);
+        assert_eq!(r.player_display_name(3), None);
+        assert_eq!(r.player_display_name(4), None);
     }
 }

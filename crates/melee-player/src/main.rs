@@ -758,6 +758,8 @@ struct App {
     hide_cursor: bool,
     /// Left-clicking the video canvas outside the replay bar toggles pause/play (off by default).
     click_video_to_pause: bool,
+    /// Draws Slippi-style online player name plates beneath each fighter's HUD during replays.
+    show_player_names: bool,
     canvas_click: viewer::CanvasClickGuard,
     cursor: cursor::CursorVisibility,
 }
@@ -2843,6 +2845,9 @@ impl App {
                 t.discard_oldest_render();
             }
         }
+        if let Some(v) = self.viewer.as_mut() {
+            v.hud_names = viewer::HudNameSnapshot::capture(m.game, draws, &v.player_names);
+        }
         if self.unshown || panel_pauses {
             // Kept to draw the panel over, or drawn only for what later frames show of it.
             // Discard its render timing slot so the next presented frame doesn't inherit it.
@@ -2928,12 +2933,35 @@ impl App {
             draws: draws.len(),
         };
         let scan = self.scan.as_mut().map(|s| (s, meta));
-        // The replay viewer's bar, while it shows (never with `--hide-seekbar`).
+        // The replay viewer's bar (never with `--hide-seekbar`) and in-game player name plates
+        // (presentation-only, fading out while the seek bar is visible).
         let bar_now = Instant::now();
         let bar = (self.viewer.as_ref())
             .filter(|v| v.bar_shows(bar_now) && !self.args.hide_seekbar)
             .map(|v| v.bar_text(self.ticks));
-        if bar.is_some() && self.bar_painter.is_none() {
+        let (name_plates, name_alpha, name_fade_repaint) = if let Some(v) = self.viewer.as_mut() {
+            if self.show_player_names && !panel_open {
+                let plates = v
+                    .hud_names
+                    .as_ref()
+                    .map(|snap| snap.project(aspect))
+                    .unwrap_or_default();
+                if plates.is_empty() {
+                    v.name_fade.reset();
+                    (plates, 0.0, None)
+                } else {
+                    let (alpha, delay) = v.name_fade.advance(bar.is_none(), bar_now);
+                    (plates, alpha, delay)
+                }
+            } else {
+                v.name_fade.reset();
+                (Vec::new(), 0.0, None)
+            }
+        } else {
+            (Vec::new(), 0.0, None)
+        };
+        let draw_names = !name_plates.is_empty() && name_alpha > 1e-4;
+        if (bar.is_some() || draw_names) && self.bar_painter.is_none() {
             let mut p = ui::Painter::new(&self.gpu, shown.format());
             p.clear = false;
             self.bar_painter = Some(p);
@@ -2962,9 +2990,9 @@ impl App {
         };
         let mut drawn_bar = None;
         let mut emitted_bar_control = None;
-        let mut bar_repaint_after = None;
+        let mut bar_repaint_after = name_fade_repaint;
         let has_over = (overlay.is_some() && overlay_text.is_some())
-            || (bar_painter.is_some() && bar.is_some())
+            || (bar_painter.is_some() && (bar.is_some() || draw_names))
             || (note_painter.is_some() && (note.is_some() || options))
             || panel_out.is_some()
             || probe.is_some();
@@ -2989,13 +3017,31 @@ impl App {
                         scale,
                     ));
                 }
-                if let (Some(p), Some(b), Some(scrub)) = (bar_painter, &bar, viewer_scrub) {
-                    let out = viewer::bar(p, gpu, b, bar_input, scrub, bar_now, view, w, h, scale);
-                    drawn_bar = Some(out.rect);
+                if let (Some(p), Some(scrub)) = (bar_painter, viewer_scrub)
+                    && (bar.is_some() || draw_names)
+                {
+                    let out = viewer::overlay(
+                        p,
+                        gpu,
+                        bar.as_ref(),
+                        &name_plates,
+                        name_alpha,
+                        bar_input,
+                        scrub,
+                        bar_now,
+                        view,
+                        w,
+                        h,
+                        scale,
+                    );
+                    drawn_bar = out.bar_rect;
                     if let Some(c) = out.control {
                         emitted_bar_control = Some(c);
                     }
-                    bar_repaint_after = out.repaint_after;
+                    bar_repaint_after = match (bar_repaint_after, out.repaint_after) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
                     sub = Some(out.submission);
                 }
                 match (note_painter, note) {
@@ -3740,6 +3786,12 @@ impl App {
         });
         self.hide_cursor = s.hide_cursor;
         self.click_video_to_pause = s.click_video_to_pause;
+        if self.show_player_names != s.show_player_names {
+            self.show_player_names = s.show_player_names;
+            if let Some(v) = self.viewer.as_mut() {
+                v.name_fade.reset();
+            }
+        }
         self.args.record = s.record;
         self.args.replays = Some(s.replays.clone()).filter(|d| !d.is_empty());
         self.args.compress_replays = s.compress_replays;
@@ -4116,6 +4168,12 @@ impl App {
         }
         self.hide_cursor = s.hide_cursor;
         self.click_video_to_pause = s.click_video_to_pause;
+        if self.show_player_names != s.show_player_names {
+            self.show_player_names = s.show_player_names;
+            if let Some(v) = self.viewer.as_mut() {
+                v.name_fade.reset();
+            }
+        }
         if s.reflex != self.reflex {
             self.reflex = s.reflex;
             present::set_reflex(s.reflex);
@@ -4902,17 +4960,44 @@ impl App {
         }
     }
 
-    /// The replay's frame shown again, with the viewer's bar over it, while it doesn't play.
+    /// The replay's frame shown again, with the viewer's bar and/or player name plates over it,
+    /// while it doesn't play.
     fn show_still(&mut self) {
         self.sync_surface_format();
+        let panel_open = self.panel_open();
+        let aspect = self.aspect;
+        let show_player_names = self.show_player_names;
+        let hide_seekbar = self.args.hide_seekbar;
         let (Some(shown), Some(image)) = (&mut self.shown, &self.last_image) else {
             return;
         };
         let bar_now = Instant::now();
         let bar = (self.viewer.as_ref())
-            .filter(|_| !self.args.hide_seekbar)
+            .filter(|_| !hide_seekbar)
             .map(|v| v.bar_text(v.seek.map_or(self.ticks, |s| s.at)));
-        if bar.is_some() && self.bar_painter.is_none() {
+        let (name_plates, name_alpha, name_fade_repaint) = if let Some(v) = self.viewer.as_mut() {
+            if show_player_names && !panel_open {
+                let plates = v
+                    .hud_names
+                    .as_ref()
+                    .map(|snap| snap.project(aspect))
+                    .unwrap_or_default();
+                if plates.is_empty() {
+                    v.name_fade.reset();
+                    (plates, 0.0, None)
+                } else {
+                    let (alpha, delay) = v.name_fade.advance(bar.is_none(), bar_now);
+                    (plates, alpha, delay)
+                }
+            } else {
+                v.name_fade.reset();
+                (Vec::new(), 0.0, None)
+            }
+        } else {
+            (Vec::new(), 0.0, None)
+        };
+        let draw_names = !name_plates.is_empty() && name_alpha > 1e-4;
+        if (bar.is_some() || draw_names) && self.bar_painter.is_none() {
             let mut p = ui::Painter::new(&self.gpu, shown.format());
             p.clear = false;
             self.bar_painter = Some(p);
@@ -4921,16 +5006,34 @@ impl App {
         let viewer_scrub = self.viewer.as_mut().map(|v| &mut v.scrub);
         let mut drawn_bar = None;
         let mut emitted_bar_control = None;
-        let mut bar_repaint_after = None;
-        if let (Some(p), Some(b), Some(scrub)) = (painter.as_mut(), &bar, viewer_scrub) {
+        let mut bar_repaint_after = name_fade_repaint;
+        if let (Some(p), Some(scrub)) = (painter.as_mut(), viewer_scrub)
+            && (bar.is_some() || draw_names)
+        {
             let scale = shown.window.scale_factor() as f32;
             let _ = shown.present(gpu, image, None, None, None, |view, w, h| {
-                let out = viewer::bar(p, gpu, b, bar_input, scrub, bar_now, view, w, h, scale);
-                drawn_bar = Some(out.rect);
+                let out = viewer::overlay(
+                    p,
+                    gpu,
+                    bar.as_ref(),
+                    &name_plates,
+                    name_alpha,
+                    bar_input,
+                    scrub,
+                    bar_now,
+                    view,
+                    w,
+                    h,
+                    scale,
+                );
+                drawn_bar = out.bar_rect;
                 if let Some(c) = out.control {
                     emitted_bar_control = Some(c);
                 }
-                bar_repaint_after = out.repaint_after;
+                bar_repaint_after = match (bar_repaint_after, out.repaint_after) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
                 Some(out.submission)
             });
         } else {
@@ -6996,6 +7099,9 @@ fn run(
     let click_video_to_pause = front
         .as_ref()
         .is_some_and(|f| f.panel.settings.click_video_to_pause);
+    let show_player_names = front
+        .as_ref()
+        .is_none_or(|f| f.panel.settings.show_player_names);
     let inputs = inputs_start
         .join()
         .unwrap_or_else(|p| std::panic::resume_unwind(p));
@@ -7176,6 +7282,7 @@ fn run(
         failed: false,
         hide_cursor,
         click_video_to_pause,
+        show_player_names,
         canvas_click: viewer::CanvasClickGuard::default(),
         cursor: cursor::CursorVisibility::default(),
         args,

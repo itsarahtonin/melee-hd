@@ -81,7 +81,24 @@ pub fn played_on(file: &[u8]) -> Option<String> {
 
 /// Both `unlocks` and `playedOn` from a `.slp` file's metadata in a single UBJSON pass.
 pub fn unlocks_and_played_on(file: &[u8]) -> (Option<Unlocks>, Option<String>) {
-    parse_unlocks_and_played_on(file).unwrap_or((None, None))
+    let m = parse_metadata(file).unwrap_or_default();
+    (m.unlocks, m.played_on)
+}
+
+/// Optional fields parsed from a `.slp` file's `metadata` UBJSON object in one streaming pass.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ParsedMetadata {
+    pub unlocks: Option<Unlocks>,
+    pub played_on: Option<String>,
+    pub netplay_names: [Option<String>; 4],
+}
+
+impl ParsedMetadata {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.unlocks.is_none()
+            && self.played_on.is_none()
+            && self.netplay_names.iter().all(Option::is_none)
+    }
 }
 
 /// Located `raw` stream bounds inside a `.slp` UBJSON root object, shared between replay playback
@@ -117,8 +134,8 @@ pub(crate) struct RawHeader {
     pub len_width: usize,
     /// Remaining root-object framing right after the `raw` byte array.
     pub trailing_header: ObjectHeader,
-    /// Metadata (`unlocks`, `played_on`) if a `metadata` entry appeared before `raw`.
-    pub leading_meta: Option<(Option<Unlocks>, Option<String>)>,
+    /// Metadata (`unlocks`, `played_on`, `netplay_names`) if a `metadata` entry appeared before `raw`.
+    pub leading_meta: Option<ParsedMetadata>,
     /// Byte range in `file` covering a leading `metadata` object value, if present.
     pub leading_meta_range: Option<std::ops::Range<usize>>,
 }
@@ -177,7 +194,7 @@ pub(crate) fn parse_raw_header(file: &[u8]) -> Option<RawHeader> {
                 leading_meta = Some(r.parse_metadata_object()?);
                 leading_meta_range = Some(meta_start..r.at);
             } else {
-                leading_meta = Some((None, None));
+                leading_meta = Some(ParsedMetadata::default());
                 r.skip_value_of(m)?;
             }
         } else {
@@ -190,12 +207,12 @@ pub(crate) fn parse_raw_header(file: &[u8]) -> Option<RawHeader> {
 /// Parses optional trailing root entries right after `raw` (using the `trailing_header` saved by
 /// [`parse_raw_header`]), returning `None` when the trailing root object is still incomplete or
 /// exceeds the parser's step budget.
-pub(crate) fn parse_trailing_unlocks_and_played_on(
+pub(crate) fn parse_trailing_metadata(
     tail: &[u8],
     mut header: ObjectHeader,
-) -> Option<(Option<Unlocks>, Option<String>)> {
+) -> Option<ParsedMetadata> {
     let mut r = Ubjson::new(tail);
-    let mut out = (None, None);
+    let mut out = ParsedMetadata::default();
     let mut seen_metadata = false;
     r.depth += 1;
     while let Some((k, fixed_ty)) = r.next_object_entry(&mut header)? {
@@ -219,16 +236,15 @@ pub(crate) fn parse_trailing_unlocks_and_played_on(
 
 /// Like [`unlocks_and_played_on`], returning `None` when the buffer does not yet hold a complete
 /// top-level UBJSON object (e.g. a live `.slp` whose trailing metadata is still being written) or
-/// exceeds the parser's depth/step budget, and `Some((None, None))` when the top-level object is
-/// complete but omits `metadata`. Streams directly without building an intermediate UBJSON tree.
-pub(crate) fn parse_unlocks_and_played_on(
-    file: &[u8],
-) -> Option<(Option<Unlocks>, Option<String>)> {
+/// exceeds the parser's depth/step budget, and `Some(ParsedMetadata::default())` when the
+/// top-level object is complete but omits `metadata`. Streams directly without building an
+/// intermediate UBJSON tree.
+pub(crate) fn parse_metadata(file: &[u8]) -> Option<ParsedMetadata> {
     let mut r = Ubjson::new(file);
     if r.byte()? != b'{' {
         return None;
     }
-    let mut out = (None, None);
+    let mut out = ParsedMetadata::default();
     let mut seen_metadata = false;
     r.depth += 1;
     let mut header = r.object_header()?;
@@ -257,6 +273,8 @@ const MAX_UBJSON_DEPTH: usize = 64;
 const MAX_UBJSON_STEPS: usize = 256_000;
 /// Maximum byte length retained for the optional `playedOn` label.
 const MAX_PLAYED_ON_BYTES: usize = 4096;
+/// Maximum byte length retained for an optional `players[port].names.netplay` display name.
+const MAX_NETPLAY_NAME_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ObjectHeader {
@@ -379,15 +397,15 @@ impl<'a> Ubjson<'a> {
         }
     }
 
-    fn parse_metadata_object(&mut self) -> Option<(Option<Unlocks>, Option<String>)> {
+    fn parse_metadata_object(&mut self) -> Option<ParsedMetadata> {
         if self.depth >= MAX_UBJSON_DEPTH {
             return None;
         }
         self.depth += 1;
-        let mut unlocks = None;
+        let mut out = ParsedMetadata::default();
         let mut seen_unlocks = false;
-        let mut played_on = None;
         let mut seen_played_on = false;
+        let mut seen_players = false;
         let mut header = self.object_header()?;
         while let Some((k, fixed_ty)) = self.next_object_entry(&mut header)? {
             let m = match fixed_ty {
@@ -397,7 +415,7 @@ impl<'a> Ubjson<'a> {
             if !seen_unlocks && k == UNLOCKS.as_bytes() {
                 seen_unlocks = true;
                 if m == b'{' {
-                    unlocks = self.parse_unlocks_object()?;
+                    out.unlocks = self.parse_unlocks_object()?;
                 } else {
                     self.skip_value_of(m)?;
                 }
@@ -406,7 +424,114 @@ impl<'a> Ubjson<'a> {
                 if matches!(m, b'S' | b'H') {
                     let bytes = self.key_bytes()?;
                     if bytes.len() <= MAX_PLAYED_ON_BYTES {
-                        played_on = Some(String::from_utf8_lossy(bytes).into_owned());
+                        out.played_on = Some(String::from_utf8_lossy(bytes).into_owned());
+                    }
+                } else {
+                    self.skip_value_of(m)?;
+                }
+            } else if !seen_players && k == b"players" {
+                seen_players = true;
+                if m == b'{' {
+                    out.netplay_names = self.parse_players_names_object()?;
+                } else {
+                    self.skip_value_of(m)?;
+                }
+            } else {
+                self.skip_value_of(m)?;
+            }
+        }
+        self.depth -= 1;
+        Some(out)
+    }
+
+    fn parse_players_names_object(&mut self) -> Option<[Option<String>; 4]> {
+        if self.depth >= MAX_UBJSON_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let mut names: [Option<String>; 4] = Default::default();
+        let mut seen = [false; 4];
+        let mut header = self.object_header()?;
+        while let Some((k, fixed_ty)) = self.next_object_entry(&mut header)? {
+            let m = match fixed_ty {
+                Some(t) => t,
+                None => self.byte()?,
+            };
+            let port = match k {
+                b"0" => Some(0usize),
+                b"1" => Some(1usize),
+                b"2" => Some(2usize),
+                b"3" => Some(3usize),
+                _ => None,
+            };
+            if let Some(p) = port
+                && !seen[p]
+            {
+                seen[p] = true;
+                if m == b'{' {
+                    names[p] = self.parse_player_entry_name()?;
+                } else {
+                    self.skip_value_of(m)?;
+                }
+            } else {
+                self.skip_value_of(m)?;
+            }
+        }
+        self.depth -= 1;
+        Some(names)
+    }
+
+    fn parse_player_entry_name(&mut self) -> Option<Option<String>> {
+        if self.depth >= MAX_UBJSON_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let mut netplay = None;
+        let mut seen_names = false;
+        let mut header = self.object_header()?;
+        while let Some((k, fixed_ty)) = self.next_object_entry(&mut header)? {
+            let m = match fixed_ty {
+                Some(t) => t,
+                None => self.byte()?,
+            };
+            if !seen_names && k == b"names" {
+                seen_names = true;
+                if m == b'{' {
+                    netplay = self.parse_names_netplay()?;
+                } else {
+                    self.skip_value_of(m)?;
+                }
+            } else {
+                self.skip_value_of(m)?;
+            }
+        }
+        self.depth -= 1;
+        Some(netplay)
+    }
+
+    fn parse_names_netplay(&mut self) -> Option<Option<String>> {
+        if self.depth >= MAX_UBJSON_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let mut netplay = None;
+        let mut seen_netplay = false;
+        let mut header = self.object_header()?;
+        while let Some((k, fixed_ty)) = self.next_object_entry(&mut header)? {
+            let m = match fixed_ty {
+                Some(t) => t,
+                None => self.byte()?,
+            };
+            if !seen_netplay && k == b"netplay" {
+                seen_netplay = true;
+                if matches!(m, b'S' | b'H') {
+                    let bytes = self.key_bytes()?;
+                    if bytes.len() <= MAX_NETPLAY_NAME_BYTES {
+                        let s = String::from_utf8_lossy(bytes);
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            netplay = Some(trimmed.to_owned());
+                        }
                     }
                 } else {
                     self.skip_value_of(m)?;
@@ -416,7 +541,7 @@ impl<'a> Ubjson<'a> {
             }
         }
         self.depth -= 1;
-        Some((unlocks, played_on))
+        Some(netplay)
     }
 
     fn parse_unlocks_object(&mut self) -> Option<Option<Unlocks>> {
@@ -668,7 +793,7 @@ mod tests {
             wide.extend_from_slice(&[b'U', 0, b'Z']);
         }
         wide.push(b'}');
-        assert_eq!(parse_unlocks_and_played_on(&wide), None);
+        assert_eq!(parse_metadata(&wide), None);
     }
 
     #[test]
@@ -724,9 +849,9 @@ mod tests {
         key(&mut c, "playedOn");
         c.push(b'S');
         key(&mut c, "ssbm-rs");
-        let (u, p) = parse_unlocks_and_played_on(&c).expect("counted objects parse");
-        assert_eq!(p.as_deref(), Some("ssbm-rs"));
-        let u = u.expect("typed-counted unlocks");
+        let m = parse_metadata(&c).expect("counted objects parse");
+        assert_eq!(m.played_on.as_deref(), Some("ssbm-rs"));
+        let u = m.unlocks.expect("typed-counted unlocks");
         assert_eq!(
             (
                 u.characters,
@@ -737,6 +862,60 @@ mod tests {
                 u.codes
             ),
             (3, 5, 1, 7, 1, 9)
+        );
+    }
+
+    #[test]
+    fn parses_metadata_players_netplay_names_without_connect_code() {
+        let mut o = vec![b'{'];
+        key(&mut o, "metadata");
+        o.push(b'{');
+        key(&mut o, "players");
+        o.push(b'{');
+        // Port 0: netplay + connect code (connect code must be ignored).
+        key(&mut o, "0");
+        o.push(b'{');
+        key(&mut o, "names");
+        o.push(b'{');
+        key(&mut o, "code");
+        o.push(b'S');
+        key(&mut o, "MANG#0");
+        key(&mut o, "netplay");
+        o.push(b'S');
+        key(&mut o, "  Mang0  ");
+        o.push(b'}');
+        o.push(b'}');
+        // Port 2: non-contiguous port, UTF-8 Japanese name.
+        key(&mut o, "2");
+        o.push(b'{');
+        key(&mut o, "names");
+        o.push(b'{');
+        key(&mut o, "netplay");
+        o.push(b'S');
+        key(&mut o, "アムサ");
+        o.push(b'}');
+        o.push(b'}');
+        // Port 3: blank netplay name -> None.
+        key(&mut o, "3");
+        o.push(b'{');
+        key(&mut o, "names");
+        o.push(b'{');
+        key(&mut o, "netplay");
+        o.push(b'S');
+        key(&mut o, "   ");
+        o.push(b'}');
+        o.push(b'}');
+        o.extend_from_slice(b"}}}");
+
+        let m = parse_metadata(&o).expect("metadata parses");
+        assert_eq!(
+            m.netplay_names,
+            [
+                Some("Mang0".to_owned()),
+                None,
+                Some("アムサ".to_owned()),
+                None,
+            ]
         );
     }
 }

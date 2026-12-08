@@ -249,7 +249,7 @@ impl MatchStats {
             let start_stocks = header_u8(&replay.header, base + 0x02);
             let team_id = header_u8(&replay.header, base + 0x09);
             let cpu_level = (slot_type == 1).then(|| header_u8(&replay.header, base + 0x0F));
-            let display_name = decode_display_name(&replay.display_names[port]);
+            let display_name = replay.player_display_name(port).unwrap_or_default();
             player_metas.push(PlayerMeta { port, team_id });
             players_by_port[port] = Some(PlayerStats {
                 port: port as u8,
@@ -607,43 +607,6 @@ fn header_u16(header: &[u32], offset: usize) -> u16 {
     u16::from_be_bytes([header_u8(header, offset), header_u8(header, offset + 1)])
 }
 
-fn decode_display_name(raw: &[u8]) -> String {
-    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-    let slice = &raw[..end];
-    if slice.is_empty() {
-        return String::new();
-    }
-    // Slippi display names may be Shift-JIS (full-width ASCII 0x82 xx) or plain UTF-8/ASCII.
-    if let Ok(s) = std::str::from_utf8(slice) {
-        return s.trim().to_owned();
-    }
-    let mut out = String::new();
-    let mut i = 0;
-    while i < slice.len() {
-        let b = slice[i];
-        if b < 0x80 {
-            out.push(b as char);
-            i += 1;
-        } else if i + 1 < slice.len() {
-            let next = slice[i + 1];
-            let mapped = match (b, next) {
-                (0x81, 0x40) => Some(' '),
-                (0x82, 0x4F..=0x58) => Some((b'0' + (next - 0x4F)) as char),
-                (0x82, 0x60..=0x79) => Some((b'A' + (next - 0x60)) as char),
-                (0x82, 0x81..=0x9A) => Some((b'a' + (next - 0x81)) as char),
-                _ => None,
-            };
-            if let Some(c) = mapped {
-                out.push(c);
-            }
-            i += 2;
-        } else {
-            break;
-        }
-    }
-    out.trim().to_owned()
-}
-
 fn summarize_rules(replay: &Replay) -> MatchRules {
     let pal = replay.is_pal != 0;
     let applied = parse_codes(&playback_codes(&replay.gecko_codes));
@@ -859,7 +822,7 @@ mod tests {
     fn decodes_shift_jis_fullwidth_display_name() {
         // Shift-JIS for "A1 "
         let raw = [0x82, 0x60, 0x82, 0x50, 0x81, 0x40, 0x00];
-        assert_eq!(decode_display_name(&raw), "A1");
+        assert_eq!(crate::replay::decode_display_name(&raw), "A1");
     }
 
     #[test]
