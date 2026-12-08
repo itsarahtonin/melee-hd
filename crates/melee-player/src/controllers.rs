@@ -628,7 +628,9 @@ impl Controllers {
             ui.visuals().faint_bg_color.gamma_multiply(0.7)
         };
 
-        egui::Frame::group(ui.style())
+        let mut toggled = false;
+        let mut combo_rect = egui::Rect::NOTHING;
+        let frame_resp = egui::Frame::group(ui.style())
             .fill(fill)
             .stroke(stroke)
             .inner_margin(egui::Margin::symmetric(10, 7))
@@ -638,47 +640,82 @@ impl Controllers {
                 let card_help = Text::PortCardHelp.with(&[("n", &(p + 1))]);
                 let assign_help = Text::PortAssignHelp.with(&[("n", &(p + 1))]);
 
-                // Single-line header: [chevron] [dot] [P1] [optional subtitle] ... [Device dropdown]
+                // Single-line header: full left region up to the device dropdown toggles expand/
+                // collapse on click (not just the chevron), while the right-aligned ComboBox
+                // independently chooses the port's device.
+                let combo_w = 184.0;
+                let row_w = ui.available_width();
+                let toggle_w = (row_w - combo_w - 8.0).max(80.0);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if has_assigned {
-                        let (tri_rect, tri_resp) =
-                            ui.allocate_exact_size(egui::vec2(14.0, 20.0), egui::Sense::click());
-                        draw_chevron(
-                            ui,
-                            tri_rect.center(),
-                            is_open,
-                            ui.visuals().weak_text_color(),
-                        );
-                        if with_help(ui, tri_resp, &card_help).clicked() {
-                            self.set_port_expanded(i, !is_open);
-                        }
-                    } else {
-                        ui.add_space(14.0);
-                    }
-
-                    draw_status_dot(ui, dot_color, has_assigned);
-
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     let badge = Text::QuickPort.with(&[("n", &(p + 1))]);
-                    let badge_resp = ui.selectable_label(
-                        is_open,
-                        egui::RichText::new(badge).strong().color(PORT_COLORS[i]),
-                    );
-                    if has_assigned && with_help(ui, badge_resp, &card_help).clicked() {
-                        self.set_port_expanded(i, !is_open);
+                    let sense = if has_assigned {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::hover()
+                    };
+                    let (toggle_rect, toggle_resp) =
+                        ui.allocate_exact_size(egui::vec2(toggle_w, 22.0), sense);
+                    if has_assigned {
+                        toggle_resp.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::SelectableLabel,
+                                ui.is_enabled(),
+                                is_open,
+                                badge.as_str(),
+                            )
+                        });
+                        if toggle_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_filled(
+                                toggle_rect.expand2(egui::vec2(4.0, 2.0)),
+                                4.0,
+                                ui.visuals().widgets.hovered.bg_fill.gamma_multiply(0.35),
+                            );
+                        }
+                        if with_help(ui, toggle_resp, &card_help).clicked() {
+                            toggled = true;
+                        }
                     }
 
-                    if let Some(sub) = &subtitle {
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(sub).weak().small()).truncate(),
-                        );
-                    }
+                    // Paint chevron, status dot, colored P1..P4 badge, and optional subtitle
+                    // inside the clickable header strip.
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(toggle_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if has_assigned {
+                                let (tri_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(14.0, 20.0),
+                                    egui::Sense::hover(),
+                                );
+                                draw_chevron(
+                                    ui,
+                                    tri_rect.center(),
+                                    is_open,
+                                    ui.visuals().weak_text_color(),
+                                );
+                            } else {
+                                ui.add_space(14.0);
+                            }
+                            draw_status_dot(ui, dot_color, has_assigned);
+                            ui.label(egui::RichText::new(&badge).strong().color(PORT_COLORS[i]));
+                            if let Some(sub) = &subtitle {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(sub).weak().small())
+                                        .truncate(),
+                                );
+                            }
+                        },
+                    );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let mut pick: Option<Option<DeviceId>> = None;
                         let r = egui::ComboBox::from_id_salt(("port-card", p))
                             .selected_text(&dropdown_label)
-                            .width(184.0)
+                            .width(combo_w)
                             .show_ui(ui, |ui| {
                                 if ui
                                     .selectable_label(!has_assigned, Text::ControllersNone.get())
@@ -695,11 +732,13 @@ impl Controllers {
                                     }
                                 }
                             });
+                        combo_rect = r.response.rect;
                         with_help(ui, r.response, &assign_help);
                         if let Some(pick) = pick {
                             config.choose(&self.devices, p, pick.as_ref());
                             let now_assigned = pick.is_some();
                             self.set_port_expanded(i, now_assigned);
+                            toggled = false;
                         }
                     });
                 });
@@ -718,6 +757,35 @@ impl Controllers {
                     }
                 }
             });
+
+        // Also allow clicking the card's outer padding around the header (or anywhere on a
+        // collapsed card outside the device dropdown) to expand/collapse.
+        if !toggled && has_assigned && !ui.ctx().any_popup_open() {
+            let header_band = if is_open {
+                egui::Rect::from_min_max(
+                    frame_resp.response.rect.min,
+                    egui::pos2(
+                        frame_resp.response.rect.max.x,
+                        (combo_rect.max.y + 7.0).min(frame_resp.response.rect.max.y),
+                    ),
+                )
+            } else {
+                frame_resp.response.rect
+            };
+            let clicked_padding = ui.input(|inp| {
+                inp.pointer.primary_clicked()
+                    && inp
+                        .pointer
+                        .interact_pos()
+                        .is_some_and(|pos| header_band.contains(pos) && !combo_rect.contains(pos))
+            });
+            if clicked_padding {
+                toggled = true;
+            }
+        }
+        if toggled {
+            self.set_port_expanded(i, !is_open);
+        }
     }
 
     /// Device-adaptive settings body shown inside an expanded Port Card.
@@ -1273,5 +1341,84 @@ mod tests {
         // Collapsing Port 1 cancels its capture.
         c.set_port_expanded(0, false);
         assert!(c.capturing().is_none());
+    }
+
+    /// Clicking anywhere on a port card's header outside the device dropdown expands and
+    /// collapses the card (not just the small chevron).
+    #[test]
+    fn clicking_port_card_header_body_toggles_expansion() {
+        let mut c = Controllers {
+            devices: vec![keyboard()],
+            initialized_expand: true,
+            ..Controllers::default()
+        };
+        let mut config = Config::default();
+        let mut phob = PhobPanel::default();
+        let ctx = crate::ui::context();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(540.0, 600.0));
+
+        let run = |c: &mut Controllers,
+                   config: &mut Config,
+                   phob: &mut PhobPanel,
+                   events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    c.show(ui, config, phob);
+                });
+            })
+        };
+
+        // Initial pass: Port 1 is collapsed.
+        let out = run(&mut c, &mut config, &mut phob, Vec::new());
+        assert!(!c.expanded_ports[0]);
+
+        let click_at = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        // Locate the exact Port 1 header y-center and click in the blank middle (well away from
+        // the chevron on the left and the 184 pt device dropdown on the right).
+        let mut header_mid = egui::pos2(200.0, 62.0);
+        if let Some(p1_rect) = out.shapes.iter().find_map(|cs| match &cs.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == "P1" => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            _ => None,
+        }) {
+            header_mid = egui::pos2(200.0, p1_rect.center().y);
+        }
+
+        // First click on empty header space expands Port 1.
+        let _ = run(&mut c, &mut config, &mut phob, click_at(header_mid));
+        assert!(
+            c.expanded_ports[0],
+            "clicking middle of Port 1 card header at {header_mid:?} must expand it"
+        );
+
+        // Second click on empty header space collapses Port 1.
+        let _ = run(&mut c, &mut config, &mut phob, click_at(header_mid));
+        assert!(
+            !c.expanded_ports[0],
+            "clicking middle of expanded Port 1 card header at {header_mid:?} must collapse it"
+        );
     }
 }
