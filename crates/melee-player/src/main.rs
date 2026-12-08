@@ -3861,11 +3861,14 @@ impl App {
             paused: v.paused,
             speed: v.speed,
             position: v.position(v.seek.map_or(self.ticks, |s| s.target)),
+            stats: v.stats.clone(),
         });
-        // Melee's ruleset (set aside while a replay plays); while it powers on, the setting's.
+        // Melee's ruleset (set aside while a replay plays); while it powers on or during a
+        // direct replay launch without Melee booted, fall back to the setting's.
         let melee = match &self.aside {
             Some(a) => Some(&a.session),
-            None => self.session.as_ref(),
+            None if self.replay.is_none() => self.session.as_ref(),
+            None => None,
         };
         f.panel.running = melee
             .and_then(Session::ruleset)
@@ -5339,7 +5342,7 @@ impl ApplicationHandler for App {
                 self.set_overlay_mode(latency::OverlayMode::Full);
             }
             if self.session.is_some() {
-                self.start_pacing(self.args.high_refresh);
+                self.start_pacing(self.pacing_mode());
             }
             self.sync_cursor(Instant::now());
         }
@@ -5748,7 +5751,7 @@ impl ApplicationHandler for App {
                 self.viewer_pads.reset(&pads);
                 self.start_script();
                 self.start_clock();
-                self.start_pacing(self.args.high_refresh);
+                self.start_pacing(self.pacing_mode());
                 self.sync_ahead_playback();
             }
             Some(ahead::Take::Failed) => {
@@ -5765,7 +5768,7 @@ impl ApplicationHandler for App {
                 self.viewer_pads.reset(&pads);
                 self.start_script();
                 self.start_clock();
-                self.start_pacing(self.args.high_refresh);
+                self.start_pacing(self.pacing_mode());
             }
             Some(ahead::Take::Waiting) | None => {}
         }
@@ -6240,6 +6243,21 @@ fn sync_window_size(current: (u32, u32), inner: (u32, u32)) -> (u32, u32) {
     }
 }
 
+/// Whether a command-line replay launch is an interactive viewing session (double-clicking a
+/// `.slp`/`.slpz` or running `--replay FILE` without automation/comm/bench flags), so it loads
+/// saved user settings and attaches the Esc settings/pause panel.
+fn is_interactive_replay(args: &Args) -> bool {
+    !args.front
+        && args.replay.is_some()
+        && args.comm.is_none()
+        && args.bench.is_none()
+        && args.viewer_script.is_empty()
+        && args.shot.is_none()
+        && args.ticks.is_none()
+        && args.perf_report.is_none()
+        && !args.hidden
+}
+
 /// The player, with the NKit image the player said yes to restoring, if any ([`restore`]), which
 /// is restored in the window before Melee powers on, the GPU if it was started already, and the
 /// disc if already opened during the NKit check.
@@ -6326,15 +6344,21 @@ fn run(
         return dolphin::run(&args);
     }
     let _priority = priority::boost_game_thread();
-    // The console from power-on, with the settings panel: its settings in the command line,
-    // and its power-on in the background once the window is up.
-    let front = args.front.then(|| {
+    // Interactive replay launches (double-clicking a `.slp`/`.slpz` or running `--replay FILE`
+    // without automation/comm/bench flags) load the user's saved settings and attach the Esc
+    // settings/pause panel on the Replays tab so settings and match stats are available live.
+    let interactive_replay = is_interactive_replay(&args);
+    let has_front = args.front || interactive_replay;
+    let front = has_front.then(|| {
         let settings = settings_of(&args);
         let save_dir = args
             .saves
             .as_deref()
             .map_or_else(saves::dir, std::path::PathBuf::from);
         let mut panel = front::Panel::new_with_saves_dir(settings, args.disc.clone(), save_dir);
+        if interactive_replay {
+            panel.tab = front::Tab::Recordings;
+        }
         // Once a day, in release builds, on a thread of its own (`update`).
         panel.update = update::start(panel.settings.update_check);
         Front {
@@ -6342,10 +6366,15 @@ fn run(
             window: None,
         }
     });
-    let args = match &front {
+    let mut args = match &front {
         Some(f) => with_settings(args, &f.panel.settings),
         None => args,
     };
+    // Never let the console Disc speed setting override replay playback's Slippi fast disc speed
+    // unless `--disc-speed` was explicitly passed on the command line.
+    if interactive_replay && !args.given.disc_speed {
+        args.disc_speed = None;
+    }
     if let Some(f) = &front {
         sound::set_output(f.panel.settings.output());
         sound::set_volume(f.panel.settings.volume);
@@ -6372,7 +6401,7 @@ fn run(
     // Melee powers on from now, while the GPU starts and the window opens (an NKit image to
     // restore first powers on once it's restored).
     let early_boot = match (&front, &restore) {
-        (Some(f), None) => Some((
+        (Some(f), None) if args.front => Some((
             JoinOnDrop::new(boot(
                 power_on_args(&args, Some(&f.panel.settings)),
                 opened_disc.take(),
@@ -6498,6 +6527,14 @@ fn run(
         .join()
         .unwrap_or_else(|p| std::panic::resume_unwind(p));
     let initial_modified_disc = session.as_ref().is_some_and(|s| s.modified_disc);
+    let initial_replay = interactive_replay.then(|| {
+        args.replay.as_ref().map_or_else(String::new, |p| {
+            p.file_name().map_or_else(
+                || p.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            )
+        })
+    });
     let mut app = App {
         session,
         early_window,
@@ -6511,7 +6548,7 @@ fn run(
         meter: None,
         restoring: None,
         meter_drawn: Instant::now(),
-        replay: None,
+        replay: initial_replay,
         aside: None,
         front,
         last_image: None,
@@ -6610,12 +6647,12 @@ fn run(
             )
         }),
         scan,
-        mode: if args.front {
+        mode: if has_front {
             args.high_refresh
         } else {
             pacing::Mode::Off
         },
-        effective_mode: if args.front {
+        effective_mode: if has_front {
             args.high_refresh
         } else {
             pacing::Mode::Off
@@ -6686,7 +6723,7 @@ fn run(
             }
         }
     }
-    if app.front.is_some() {
+    if app.args.front {
         match (restore, early_boot) {
             (Some(r), _) => app.restore(r, Restored::PowerOn),
             (None, Some((booting, started))) => {
@@ -7194,5 +7231,36 @@ mod unit_tests {
 
         let guard = JoinOnDrop::new(std::thread::spawn(|| 42u32));
         assert_eq!(guard.take_handle().join().unwrap(), 42);
+    }
+
+    #[test]
+    fn interactive_replay_detects_direct_viewing_and_excludes_automated_modes() {
+        let parse = |xs: &[&str]| {
+            cli::parse_args_from(xs.iter().map(|s| (*s).to_owned()).collect()).expect("parse args")
+        };
+        assert!(is_interactive_replay(&parse(&["match.slp"])));
+        assert!(is_interactive_replay(&parse(&["--replay", "match.slpz"])));
+        assert!(!is_interactive_replay(&parse(&[])));
+        assert!(!is_interactive_replay(&parse(&[
+            "match.slp",
+            "--bench",
+            "60"
+        ])));
+        assert!(!is_interactive_replay(&parse(&[
+            "match.slp",
+            "--viewer-script",
+            "1:pause"
+        ])));
+        assert!(!is_interactive_replay(&parse(&[
+            "match.slp",
+            "--ticks",
+            "100"
+        ])));
+        assert!(!is_interactive_replay(&parse(&[
+            "match.slp",
+            "--shot",
+            "out.png"
+        ])));
+        assert!(!is_interactive_replay(&parse(&["match.slp", "--hidden"])));
     }
 }

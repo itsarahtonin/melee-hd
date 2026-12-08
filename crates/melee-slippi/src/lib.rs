@@ -11,6 +11,7 @@ pub mod metadata;
 pub mod playback;
 pub mod replay;
 pub mod slpz;
+pub mod stats;
 pub mod write;
 
 pub use playback::{Device, start};

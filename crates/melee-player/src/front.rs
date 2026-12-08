@@ -1398,12 +1398,14 @@ pub struct Confirm {
 }
 
 /// What the Recordings tab shows of the replay viewer, while a replay plays.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct ViewerView {
     pub paused: bool,
     pub speed: crate::viewer::Speed,
     /// Where the replay is (a seek's target while one runs).
     pub position: crate::viewer::Position,
+    /// Tier 1 match summary and stock-loss timeline for the active replay.
+    pub stats: Option<std::sync::Arc<melee_slippi::stats::MatchStats>>,
 }
 
 /// High-level display quality preset, mapping onto [`Settings::low_spec_on`] and
@@ -2055,7 +2057,7 @@ impl Panel {
                                 &self.settings.recordings_folder(),
                                 !self.settings.recordings.is_empty(),
                                 self.playing.as_deref(),
-                                self.viewer,
+                                self.viewer.as_ref(),
                                 self.busy,
                             ),
                             Tab::Advanced => self.show_advanced(ui),

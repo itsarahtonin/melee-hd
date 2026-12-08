@@ -612,6 +612,8 @@ pub struct Viewer {
     pub frame: i32,
     /// The bar shows until then while playing (always while paused).
     pub shown_until: Option<Instant>,
+    /// Tier 1 match summary and stock-loss timeline computed once from the replay.
+    pub stats: Option<std::sync::Arc<melee_slippi::stats::MatchStats>>,
 }
 
 /// Where a replay is: the ticks its session has run, the replay's frame it last read, the
@@ -649,6 +651,12 @@ impl Viewer {
         let first = *r.frames.keys().next()?;
         let clip_end = s.cli.as_ref().map(|p| p.comm.current.end_frame);
         let last = viewer_last(r, s.cli.is_some(), clip_end)?.max(first);
+        let live_growing = s.cli.is_some()
+            && r.raw_live
+            && !r.game_ended
+            && clip_end.is_none_or(|e| crate::comm::playable_latest(r).is_none_or(|p| p < e));
+        let stats = (!live_growing)
+            .then(|| std::sync::Arc::new(melee_slippi::stats::MatchStats::from_replay(r)));
         let mut v = Viewer {
             keyframes: Keyframes::new(KEYFRAME_TICKS, MAX_KEYFRAMES),
             ahead: None,
@@ -671,15 +679,13 @@ impl Viewer {
             first,
             last,
             clip_end,
-            live_growing: s.cli.is_some()
-                && r.raw_live
-                && !r.game_ended
-                && clip_end.is_none_or(|e| crate::comm::playable_latest(r).is_none_or(|p| p < e)),
+            live_growing,
             offset: 1 - i64::from(first),
             frame: first.saturating_sub(1),
             shown_until: None,
             finished: false,
             leave: LEAVE_QUITS,
+            stats,
         };
         // The interval the thinning would come to at the replay's end, from the start.
         v.keyframes = Keyframes::new(interval(v.end()), MAX_KEYFRAMES);
@@ -1274,6 +1280,19 @@ impl Viewer {
         } else {
             crate::text::Text::ViewerPlaying.get().to_owned()
         };
+        let markers = self
+            .stats
+            .as_ref()
+            .map(|st| {
+                st.stock_losses
+                    .iter()
+                    .map(|loss| StockMarker {
+                        fraction: p.frame_fraction(loss.frame),
+                        port: loss.victim_port,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         BarText {
             status,
             time: format!(
@@ -1283,6 +1302,7 @@ impl Viewer {
             ),
             progress: tick as f32 / p.end.max(1) as f32,
             meter,
+            markers,
         }
     }
 }
@@ -1298,6 +1318,18 @@ impl Position {
             frame: frame as i32,
             ..*self
         }
+    }
+
+    /// Converts a Slippi `frame` to the replay tick that shows it, clamped to `1..=self.end.max(1)`.
+    pub fn tick_of_frame(&self, frame: i32) -> u64 {
+        let offset = self.tick as i64 - i64::from(self.frame);
+        (i64::from(frame) + offset).clamp(1, self.end.max(1) as i64) as u64
+    }
+
+    /// Fractional position (`0.0..=1.0`) of a Slippi `frame` along the seek bar.
+    pub fn frame_fraction(&self, frame: i32) -> f32 {
+        let span = (i64::from(self.last) - i64::from(self.first) + 1).max(1) as f32;
+        ((i64::from(frame) - i64::from(self.first)) as f32 / span).clamp(0.0, 1.0)
     }
 }
 
@@ -1583,6 +1615,25 @@ fn buttons(p: &PadStatus) -> u16 {
     }
 }
 
+/// One stock-loss marker positioned along the seek bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StockMarker {
+    /// Fractional horizontal position (`0.0..=1.0`).
+    pub fraction: f32,
+    /// Victim port (`0..4`) for color coding.
+    pub port: u8,
+}
+
+/// Classic Melee port accent colors (P1 red, P2 blue, P3 yellow, P4 green).
+pub fn port_color(port: u8) -> egui::Color32 {
+    match port {
+        0 => egui::Color32::from_rgb(239, 83, 80),
+        1 => egui::Color32::from_rgb(66, 165, 245),
+        2 => egui::Color32::from_rgb(255, 202, 40),
+        _ => egui::Color32::from_rgb(102, 187, 106),
+    }
+}
+
 /// What the bar shows.
 pub struct BarText {
     pub status: String,
@@ -1592,6 +1643,8 @@ pub struct BarText {
     pub progress: f32,
     /// How far a seek has got, 0 to 1, once it's taken [`METER_AFTER`].
     pub meter: Option<f32>,
+    /// Stock-loss markers to paint along the seek bar.
+    pub markers: Vec<StockMarker>,
 }
 
 /// A seek still running after this shows a meter of how far it's got.
@@ -1634,13 +1687,28 @@ pub fn bar(
                                 },
                             );
                         });
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(width, 6.0), egui::Sense::hover());
+                        let (outer, _) =
+                            ui.allocate_exact_size(egui::vec2(width, 10.0), egui::Sense::hover());
+                        let rect = egui::Rect::from_min_max(
+                            egui::pos2(outer.left(), outer.top() + 2.0),
+                            egui::pos2(outer.right(), outer.bottom() - 2.0),
+                        );
                         let p = ui.painter();
                         p.rect_filled(rect, 3.0, egui::Color32::from_gray(70));
                         let mut done = rect;
                         done.set_width(rect.width() * text.progress.clamp(0.0, 1.0));
                         p.rect_filled(done, 3.0, egui::Color32::from_rgb(90, 160, 255));
+                        for m in &text.markers {
+                            let x = rect.left() + rect.width() * m.fraction.clamp(0.0, 1.0);
+                            p.rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(x - 1.25, outer.top()),
+                                    egui::pos2(x + 1.25, outer.bottom()),
+                                ),
+                                1.0,
+                                port_color(m.port),
+                            );
+                        }
                         if let Some(m) = text.meter {
                             // A long seek's meter, under the line of how far through.
                             let (rect, _) = ui
@@ -2376,5 +2444,26 @@ mod tests {
             dev.frame(201),
             melee_sim::game::playback::Frame::terminate()
         );
+    }
+
+    #[test]
+    fn position_maps_frames_to_ticks_and_seek_bar_fractions() {
+        let p = Position {
+            tick: 1,
+            frame: -123,
+            end: 625,
+            first: -123,
+            last: 500,
+        };
+        assert_eq!(p.tick_of_frame(-123), 1);
+        assert_eq!(p.tick_of_frame(0), 124);
+        assert_eq!(p.tick_of_frame(500), 624);
+        assert_eq!(p.tick_of_frame(-500), 1);
+        assert_eq!(p.tick_of_frame(9999), 625);
+
+        assert!((p.frame_fraction(-123) - 0.0).abs() < 1e-6);
+        let mid = p.frame_fraction(188);
+        assert!(mid > 0.49 && mid < 0.51, "mid={mid}");
+        assert!((p.frame_fraction(501) - 1.0).abs() < 1e-6);
     }
 }

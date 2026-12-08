@@ -522,12 +522,162 @@ fn viewer_controls(
     ui.horizontal(|ui| {
         ui.spacing_mut().slider_width = (ui.available_width() - 190.0).max(120.0);
         let slider = egui::Slider::new(&mut tick, 1..=p.end.max(1)).show_value(false);
-        if ui.add(slider).changed() {
+        let resp = ui.add(slider);
+        if resp.changed() {
             out = Some(Control::SeekTo(tick));
+        }
+        if let Some(stats) = &v.stats {
+            let track = resp.rect;
+            let painter = ui.painter();
+            for loss in &stats.stock_losses {
+                let x = track.left() + track.width() * p.frame_fraction(loss.frame);
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(x - 1.0, track.bottom() - 4.0),
+                        egui::pos2(x + 1.0, track.bottom() + 1.0),
+                    ),
+                    0.5,
+                    crate::viewer::port_color(loss.victim_port),
+                );
+            }
         }
         ui.label(time_text(&p.at_tick(tick)));
     });
+    if let Some(stats) = &v.stats
+        && let Some(seek) = match_stats_card(ui, stats, &p)
+    {
+        out = Some(seek);
+    }
     out
+}
+
+/// Compact Tier 1 match summary and clickable stock-loss timeline shown inside the Replays tab
+/// while a replay is active. Clicking any stock loss seeks 3 seconds before that KO.
+fn match_stats_card(
+    ui: &mut egui::Ui,
+    stats: &melee_slippi::stats::MatchStats,
+    pos: &crate::viewer::Position,
+) -> Option<crate::viewer::Control> {
+    let mut seek = None;
+    ui.add_space(6.0);
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(stage(stats.stage_kind));
+                ui.weak("·");
+                ui.label(stats.duration_text());
+                ui.weak("·");
+                ui.label(stats.end_method.label(stats.lras_initiator));
+                ui.weak("·");
+                ui.weak(&stats.rules_label);
+            });
+            if !stats.players.is_empty() {
+                ui.add_space(6.0);
+                egui::Grid::new("match-stats-players")
+                    .num_columns(7)
+                    .spacing([14.0, 4.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for h in [
+                            "Player",
+                            "Stocks",
+                            "Damage",
+                            "K / D / SD",
+                            "Avg KO %",
+                            "L-Cancel",
+                            "IPM",
+                        ] {
+                            ui.strong(h);
+                        }
+                        ui.end_row();
+                        for ps in &stats.players {
+                            let color = crate::viewer::port_color(ps.port);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("P{}", ps.port + 1))
+                                        .color(color)
+                                        .strong(),
+                                );
+                                let mut name = character(ps.character_kind);
+                                if !ps.display_name.is_empty() {
+                                    name.push_str(&format!(" ({})", ps.display_name));
+                                } else if let Some(lvl) = ps.cpu_level {
+                                    name.push_str(&format!(" (CPU {lvl})"));
+                                }
+                                ui.label(name);
+                            });
+                            let stocks_text = if ps.end_stocks > 0 {
+                                format!("{} ({:.0}%)", ps.end_stocks, ps.end_percent)
+                            } else {
+                                "0".to_owned()
+                            };
+                            ui.label(stocks_text);
+                            ui.label(format!("{:.0}%", ps.damage_dealt));
+                            ui.label(format!(
+                                "{} / {} / {}",
+                                ps.kills, ps.deaths, ps.self_destructs
+                            ));
+                            ui.label(
+                                ps.avg_death_percent
+                                    .map_or_else(|| "—".to_owned(), |d| format!("{d:.0}%")),
+                            );
+                            let lc_total = ps.l_cancel_success + ps.l_cancel_fail;
+                            let lc_text = match ps.l_cancel_rate() {
+                                Some(rate) => {
+                                    format!("{rate:.0}% ({}/{lc_total})", ps.l_cancel_success)
+                                }
+                                None => "—".to_owned(),
+                            };
+                            ui.label(lc_text);
+                            ui.label(format!("{:.0}", ps.inputs_per_minute));
+                            ui.end_row();
+                        }
+                    });
+            }
+            if !stats.stock_losses.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak("Stocks (jump 3 s before KO):");
+                    for loss in &stats.stock_losses {
+                        let elapsed =
+                            (i64::from(loss.frame) - i64::from(stats.first_frame)).max(0) / 60;
+                        let ts = format!("{}:{:02}", elapsed / 60, elapsed % 60);
+                        let tag = if loss.self_destruct {
+                            format!("{ts} P{} SD {:.0}%", loss.victim_port + 1, loss.percent)
+                        } else {
+                            format!("{ts} P{} {:.0}%", loss.victim_port + 1, loss.percent)
+                        };
+                        let color = crate::viewer::port_color(loss.victim_port);
+                        let btn = egui::Button::new(egui::RichText::new(tag).small())
+                            .stroke(egui::Stroke::new(1.0, color));
+                        let hover = match loss.killer_port {
+                            Some(k) => format!(
+                                "P{} KO'd by P{} at {:.0}% (frame {}; click to seek 3 s earlier)",
+                                loss.victim_port + 1,
+                                k + 1,
+                                loss.percent,
+                                loss.frame
+                            ),
+                            None => format!(
+                                "P{} self-destruct at {:.0}% (frame {}; click to seek 3 s earlier)",
+                                loss.victim_port + 1,
+                                loss.percent,
+                                loss.frame
+                            ),
+                        };
+                        if ui.add(btn).on_hover_text(hover).clicked() {
+                            const LEAD_IN_FRAMES: i32 = 180;
+                            let target_frame = loss.frame.saturating_sub(LEAD_IN_FRAMES);
+                            seek = Some(crate::viewer::Control::SeekTo(
+                                pos.tick_of_frame(target_frame),
+                            ));
+                        }
+                    }
+                });
+            }
+        });
+    seek
 }
 
 fn is_replay(path: &Path) -> bool {
@@ -1576,7 +1726,7 @@ impl Recordings {
         folder: &Path,
         custom: bool,
         playing: Option<&str>,
-        viewer: Option<crate::front::ViewerView>,
+        viewer: Option<&crate::front::ViewerView>,
         busy: bool,
     ) -> Option<Action> {
         let mut action = None;
@@ -1593,7 +1743,7 @@ impl Recordings {
                 }
             });
             if let Some(v) = viewer
-                && let Some(c) = viewer_controls(ui, &v)
+                && let Some(c) = viewer_controls(ui, v)
             {
                 action = Some(Action::Viewer(c));
             }

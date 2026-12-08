@@ -3162,6 +3162,7 @@ mod tests {
                 time: "0:10 (frame 477) / 2:00".into(),
                 progress: 0.25,
                 meter: None,
+                markers: Vec::new(),
             };
             // Warm up two frames at each scale so egui settles the anchored Area size.
             let _ = crate::viewer::bar(&mut painter, &gpu, &bar_text, &view, w, h, 1.0);
