@@ -1451,36 +1451,31 @@ fn clamp_surface_size(gpu: &Gpu, width: u32, height: u32) -> (u32, u32) {
     (width.clamp(1, max_dim), height.clamp(1, max_dim))
 }
 
-/// Outcome of configuring a swapchain surface under a wgpu validation error scope.
+/// Outcome of configuring a swapchain surface under wgpu validation and out-of-memory error
+/// scopes.
+#[derive(Debug, PartialEq, Eq)]
 enum SurfaceConfigure {
     Configured,
     /// Transient `GpuWaitTimeout` while the GPU was busy compiling or drawing; retry on next redraw.
     Timeout,
-    /// Hard validation error or device loss during surface configuration.
+    /// Hard validation, out-of-memory, or device-loss error during surface configuration.
     Failed(String),
 }
 
-/// Configures `surface` on `gpu` under the watchdog and a validation error scope, returning a
-/// structured outcome so initial window creation can fall back to DX12 on hard Vulkan surface
-/// configuration errors while runtime reconfigures still defer transient timeouts.
-fn try_configure_surface(
-    gpu: &Gpu,
-    surface: &wgpu::Surface<'_>,
-    config: &wgpu::SurfaceConfiguration,
+/// Classifies the outcome of `surface.configure` from its `Validation` and `OutOfMemory` error
+/// scopes and the device-lost flag.
+fn classify_surface_configure(
+    val_err: Option<wgpu::Error>,
+    oom_err: Option<wgpu::Error>,
+    device_lost: bool,
 ) -> SurfaceConfigure {
-    let _scope_lock = melee_gpu::preset::lock_error_scope();
-    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    {
-        let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::SurfaceConfigure);
-        surface.configure(&gpu.device, config);
-    }
-    let Some(err) = pollster::block_on(scope.pop()) else {
-        if gpu.lost.lost() {
+    let Some(err) = oom_err.or(val_err) else {
+        if device_lost {
             return SurfaceConfigure::Failed("device lost during surface configuration".to_owned());
         }
         return SurfaceConfigure::Configured;
     };
-    if gpu.lost.lost() {
+    if device_lost {
         return SurfaceConfigure::Failed(format!(
             "device lost during surface configuration: {err}"
         ));
@@ -1493,6 +1488,50 @@ fn try_configure_surface(
         return SurfaceConfigure::Timeout;
     }
     SurfaceConfigure::Failed(err.to_string())
+}
+
+/// Configures `surface` on `gpu` under the watchdog and both `Validation` and `OutOfMemory` error
+/// scopes, returning a structured outcome so initial window creation can fall back to DX12 on hard
+/// Vulkan surface configuration or swapchain allocation errors while runtime reconfigures still
+/// defer transient timeouts.
+fn try_configure_surface(
+    gpu: &Gpu,
+    surface: &wgpu::Surface<'_>,
+    config: &wgpu::SurfaceConfiguration,
+) -> SurfaceConfigure {
+    let _scope_lock = melee_gpu::preset::lock_error_scope();
+    let val_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let oom_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    {
+        let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::SurfaceConfigure);
+        surface.configure(&gpu.device, config);
+    }
+    // Pop in LIFO order: inner (`OutOfMemory`) first, outer (`Validation`) second.
+    let oom_err = pollster::block_on(oom_scope.pop());
+    let val_err = pollster::block_on(val_scope.pop());
+    classify_surface_configure(val_err, oom_err, gpu.lost.lost())
+}
+
+/// Retries a pending swapchain configuration before `surface.get_current_texture()`.
+///
+/// `reconfigure` returns `true` once `surface.configure` succeeded and `false` if configuration is
+/// still pending (for example, after a repeated transient `GpuWaitTimeout`). Returns `false`
+/// whenever `reconfigure_needed` remains `true` or the window has zero area, so callers skip
+/// `surface.get_current_texture()` cleanly instead of panicking on an unconfigured surface.
+fn ensure_surface_configured(
+    reconfigure_needed: &mut bool,
+    size: (u32, u32),
+    reconfigure: impl FnOnce(u32, u32) -> bool,
+) -> bool {
+    if !*reconfigure_needed {
+        return true;
+    }
+    if size.0 == 0 || size.1 == 0 {
+        return false;
+    }
+    let configured = reconfigure(size.0, size.1);
+    *reconfigure_needed = !configured;
+    configured
 }
 
 /// Configures `surface` on `gpu` under the watchdog and a validation error scope, returning
@@ -1777,22 +1816,32 @@ impl Shown {
 
     /// Reconfigures the swap chain under the GPU watchdog, skipped once the device is lost.
     /// Captures transient `GpuWaitTimeout` validation errors while the GPU is busy compiling
-    /// pipelines or drawing ahead and retries on the next redraw instead of aborting.
-    fn configure(&mut self, gpu: &Gpu) {
+    /// pipelines or drawing ahead and retries on the next redraw instead of aborting. Returns
+    /// `true` once the surface is configured and ready for `get_current_texture()`, or `false` if
+    /// configuration is still pending.
+    fn configure(&mut self, gpu: &Gpu) -> bool {
         if gpu.lost.lost() {
-            return;
+            self.reconfigure_needed = true;
+            return false;
         }
         let Some(surface) = &self.surface else {
-            return;
+            self.reconfigure_needed = true;
+            return false;
         };
         if !configure_surface(gpu, surface, &self.config) {
             self.reconfigure_needed = true;
             self.window.request_redraw();
-            return;
+            return false;
         }
+        if gpu.lost.lost() {
+            self.reconfigure_needed = true;
+            return false;
+        }
+        self.reconfigure_needed = false;
         self.reflex
             .configure(self.requested_reflex, self.surface.as_ref(), true);
         REFLEX_STATUS.store(self.reflex.status().code(), Ordering::Relaxed);
+        true
     }
 
     fn record_surface_retry(&mut self, why: &str) {
@@ -1901,14 +1950,21 @@ impl Shown {
         self.surface_retry_at = None;
         if self.reconfigure_needed {
             let size = self.window.inner_size();
-            if size.width == 0 || size.height == 0 {
+            let mut pending = true;
+            let configured = ensure_surface_configured(
+                &mut pending,
+                (size.width, size.height),
+                |width, height| {
+                    let (w, h) = clamp_surface_size(gpu, width, height);
+                    self.config.width = w;
+                    self.config.height = h;
+                    self.configure(gpu)
+                },
+            );
+            self.reconfigure_needed = pending;
+            if !configured {
                 return None;
             }
-            let (w, h) = clamp_surface_size(gpu, size.width, size.height);
-            self.config.width = w;
-            self.config.height = h;
-            self.reconfigure_needed = false;
-            self.configure(gpu);
         }
         let surface = self.surface.as_ref()?;
         let tex = {
@@ -1946,8 +2002,7 @@ impl Shown {
                 let (w, h) = clamp_surface_size(gpu, size.width, size.height);
                 self.config.width = w;
                 self.config.height = h;
-                self.reconfigure_needed = false;
-                self.configure(gpu);
+                let _ = self.configure(gpu);
                 // Request a fresh redraw so paused/idle windows never stay blank after dropping
                 // the outdated acquire.
                 self.window.request_redraw();
@@ -1976,7 +2031,19 @@ impl Shown {
     pub fn set_reflex(&mut self, mode: crate::reflex::ReflexMode) {
         self.requested_reflex = mode;
         self.reflex.configure(mode, self.surface.as_ref(), false);
-        REFLEX_STATUS.store(self.reflex.status().code(), Ordering::Relaxed);
+        let status = self.reflex.status();
+        REFLEX_STATUS.store(status.code(), Ordering::Relaxed);
+        if let crate::reflex::ReflexStatus::DisableFailed(kind) = status {
+            if let Some(label) = kind.label() {
+                eprintln!(
+                    "NVIDIA Reflex: driver rejected disabling sleep mode ({label}); stopped sleep and markers"
+                );
+            } else {
+                eprintln!(
+                    "NVIDIA Reflex: driver rejected disabling sleep mode; stopped sleep and markers"
+                );
+            }
+        }
     }
 
     /// Runs the NVIDIA Reflex pre-simulation sleep (`vkLatencySleepNV` / `NvAPI_D3D_Sleep`).
@@ -2059,8 +2126,7 @@ impl Shown {
         }
         self.config.width = w;
         self.config.height = h;
-        self.reconfigure_needed = false;
-        self.configure(gpu);
+        let _ = self.configure(gpu);
     }
 
     /// The swap chain's format.
@@ -3629,5 +3695,146 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn oom_initial_configure_error_triggers_dx12_fallback() {
+        let oom = wgpu::Error::OutOfMemory {
+            source: Box::new(std::io::Error::other("swapchain allocation out of memory")),
+        };
+        let outcome = classify_surface_configure(None, Some(oom), false);
+        assert!(
+            matches!(
+                &outcome,
+                SurfaceConfigure::Failed(msg) if msg.to_ascii_lowercase().contains("out of memory")
+            ),
+            "OutOfMemory error must classify as hard Failed, got {outcome:?}"
+        );
+
+        let fallback = open_with_dx12_fallback(
+            true,
+            || initial_configure_result(outcome, "Mock, Vulkan").map(|_| "vulkan"),
+            || Ok("dx12"),
+        );
+        assert_eq!(fallback, Ok(("dx12", true)));
+
+        // Even if a transient validation timeout were simultaneously present, OutOfMemory wins.
+        let timeout_val = wgpu::Error::Validation {
+            source: Box::new(std::io::Error::other("timeout")),
+            description: "Failed to wait for GPU to come idle".to_owned(),
+        };
+        let oom2 = wgpu::Error::OutOfMemory {
+            source: Box::new(std::io::Error::other("swapchain OOM")),
+        };
+        let combined = classify_surface_configure(Some(timeout_val), Some(oom2), false);
+        assert!(matches!(combined, SurfaceConfigure::Failed(_)));
+
+        // Explicit `WGPU_BACKEND` (`can_fallback = false`) surfaces the OOM error without fallback.
+        let strict = open_with_dx12_fallback(
+            false,
+            || initial_configure_result(combined, "Mock, Vulkan").map(|_| "vulkan"),
+            || Ok("dx12"),
+        );
+        assert!(strict.is_err());
+    }
+
+    #[test]
+    fn repeated_configure_timeout_keeps_reconfigure_needed_and_skips_acquire() {
+        // Initial configure timed out: `initial_configure_result` succeeds with `configured=false`,
+        // leaving `reconfigure_needed = true`.
+        let configured = initial_configure_result(SurfaceConfigure::Timeout, "Mock, Vulkan")
+            .expect("timeout ok");
+        assert!(!configured);
+        let mut reconfigure_needed = !configured;
+        assert!(reconfigure_needed);
+
+        let mut configure_calls = 0usize;
+        let mut acquire_calls = 0usize;
+        let step_acquire = |reconfigure_needed: &mut bool,
+                            configure_calls: &mut usize,
+                            acquire_calls: &mut usize,
+                            size: (u32, u32),
+                            configure_outcome: SurfaceConfigure| {
+            let ready = ensure_surface_configured(reconfigure_needed, size, |_, _| {
+                *configure_calls += 1;
+                matches!(configure_outcome, SurfaceConfigure::Configured)
+            });
+            if !ready {
+                return None;
+            }
+            *acquire_calls += 1;
+            Some("frame")
+        };
+
+        // Retry 1 times out again: `reconfigure_needed` stays true and `get_current_texture` is
+        // never called on the never-configured surface.
+        assert_eq!(
+            step_acquire(
+                &mut reconfigure_needed,
+                &mut configure_calls,
+                &mut acquire_calls,
+                (1280, 720),
+                SurfaceConfigure::Timeout,
+            ),
+            None
+        );
+        assert!(reconfigure_needed);
+        assert_eq!((configure_calls, acquire_calls), (1, 0));
+
+        // Minimized window `(0, 0)` skips both configure and acquire cleanly.
+        assert_eq!(
+            step_acquire(
+                &mut reconfigure_needed,
+                &mut configure_calls,
+                &mut acquire_calls,
+                (0, 0),
+                SurfaceConfigure::Configured,
+            ),
+            None
+        );
+        assert!(reconfigure_needed);
+        assert_eq!((configure_calls, acquire_calls), (1, 0));
+
+        // Retry 2 times out again: still keeps `reconfigure_needed` and skips acquire.
+        assert_eq!(
+            step_acquire(
+                &mut reconfigure_needed,
+                &mut configure_calls,
+                &mut acquire_calls,
+                (1280, 720),
+                SurfaceConfigure::Timeout,
+            ),
+            None
+        );
+        assert!(reconfigure_needed);
+        assert_eq!((configure_calls, acquire_calls), (2, 0));
+
+        // Retry 3 succeeds: clears `reconfigure_needed` and proceeds to acquire.
+        assert_eq!(
+            step_acquire(
+                &mut reconfigure_needed,
+                &mut configure_calls,
+                &mut acquire_calls,
+                (1280, 720),
+                SurfaceConfigure::Configured,
+            ),
+            Some("frame")
+        );
+        assert!(!reconfigure_needed);
+        assert_eq!((configure_calls, acquire_calls), (3, 1));
+
+        // Subsequent frame acquires directly without reconfiguring.
+        assert_eq!(
+            step_acquire(
+                &mut reconfigure_needed,
+                &mut configure_calls,
+                &mut acquire_calls,
+                (1280, 720),
+                SurfaceConfigure::Timeout,
+            ),
+            Some("frame")
+        );
+        assert!(!reconfigure_needed);
+        assert_eq!((configure_calls, acquire_calls), (3, 2));
     }
 }

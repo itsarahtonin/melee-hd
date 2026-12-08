@@ -753,7 +753,9 @@ pub fn parse_disc_speed(v: &str) -> Option<DiscSpeed> {
 }
 
 /// Builds the localized Settings tooltip for NVIDIA Reflex, showing `Active ({backend})` ONLY
-/// when the driver actually accepted low-latency sleep mode (`ReflexStatus::Active`).
+/// when the driver actually accepted low-latency sleep mode (`ReflexStatus::Active`), and noting
+/// when the driver rejected disabling Reflex after it had been enabled
+/// (`ReflexStatus::DisableFailed`).
 pub(crate) fn reflex_help_text(status: crate::reflex::ReflexStatus, mode: ReflexMode) -> String {
     match (status, mode) {
         (crate::reflex::ReflexStatus::Active(kind), m) if m.enabled() => match kind.label() {
@@ -766,6 +768,16 @@ pub(crate) fn reflex_help_text(status: crate::reflex::ReflexStatus, mode: Reflex
                 "{} {}",
                 Text::ReflexHelp.get(),
                 Text::ReflexUnavailable.get()
+            ),
+        },
+        (crate::reflex::ReflexStatus::DisableFailed(kind), ReflexMode::Off) => match kind.label() {
+            Some(backend) => format!(
+                "{} Driver rejected disabling Reflex sleep mode ({backend}); melee-hd stopped calling sleep and markers.",
+                Text::ReflexHelp.get(),
+            ),
+            None => format!(
+                "{} Driver rejected disabling Reflex sleep mode; melee-hd stopped calling sleep and markers.",
+                Text::ReflexHelp.get(),
             ),
         },
         (crate::reflex::ReflexStatus::Unavailable, _) => format!(

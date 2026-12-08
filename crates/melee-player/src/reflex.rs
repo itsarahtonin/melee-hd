@@ -106,7 +106,8 @@ impl BackendKind {
 
 /// Verified NVIDIA Reflex runtime status published atomically for the Settings tooltip
 /// (`present::reflex_status`). Reports [`ReflexStatus::Active`] ONLY after the driver accepts
-/// enabling low-latency sleep mode (`set_sleep_mode` returns success).
+/// enabling low-latency sleep mode (`set_sleep_mode` returns success), and reports
+/// [`ReflexStatus::DisableFailed`] if switching back to `Off` is rejected by the driver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReflexStatus {
     /// No window has initialized yet.
@@ -117,6 +118,10 @@ pub enum ReflexStatus {
     Ready,
     /// Reflex sleep mode was accepted by the driver on this backend.
     Active(BackendKind),
+    /// Disabling Reflex sleep mode was rejected by the driver after it had been enabled;
+    /// `melee-hd` immediately stopped calling sleep and markers, but the driver did not confirm
+    /// disabling low-latency mode.
+    DisableFailed(BackendKind),
 }
 
 impl ReflexStatus {
@@ -129,6 +134,9 @@ impl ReflexStatus {
             ReflexStatus::Active(BackendKind::VulkanLowLatency2) => 3,
             ReflexStatus::Active(BackendKind::Dx12NvApi) => 4,
             ReflexStatus::Active(BackendKind::Unsupported) => 1,
+            ReflexStatus::DisableFailed(BackendKind::VulkanLowLatency2) => 5,
+            ReflexStatus::DisableFailed(BackendKind::Dx12NvApi) => 6,
+            ReflexStatus::DisableFailed(BackendKind::Unsupported) => 1,
         }
     }
 
@@ -139,6 +147,8 @@ impl ReflexStatus {
             2 => ReflexStatus::Ready,
             3 => ReflexStatus::Active(BackendKind::VulkanLowLatency2),
             4 => ReflexStatus::Active(BackendKind::Dx12NvApi),
+            5 => ReflexStatus::DisableFailed(BackendKind::VulkanLowLatency2),
+            6 => ReflexStatus::DisableFailed(BackendKind::Dx12NvApi),
             _ => ReflexStatus::Uninitialized,
         }
     }
@@ -508,6 +518,10 @@ mod dx12_nvapi {
             }
         }
 
+        pub fn is_enabled(&self) -> bool {
+            self.configured_mode.is_some_and(ReflexMode::enabled)
+        }
+
         pub fn configure(
             &mut self,
             mode: ReflexMode,
@@ -583,31 +597,61 @@ mod dx12_nvapi {
 #[cfg(test)]
 struct MockBackend {
     accept_sleep_mode: bool,
+    accept_disable: std::sync::Arc<std::sync::atomic::AtomicBool>,
     configured_mode: Option<ReflexMode>,
-    sleep_calls: usize,
+    sleep_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    marker_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[cfg(test)]
 impl MockBackend {
-    fn configure(&mut self, mode: ReflexMode, _force: bool, _minimum_interval_us: u32) -> bool {
-        if !mode.enabled() {
-            self.configured_mode = Some(mode);
-            return true;
-        }
-        if self.accept_sleep_mode {
-            self.configured_mode = Some(mode);
-            true
-        } else {
-            false
+    fn new(accept_sleep_mode: bool) -> Self {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        Self {
+            accept_sleep_mode,
+            accept_disable: Arc::new(AtomicBool::new(true)),
+            configured_mode: None,
+            sleep_calls: Arc::new(AtomicUsize::new(0)),
+            marker_calls: Arc::new(AtomicUsize::new(0)),
         }
     }
 
+    fn is_enabled(&self) -> bool {
+        self.configured_mode.is_some_and(ReflexMode::enabled)
+    }
+
+    fn configure(&mut self, mode: ReflexMode, force: bool, _minimum_interval_us: u32) -> bool {
+        use std::sync::atomic::Ordering;
+        if !force && self.configured_mode == Some(mode) {
+            return true;
+        }
+        let ok = if mode.enabled() {
+            self.accept_sleep_mode
+        } else {
+            self.accept_disable.load(Ordering::SeqCst)
+        };
+        if ok {
+            self.configured_mode = Some(mode);
+        }
+        ok
+    }
+
     fn sleep(&mut self, mode: ReflexMode) -> bool {
+        use std::sync::atomic::Ordering;
         if !mode.enabled() || self.configured_mode != Some(mode) {
             return false;
         }
-        self.sleep_calls += 1;
+        self.sleep_calls.fetch_add(1, Ordering::SeqCst);
         true
+    }
+
+    fn marker(&self, mode: ReflexMode, frame_id: u64, _marker: Marker) {
+        use std::sync::atomic::Ordering;
+        if !mode.enabled() || frame_id == 0 {
+            return;
+        }
+        self.marker_calls.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -637,6 +681,9 @@ pub struct Reflex {
     mode: ReflexMode,
     /// True only when the backend accepted the currently requested enabled mode (`On` or `Boost`).
     configured_active: bool,
+    /// True when the user switched to `Off` after the driver had accepted an enabled mode, and
+    /// `set_sleep_mode(false)` failed.
+    disable_failed: bool,
     next_frame_id: u64,
 }
 
@@ -661,6 +708,7 @@ impl Reflex {
             backend,
             mode: initial_mode,
             configured_active: false,
+            disable_failed: false,
             next_frame_id: 0,
         };
         if initial_mode.enabled() {
@@ -676,6 +724,7 @@ impl Reflex {
             backend: Backend::Unsupported,
             mode: initial_mode,
             configured_active: false,
+            disable_failed: false,
             next_frame_id: 0,
         }
     }
@@ -693,6 +742,7 @@ impl Reflex {
             },
             mode: initial_mode,
             configured_active: false,
+            disable_failed: false,
             next_frame_id: 0,
         };
         if initial_mode.enabled() {
@@ -757,13 +807,18 @@ impl Reflex {
     }
 
     /// Verified status for Settings and diagnostics: reports [`ReflexStatus::Active`] ONLY after
-    /// the driver accepts enabling sleep mode (`set_sleep_mode` returned success).
+    /// the driver accepts enabling sleep mode (`set_sleep_mode` returned success), and reports
+    /// [`ReflexStatus::DisableFailed`] when switching back to `Off` was rejected by the driver.
     pub fn status(&self) -> ReflexStatus {
         if matches!(self.backend, Backend::Unsupported) {
             return ReflexStatus::Unavailable;
         }
         if !self.mode.enabled() {
-            return ReflexStatus::Ready;
+            return if self.disable_failed {
+                ReflexStatus::DisableFailed(self.backend())
+            } else {
+                ReflexStatus::Ready
+            };
         }
         if self.configured_active {
             ReflexStatus::Active(self.backend())
@@ -811,21 +866,41 @@ impl Reflex {
     ) -> bool {
         self.mode = mode;
         if !mode.enabled() {
+            // Stop issuing sleep and marker calls immediately when `Off` is requested, even if the
+            // driver rejects disabling low-latency mode.
             self.configured_active = false;
             return match &mut self.backend {
                 #[cfg(windows)]
-                Backend::PendingDx12(_) => false,
+                Backend::PendingDx12(_) => {
+                    self.disable_failed = false;
+                    false
+                }
                 #[cfg(windows)]
-                Backend::Dx12(dx) => dx.configure(mode, swapchain_changed, minimum_interval_us),
+                Backend::Dx12(dx) => {
+                    let was_enabled = dx.is_enabled();
+                    let ok = dx.configure(mode, swapchain_changed, minimum_interval_us);
+                    self.disable_failed = !ok && (was_enabled || self.disable_failed);
+                    ok
+                }
                 #[cfg(test)]
-                Backend::PendingMock { .. } => false,
+                Backend::PendingMock { .. } => {
+                    self.disable_failed = false;
+                    false
+                }
                 #[cfg(test)]
                 Backend::Mock { mock, .. } => {
-                    mock.configure(mode, swapchain_changed, minimum_interval_us)
+                    let was_enabled = mock.is_enabled();
+                    let ok = mock.configure(mode, swapchain_changed, minimum_interval_us);
+                    self.disable_failed = !ok && (was_enabled || self.disable_failed);
+                    ok
                 }
-                Backend::Unsupported => false,
+                Backend::Unsupported => {
+                    self.disable_failed = false;
+                    false
+                }
             };
         }
+        self.disable_failed = false;
         self.ensure_initialized();
         let ok = match &mut self.backend {
             #[cfg(windows)]
@@ -881,7 +956,7 @@ impl Reflex {
             #[cfg(windows)]
             Backend::Dx12(dx) => dx.marker(self.mode, frame_id, marker),
             #[cfg(test)]
-            Backend::Mock { .. } => {}
+            Backend::Mock { mock, .. } => mock.marker(self.mode, frame_id, marker),
             #[cfg(windows)]
             Backend::PendingDx12(_) => {}
             #[cfg(test)]
@@ -1044,11 +1119,17 @@ mod tests {
             ReflexStatus::Ready,
             ReflexStatus::Active(BackendKind::VulkanLowLatency2),
             ReflexStatus::Active(BackendKind::Dx12NvApi),
+            ReflexStatus::DisableFailed(BackendKind::VulkanLowLatency2),
+            ReflexStatus::DisableFailed(BackendKind::Dx12NvApi),
         ] {
             assert_eq!(ReflexStatus::from_code(status.code()), status);
         }
         assert_eq!(
             ReflexStatus::from_code(ReflexStatus::Active(BackendKind::Unsupported).code()),
+            ReflexStatus::Unavailable
+        );
+        assert_eq!(
+            ReflexStatus::from_code(ReflexStatus::DisableFailed(BackendKind::Unsupported).code()),
             ReflexStatus::Unavailable
         );
         assert_eq!(BackendKind::VulkanLowLatency2.label(), Some("Vulkan"));
@@ -1067,11 +1148,7 @@ mod tests {
             BackendKind::Dx12NvApi,
             move || {
                 init_cb.fetch_add(1, Ordering::SeqCst);
-                Some(MockBackend {
-                    accept_sleep_mode: true,
-                    configured_mode: None,
-                    sleep_calls: 0,
-                })
+                Some(MockBackend::new(true))
             },
             ReflexMode::Off,
         );
@@ -1125,11 +1202,7 @@ mod tests {
             BackendKind::Dx12NvApi,
             move || {
                 init_cb.fetch_add(1, Ordering::SeqCst);
-                Some(MockBackend {
-                    accept_sleep_mode: false,
-                    configured_mode: None,
-                    sleep_calls: 0,
-                })
+                Some(MockBackend::new(false))
             },
             ReflexMode::Off,
         );
@@ -1161,6 +1234,93 @@ mod tests {
         assert!(!missing.supported());
         assert!(!missing.active());
         assert_eq!(missing.status(), ReflexStatus::Unavailable);
+    }
+
+    #[test]
+    fn boost_followed_by_rejected_off_reports_disable_failed_and_skips_sleep_markers() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let accept_disable = Arc::new(AtomicBool::new(false));
+        let sleep_calls = Arc::new(AtomicUsize::new(0));
+        let marker_calls = Arc::new(AtomicUsize::new(0));
+        let accept_disable_cb = Arc::clone(&accept_disable);
+        let sleep_cb = Arc::clone(&sleep_calls);
+        let marker_cb = Arc::clone(&marker_calls);
+
+        let mut reflex = Reflex::with_lazy_mock(
+            BackendKind::Dx12NvApi,
+            move || {
+                Some(MockBackend {
+                    accept_sleep_mode: true,
+                    accept_disable: accept_disable_cb,
+                    configured_mode: None,
+                    sleep_calls: sleep_cb,
+                    marker_calls: marker_cb,
+                })
+            },
+            ReflexMode::Off,
+        );
+
+        // Enable Boost: driver accepts, sleep and markers run normally.
+        reflex.configure(ReflexMode::Boost, None, false);
+        assert!(reflex.active());
+        assert_eq!(
+            reflex.status(),
+            ReflexStatus::Active(BackendKind::Dx12NvApi)
+        );
+        assert!(reflex.sleep(None));
+        let fid = reflex.begin_frame();
+        reflex.marker(None, fid, Marker::SimulationStart);
+        assert_eq!(sleep_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(marker_calls.load(Ordering::SeqCst), 1);
+
+        // Switch to Off while the driver rejects disabling low-latency mode:
+        // melee-hd must stop calling sleep and markers immediately AND publish `DisableFailed`
+        // (never claiming clean `Ready`).
+        reflex.configure(ReflexMode::Off, None, false);
+        assert!(!reflex.active());
+        assert_eq!(
+            reflex.status(),
+            ReflexStatus::DisableFailed(BackendKind::Dx12NvApi),
+            "rejected Off after Boost must report DisableFailed, not Ready"
+        );
+        assert_eq!(
+            ReflexStatus::from_code(reflex.status().code()),
+            ReflexStatus::DisableFailed(BackendKind::Dx12NvApi)
+        );
+        assert!(!reflex.sleep(None));
+        let fid2 = reflex.begin_frame();
+        reflex.marker(None, fid2, Marker::SimulationStart);
+        reflex.marker(None, fid2, Marker::PresentStart);
+        assert_eq!(
+            sleep_calls.load(Ordering::SeqCst),
+            1,
+            "sleep must not be called after switching to Off"
+        );
+        assert_eq!(
+            marker_calls.load(Ordering::SeqCst),
+            1,
+            "markers must not be emitted after switching to Off"
+        );
+
+        // Settings tooltip must distinguish failed disable from clean `Ready`.
+        let help = crate::front::reflex_help_text(reflex.status(), ReflexMode::Off);
+        assert_ne!(help, Text::ReflexHelp.get());
+        assert!(
+            help.contains("rejected disabling") && help.contains("DirectX 12"),
+            "Settings tooltip must surface rejected disable clearly: {help}"
+        );
+
+        // Once the driver accepts a later Off reconfigure (e.g. swapchain reconfigure), status
+        // recovers cleanly to `Ready`.
+        accept_disable.store(true, Ordering::SeqCst);
+        reflex.configure(ReflexMode::Off, None, true);
+        assert_eq!(reflex.status(), ReflexStatus::Ready);
+        assert_eq!(
+            crate::front::reflex_help_text(reflex.status(), ReflexMode::Off),
+            Text::ReflexHelp.get()
+        );
     }
 
     #[cfg(windows)]
