@@ -2142,8 +2142,8 @@ pub struct OverlayOutput {
     pub control: Option<Control>,
     /// Earliest repaint delay requested by egui, lazy CJK font loading, or name-plate fading.
     pub repaint_after: Option<Duration>,
-    /// GPU submission index of the overlay render pass.
-    pub submission: wgpu::SubmissionIndex,
+    /// GPU submission index of the overlay render pass, or `None` if the GPU device was lost.
+    pub submission: Option<wgpu::SubmissionIndex>,
 }
 
 /// Slippi's `InitInGame.asm` horizontal offset from `ifAll_GetPlayerHUDPosition(slot).x` to the

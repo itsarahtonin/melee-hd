@@ -1042,7 +1042,7 @@ pub fn overlay(
     w: u32,
     h: u32,
     scale: f32,
-) -> wgpu::SubmissionIndex {
+) -> Option<wgpu::SubmissionIndex> {
     let (input, _) = crate::present::overlay_input(&painter.ctx, w, h, scale);
     let out = painter.ctx.run_ui(input, |ui| {
         egui::Area::new(egui::Id::new("latency"))

@@ -3345,7 +3345,7 @@ pub fn note(
     w: u32,
     h: u32,
     scale: f32,
-) -> wgpu::SubmissionIndex {
+) -> Option<wgpu::SubmissionIndex> {
     let (input, ppp) = crate::present::overlay_input(&painter.ctx, w, h, scale);
     let size = egui::vec2(w as f32, h as f32) / ppp;
     let out = painter.ctx.run_ui(input, |ui| {
@@ -3380,7 +3380,7 @@ pub fn options_line(
     w: u32,
     h: u32,
     scale: f32,
-) -> wgpu::SubmissionIndex {
+) -> Option<wgpu::SubmissionIndex> {
     let [left, top, pw, ph] = crate::present::picture(w, h);
     let game_w = if aspect.widen {
         ph * melee_render::frame::GAME_ASPECT

@@ -493,6 +493,31 @@ impl Watch {
         self.inner.note("Destroyed: lost on purpose".to_owned());
         device.destroy();
     }
+
+    /// Runs `f` while suppressing the panic hook if the device is lost (or becomes lost within
+    /// `GRACE`, matching [`Watch::new`]'s uncaptured-error handler). Returns `Some(v)` on success,
+    /// `None` when `self.lost()` is already true or `f` panicked due to device loss (such as
+    /// `egui-wgpu`'s `write_buffer_with` staging-buffer `.expect`), and re-unwinds any panic
+    /// unrelated to device loss.
+    pub fn try_or_lost<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        if self.lost() {
+            return None;
+        }
+        let before = QUIET.with(|q| q.replace(true));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        QUIET.with(|q| q.set(before));
+        match r {
+            Ok(v) => Some(v),
+            Err(payload) => {
+                if self.inner.lost_within(GRACE) {
+                    self.inner.ignored.fetch_add(1, Ordering::Relaxed);
+                    None
+                } else {
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -775,5 +800,49 @@ mod tests {
             assert!(Check::<u32>::IS_SEND);
             assert!(!Check::<Guard>::IS_SEND);
         }
+    }
+
+    #[test]
+    fn try_or_lost_skips_when_lost_catches_racing_loss_and_rethrows_healthy_panics() {
+        // Healthy watch: returns value directly.
+        let healthy = Watch::default();
+        assert_eq!(healthy.try_or_lost(|| 42), Some(42));
+        assert_eq!(healthy.ignored(), 0);
+
+        // Already lost: skips closure completely and returns None.
+        let lost = Watch::default();
+        lost.inner.note("Device is lost".to_owned());
+        let ran = AtomicBool::new(false);
+        assert_eq!(
+            lost.try_or_lost(|| {
+                ran.store(true, Ordering::Relaxed);
+                1
+            }),
+            None
+        );
+        assert!(!ran.load(Ordering::Relaxed));
+
+        // Racing loss: closure panics (like egui-wgpu's write_buffer_with expect) right before the
+        // device-lost callback marks the watch lost within GRACE -> suppressed and counted.
+        let racing = Watch::default();
+        let notify = racing.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            notify.inner.note("Unknown: Device is lost".to_owned());
+        });
+        let res: Option<()> = racing.try_or_lost(|| {
+            panic!("Failed to create staging buffer for index data");
+        });
+        t.join().unwrap();
+        assert_eq!(res, None);
+        assert_eq!(racing.ignored(), 1);
+
+        // Healthy watch panic: never swallowed; resumes unwinding.
+        let healthy2 = Watch::default();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            healthy2.try_or_lost(|| panic!("unrelated bug"));
+        }));
+        assert!(caught.is_err());
+        assert_eq!(healthy2.ignored(), 0);
     }
 }

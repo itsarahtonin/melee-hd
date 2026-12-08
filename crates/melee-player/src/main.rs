@@ -3005,17 +3005,8 @@ impl App {
             shown.present(gpu, &frame, scan, gpu_done, reflex_frame, |view, w, h| {
                 let mut sub = None;
                 if let (Some(p), Some(text)) = (overlay, &overlay_text) {
-                    sub = Some(latency::overlay(
-                        p,
-                        gpu,
-                        overlay_mode,
-                        pacing_buf,
-                        text,
-                        view,
-                        w,
-                        h,
-                        scale,
-                    ));
+                    sub =
+                        latency::overlay(p, gpu, overlay_mode, pacing_buf, text, view, w, h, scale);
                 }
                 if let (Some(p), Some(scrub)) = (bar_painter, viewer_scrub)
                     && (bar.is_some() || draw_names)
@@ -3042,21 +3033,28 @@ impl App {
                         (Some(a), Some(b)) => Some(a.min(b)),
                         (a, b) => a.or(b),
                     };
-                    sub = Some(out.submission);
+                    if out.submission.is_some() {
+                        sub = out.submission;
+                    }
                 }
                 match (note_painter, note) {
                     (Some(p), Some(text)) => {
-                        sub = Some(front::note(p, gpu, &text, view, w, h, scale));
+                        if let Some(s) = front::note(p, gpu, &text, view, w, h, scale) {
+                            sub = Some(s);
+                        }
                     }
                     (Some(p), None) if options => {
-                        sub = Some(front::options_line(p, gpu, aspect, view, w, h, scale));
+                        if let Some(s) = front::options_line(p, gpu, aspect, view, w, h, scale) {
+                            sub = Some(s);
+                        }
                     }
                     _ => {}
                 }
                 if let (Some(out), Some(f)) = (panel_out.take(), front.as_mut())
                     && let Some(pw) = &mut f.window
+                    && let Some(s) = pw.paint_over(gpu, out, view, w, h)
                 {
-                    sub = Some(pw.paint_over(gpu, out, view, w, h));
+                    sub = Some(s);
                 }
                 // Last, over everything.
                 if let Some((p, format)) = probe {
@@ -5034,7 +5032,7 @@ impl App {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
                 };
-                Some(out.submission)
+                out.submission
             });
         } else {
             let _ = shown.present_frame(gpu, image, None, None, None);
@@ -6003,6 +6001,9 @@ impl ApplicationHandler for App {
                     }
                 }
                 self.sync_cursor(now);
+            }
+            WindowEvent::RedrawRequested if self.gpu.lost.lost() => {
+                self.gpu_lost(event_loop);
             }
             WindowEvent::RedrawRequested
                 if self.panel_pauses()

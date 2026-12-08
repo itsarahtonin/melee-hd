@@ -968,7 +968,7 @@ pub fn draw_notice(
     w: u32,
     h: u32,
     scale: f32,
-) -> wgpu::SubmissionIndex {
+) -> Option<wgpu::SubmissionIndex> {
     let (input, _) = overlay_input(&painter.ctx, w, h, scale);
     let size = input.screen_rect.expect("overlay screen rect").size();
     // Laid out and painted directly rather than in an egui area, which fades in and is placed by
@@ -1939,6 +1939,9 @@ impl Shown {
     /// frame without calling `surface.configure` (which invokes an unbounded `vkDeviceWaitIdle` on
     /// Vulkan and would wedge immediately after a driver fault or on a hidden Wayland window).
     fn acquire(&mut self, gpu: &Gpu) -> Option<wgpu::SurfaceTexture> {
+        if gpu.lost.lost() {
+            return None;
+        }
         if self.surface.is_none() {
             if self.surface_retry_at.is_none_or(|at| Instant::now() >= at) {
                 self.recreate_surface(gpu);
@@ -2281,6 +2284,9 @@ impl Shown {
                 let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
                 gpu.queue.submit([encoder.finish()]);
             }
+            if gpu.lost.lost() {
+                return None;
+            }
             if let Some(r) = resolved {
                 r.map();
             }
@@ -2288,6 +2294,9 @@ impl Shown {
             {
                 let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
                 gpu.queue.submit([encoder.finish()]);
+            }
+            if gpu.lost.lost() {
+                return None;
             }
             if let Some((scan, meta)) = scan {
                 let [x, y, vw, vh] = picture(w, h).map(|v| v.round() as u32);
@@ -2310,8 +2319,14 @@ impl Shown {
                 }
                 None => self.notice = None,
             }
+            if gpu.lost.lost() {
+                return None;
+            }
             if let Some(over) = over {
                 let _ = over(&view, w, h);
+            }
+            if gpu.lost.lost() {
+                return None;
             }
             gpu.end_frame();
         }

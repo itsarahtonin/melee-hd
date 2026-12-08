@@ -418,7 +418,9 @@ impl Painter {
         }
     }
 
-    /// Paints a frame's shapes into `view`, `w` by `h` pixels.
+    /// Paints a frame's shapes into `view`, `w` by `h` pixels. Returns `None` without panicking if
+    /// the GPU device is already lost (or becomes lost during `egui_wgpu`'s staging-buffer upload)
+    /// so `App::gpu_lost` can flush recordings and shut down cleanly.
     pub fn paint(
         &mut self,
         gpu: &Gpu,
@@ -426,7 +428,10 @@ impl Painter {
         view: &wgpu::TextureView,
         w: u32,
         h: u32,
-    ) -> wgpu::SubmissionIndex {
+    ) -> Option<wgpu::SubmissionIndex> {
+        if gpu.lost.lost() {
+            return None;
+        }
         let (device, queue) = (&gpu.device, &gpu.queue);
         // Fonts wanted since (a language chosen, the Language list opened) from the next frame.
         if self.system_fonts && crate::fonts::sync(&self.ctx, &mut self.fonts) {
@@ -435,56 +440,58 @@ impl Painter {
         let jobs = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         let mut deltas = std::mem::take(&mut self.pending_deltas);
         deltas.append(out.textures_delta);
-        for (id, updates) in &deltas.set {
-            for delta in updates {
-                self.renderer.update_texture(device, queue, *id, delta);
-            }
-        }
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [w, h],
             pixels_per_point: out.pixels_per_point,
         };
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let mut buffers = self
-            .renderer
-            .update_buffers(device, queue, &mut encoder, &jobs, &screen);
-        // The overlay's pass is timed with the frame it's drawn over; the panel's alone and empty
-        // overlay passes aren't (on Metal a drawless pass writes no stage-boundary timestamps).
-        let time = if self.clear || jobs.is_empty() {
-            None
-        } else {
-            gpu.timer
-                .as_ref()
-                .and_then(|t| t.pass(melee_gpu::gpu_time::Stage::Overlay))
-        };
-        {
-            let mut pass = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("panel"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: if self.clear {
-                                wgpu::LoadOp::Clear(wgpu::Color::BLACK)
-                            } else {
-                                wgpu::LoadOp::Load
+        let clear = self.clear;
+        let submission = gpu.lost.try_or_lost(|| {
+            for (id, updates) in &deltas.set {
+                for delta in updates {
+                    self.renderer.update_texture(device, queue, *id, delta);
+                }
+            }
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut buffers =
+                self.renderer
+                    .update_buffers(device, queue, &mut encoder, &jobs, &screen);
+            // The overlay's pass is timed with the frame it's drawn over; the panel's alone and
+            // empty overlay passes aren't (on Metal a drawless pass writes no stage-boundary
+            // timestamps).
+            let time = if clear || jobs.is_empty() {
+                None
+            } else {
+                gpu.timer
+                    .as_ref()
+                    .and_then(|t| t.pass(melee_gpu::gpu_time::Stage::Overlay))
+            };
+            {
+                let mut pass = encoder
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("panel"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: if clear {
+                                    wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                                } else {
+                                    wgpu::LoadOp::Load
+                                },
+                                store: wgpu::StoreOp::Store,
                             },
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    timestamp_writes: melee_gpu::gpu_time::writes(&time),
-                    ..Default::default()
-                })
-                .forget_lifetime();
-            self.renderer.render(&mut pass, &jobs, &screen);
-        }
-        buffers.push(encoder.finish());
-        let submission = {
+                        })],
+                        timestamp_writes: melee_gpu::gpu_time::writes(&time),
+                        ..Default::default()
+                    })
+                    .forget_lifetime();
+                self.renderer.render(&mut pass, &jobs, &screen);
+            }
+            buffers.push(encoder.finish());
             let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
             queue.submit(buffers)
-        };
+        });
         for id in &deltas.free {
             self.renderer.free_texture(id);
         }
@@ -759,7 +766,7 @@ impl Window {
         view: &wgpu::TextureView,
         w: u32,
         h: u32,
-    ) -> wgpu::SubmissionIndex {
+    ) -> Option<wgpu::SubmissionIndex> {
         self.painter.clear = false;
         self.painter.paint(gpu, out, view, w, h)
     }
@@ -786,7 +793,7 @@ impl Window {
                 let _ = shown.present(gpu, frame, None, None, None, |view, w, h| {
                     pending
                         .take()
-                        .map(|out| painter.paint(gpu, out, view, w, h))
+                        .and_then(|out| painter.paint(gpu, out, view, w, h))
                 });
             }
             None => {
@@ -1566,5 +1573,50 @@ mod tests {
         assert!(!changed);
         assert!(!still_loading);
         assert_eq!(sync_calls.get(), 2);
+    }
+
+    /// Painting an egui frame onto a lost GPU device must return `None` cleanly instead of
+    /// panicking inside `egui_wgpu::Renderer::update_buffers` (`write_buffer_with` staging buffer
+    /// failure), so `App::gpu_lost` can flush recordings and shut down gracefully.
+    #[test]
+    fn painter_returns_none_without_panicking_when_gpu_is_lost() {
+        // Use the dedicated disposable test device so destroying it does not poison the shared
+        // `Gpu::for_tests()` device used by parallel tests.
+        let Some((instance, adapter)) = melee_gpu::testing::instance_and_adapter() else {
+            return;
+        };
+        let Some((device, queue)) = melee_gpu::testing::device_to_lose() else {
+            return;
+        };
+        let gpu = Gpu::with_device(instance, adapter, device, queue);
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let mut painter = Painter::new_ascii(&gpu, format);
+        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lost paint test"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let (input, _) = crate::present::overlay_input(&painter.ctx, 64, 64, 1.0);
+        let out = painter.ctx.run_ui(input, |ui| {
+            ui.label("before device loss");
+        });
+        assert!(painter.paint(&gpu, out, &view, 64, 64).is_some());
+
+        gpu.lost.lose(&gpu.device);
+        let (input2, _) = crate::present::overlay_input(&painter.ctx, 64, 64, 1.0);
+        let out2 = painter.ctx.run_ui(input2, |ui| {
+            ui.label("after device loss");
+        });
+        assert!(painter.paint(&gpu, out2, &view, 64, 64).is_none());
     }
 }
