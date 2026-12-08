@@ -2864,6 +2864,7 @@ mod tests {
 
     #[test]
     fn delayed_startup_failure_transitions_to_wasapi_fallback() {
+        let _slot_guard = TEST_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let ring = Arc::new(Ring::new());
         let control = Arc::new(Control::new(OutputOptions {
             asio: true,
