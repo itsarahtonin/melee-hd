@@ -4669,6 +4669,146 @@ mod tests {
         }
     }
 
+    /// 4-player replay stats (both CPU slots and long online tags) must stay inside the
+    /// left-docked Replays column without pushing the stats card or replay list past `column_width`.
+    #[test]
+    fn four_player_replay_stats_stay_inside_left_panel_column() {
+        use melee_slippi::stats::{
+            ActionCounts, CountRatio, EndMethod, InputCounts, MatchRules, MatchStats, PlayerStats,
+        };
+        let make_player =
+            |port: u8, character_kind: u8, cpu_level: Option<u8>, name: &str| PlayerStats {
+                port,
+                character_kind,
+                cpu_level,
+                team_id: 0,
+                display_name: name.to_owned(),
+                start_stocks: 4,
+                end_stocks: 1,
+                end_percent: 65.0,
+                kills: 2,
+                deaths: 3,
+                self_destructs: 0,
+                damage_done: 338.8,
+                damage_taken: 310.4,
+                avg_death_percent: Some(103.5),
+                conversion_count: 0,
+                opening_conversion_rate: CountRatio::default(),
+                openings_per_kill: None,
+                damage_per_opening: None,
+                neutral_wins: CountRatio::default(),
+                counter_hits: CountRatio::default(),
+                beneficial_trades: CountRatio::default(),
+                input_counts: InputCounts::default(),
+                inputs_per_minute: 150.9,
+                digital_inputs_per_minute: 90.5,
+                actions: ActionCounts {
+                    l_cancel_success: 9,
+                    l_cancel_fail: 5,
+                    ..ActionCounts::default()
+                },
+            };
+        let cases = [
+            vec![
+                make_player(0, 9, Some(9), ""),  // Marth (CPU 9)
+                make_player(1, 25, None, ""),    // Ganondorf
+                make_player(2, 21, Some(9), ""), // Young Link (CPU 9)
+                make_player(3, 20, Some(9), ""), // Falco (CPU 9)
+            ],
+            vec![
+                make_player(0, 0, None, "VeryLongOnlinePlayerTagOne"),
+                make_player(1, 14, None, "AnotherLongNetplayDisplayName"),
+                make_player(2, 21, None, "ThirdLongPlayerNameHere"),
+                make_player(3, 24, None, "FourthLongPlayerNameHere"),
+            ],
+        ];
+        for players in cases {
+            let mut panel = Panel::new(Settings::default(), String::new());
+            panel.tab = Tab::Recordings;
+            panel.playing = Some("Game_20261207T153444.slp".to_owned());
+            panel.viewer = Some(ViewerView {
+                paused: false,
+                speed: crate::viewer::Speed::Normal,
+                position: crate::viewer::Position {
+                    tick: 581,
+                    frame: 458,
+                    offset: 123,
+                    end: 9423,
+                    first: -123,
+                    last: 9300,
+                },
+                stats: Some(std::sync::Arc::new(MatchStats {
+                    stage_kind: 2,
+                    version: [3, 19, 0, 0],
+                    rules: MatchRules::Recognized {
+                        slippi_version: Some("3.19"),
+                        ucf: Some("0.84"),
+                        frozen_ps: false,
+                        player_codes: false,
+                        pal: false,
+                    },
+                    first_frame: -123,
+                    last_frame: 9300,
+                    playable_frames: 9339,
+                    end_method: EndMethod::Game,
+                    lras_initiator: None,
+                    game_complete: true,
+                    players,
+                    stocks: Vec::new(),
+                    stock_losses: Vec::new(),
+                    conversions: Vec::new(),
+                    combos: Vec::new(),
+                })),
+            });
+            let ctx = crate::ui::context();
+            let logical = egui::vec2(1920.0 / crate::ui::ZOOM, 1080.0 / crate::ui::ZOOM);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical)),
+                ..Default::default()
+            };
+            let mut out = egui::FullOutput::default();
+            for _ in 0..3 {
+                out = ctx.run_ui(input.clone(), |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = panel.show(ui);
+                    });
+                });
+            }
+            let col_w = panel.column_width().min(logical.x);
+            let (scroll_rect, _) = panel.last_layout.expect("layout recorded");
+            assert!(
+                scroll_rect.max.x <= col_w + 1.0,
+                "4p Replays scroll_rect max.x {:.1} exceeded panel column {:.1}",
+                scroll_rect.max.x,
+                col_w
+            );
+            // Check that every painted shape (clipped to its clip_rect) stays inside the panel
+            // column rather than bleeding past the dark backdrop onto the game viewport.
+            let max_visible_x = out
+                .shapes
+                .iter()
+                .filter_map(|cs| {
+                    let b = cs.shape.visual_bounding_rect();
+                    if !b.is_positive() {
+                        return None;
+                    }
+                    // Ignore the full-screen CentralPanel fill background rect.
+                    if (b.width() - logical.x).abs() < 2.0 && (b.height() - logical.y).abs() < 2.0 {
+                        return None;
+                    }
+                    let visible = b.intersect(cs.clip_rect);
+                    visible.is_positive().then_some(visible.max.x)
+                })
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_visible_x <= col_w + 1.0,
+                "4p Replays painted element max_x {:.1} spilled past left panel column {:.1}",
+                max_visible_x,
+                col_w
+            );
+        }
+    }
+
     #[test]
     fn background_preset_scan_discards_stale_folder_and_accepts_current() {
         let mut panel = Panel::new(Settings::default(), String::new());

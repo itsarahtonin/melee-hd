@@ -650,6 +650,16 @@ fn player_header_label(ps: &melee_slippi::stats::PlayerStats) -> String {
     name
 }
 
+fn player_subtitle(ps: &melee_slippi::stats::PlayerStats) -> Option<String> {
+    use crate::text::Text;
+    if !ps.display_name.is_empty() {
+        Some(ps.display_name.clone())
+    } else {
+        ps.cpu_level
+            .map(|lvl| Text::StatsCpuLevel.with(&[("level", &lvl)]))
+    }
+}
+
 fn render_player_badge(ui: &mut egui::Ui, ps: &melee_slippi::stats::PlayerStats) {
     let color = crate::viewer::port_color(ps.port);
     ui.horizontal(|ui| {
@@ -659,6 +669,32 @@ fn render_player_badge(ui: &mut egui::Ui, ps: &melee_slippi::stats::PlayerStats)
                 .strong(),
         );
         ui.strong(player_header_label(ps));
+    });
+}
+
+fn render_player_badge_compact(ui: &mut egui::Ui, ps: &melee_slippi::stats::PlayerStats) {
+    let color = crate::viewer::port_color(ps.port);
+    let full = format!("P{} {}", ps.port + 1, player_header_label(ps));
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.set_max_width(115.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(
+                egui::RichText::new(format!("P{}", ps.port + 1))
+                    .color(color)
+                    .strong(),
+            );
+            ui.add(
+                egui::Label::new(egui::RichText::new(character(ps.character_kind)).strong())
+                    .truncate(),
+            )
+            .on_hover_text(&full);
+        });
+        if let Some(sub) = player_subtitle(ps) {
+            ui.add(egui::Label::new(egui::RichText::new(sub).weak().small()).truncate())
+                .on_hover_text(&full);
+        }
     });
 }
 
@@ -700,10 +736,14 @@ fn match_stats_card(
 ) -> Option<crate::viewer::Control> {
     use crate::text::Text;
     let mut seek = None;
+    let outer_w = ui.available_width();
     ui.add_space(6.0);
     egui::Frame::group(ui.style())
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
+            let inner_w = (outer_w - 22.0).max(160.0);
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.horizontal_wrapped(|ui| {
                 ui.strong(stage(stats.stage_kind));
                 ui.weak("·");
@@ -725,9 +765,15 @@ fn match_stats_card(
             });
             ui.separator();
             match *stats_tab {
-                StatsTab::Overall => stats_overall_view(ui, stats),
-                StatsTab::Kills => seek = stats_kills_view(ui, stats, pos),
-                StatsTab::Openings => seek = stats_openings_view(ui, stats, pos),
+                StatsTab::Overall => {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("match-stats-overall-hscroll")
+                        .max_width(inner_w)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| stats_overall_view(ui, stats));
+                }
+                StatsTab::Kills => seek = stats_kills_view(ui, stats, pos, inner_w),
+                StatsTab::Openings => seek = stats_openings_view(ui, stats, pos, inner_w),
             }
         });
     seek
@@ -739,17 +785,23 @@ fn stats_overall_view(ui: &mut egui::Ui, stats: &melee_slippi::stats::MatchStats
         return;
     }
     let is_singles = stats.players.len() == 2;
+    let compact = stats.players.len() > 2;
     let cols = 1 + stats.players.len();
+    let col_gap = if compact { 10.0 } else { 18.0 };
 
     egui::Grid::new("match-stats-overall")
         .num_columns(cols)
-        .spacing([18.0, 4.0])
+        .spacing([col_gap, 4.0])
         .striped(true)
         .show(ui, |ui| {
             // Player column headers.
             ui.label("");
             for ps in &stats.players {
-                render_player_badge(ui, ps);
+                if compact {
+                    render_player_badge_compact(ui, ps);
+                } else {
+                    render_player_badge(ui, ps);
+                }
             }
             ui.end_row();
 
@@ -766,7 +818,14 @@ fn stats_overall_view(ui: &mut egui::Ui, stats: &melee_slippi::stats::MatchStats
                             values: &[String],
                             scores: &[Option<f64>],
                             better: Option<Better>| {
-                ui.label(label.get());
+                if compact {
+                    ui.scope(|ui| {
+                        ui.set_max_width(185.0);
+                        ui.add(egui::Label::new(label.get()).wrap());
+                    });
+                } else {
+                    ui.label(label.get());
+                }
                 let winners = match (is_singles, better) {
                     (true, Some(b)) => two_player_winners(scores[0], scores[1], b),
                     _ => [false, false],
@@ -1062,12 +1121,15 @@ fn stats_kills_view(
     ui: &mut egui::Ui,
     stats: &melee_slippi::stats::MatchStats,
     pos: &crate::viewer::Position,
+    max_width: f32,
 ) -> Option<crate::viewer::Control> {
     let mut seek = None;
-    let side_by_side = stats.players.len() == 2 && ui.available_width() >= 660.0;
-    egui::ScrollArea::vertical()
+    let side_by_side = stats.players.len() == 2 && max_width >= 660.0;
+    egui::ScrollArea::both()
         .id_salt("match-stats-kills-scroll")
+        .max_width(max_width)
         .max_height(300.0)
+        .auto_shrink([false, true])
         .show(ui, |ui| {
             if side_by_side {
                 ui.columns(2, |cols| {
@@ -1181,6 +1243,7 @@ fn stats_openings_view(
     ui: &mut egui::Ui,
     stats: &melee_slippi::stats::MatchStats,
     pos: &crate::viewer::Position,
+    max_width: f32,
 ) -> Option<crate::viewer::Control> {
     use crate::text::Text;
     if stats.players.len() != 2 {
@@ -1188,9 +1251,11 @@ fn stats_openings_view(
         return None;
     }
     let mut seek = None;
-    egui::ScrollArea::vertical()
+    egui::ScrollArea::both()
         .id_salt("match-stats-openings-scroll")
+        .max_width(max_width)
         .max_height(320.0)
+        .auto_shrink([false, true])
         .show(ui, |ui| {
             for (idx, ps) in stats.players.iter().enumerate() {
                 if idx > 0 {
