@@ -89,6 +89,11 @@ pub const OPEN_WAIT: Duration = Duration::from_millis(500);
 /// thread looks every 20 ms); a thread still in the backend's first open isn't waited for at
 /// all. A thread not waited for ends by itself when the backend lets it go.
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
+/// Maximum time an active ASIO output may run without delivering its first real audio callback
+/// (or falling back in-thread to WASAPI) before [`Output::alive`] marks it dead from outside the
+/// vendor STA thread so recovery tears down and falls back to WASAPI on a fresh [`Ring`].
+#[cfg(any(windows, test))]
+const ASIO_STARTUP_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How to open the output.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1421,9 +1426,23 @@ struct Control {
     /// Set by the output worker thread on exit (normal return or unwind) so callers can detect a
     /// dead worker even after [`OPEN_WAIT`] timed out.
     exited: AtomicBool,
-    /// Set by the Windows ASIO worker when delayed startup failure, sustained callback stall, or
-    /// slot poisoning forced fallback to WASAPI.
-    #[cfg(windows)]
+    /// When the worker control was created, for the external ASIO startup-progress deadline.
+    #[cfg(any(windows, test))]
+    started_at: Instant,
+    /// Bounded startup deadline enforced by [`Output::alive`] outside the ASIO STA thread.
+    #[cfg(any(windows, test))]
+    asio_startup_deadline: Duration,
+    /// Set by the ASIO audio callback (`render_buffer`) or pump loop once at least one real audio
+    /// callback has executed for this worker.
+    #[cfg(any(windows, test))]
+    asio_first_callback_seen: AtomicBool,
+    /// Set once the external startup watchdog abandons a wedged ASIO worker so [`Output::alive`]
+    /// remains `false` and poisons/logs at most once.
+    #[cfg(any(windows, test))]
+    asio_startup_timed_out: AtomicBool,
+    /// Set by the Windows ASIO worker when delayed startup failure, sustained callback stall,
+    /// pre-playback reset loop, startup timeout, or slot poisoning forced fallback to WASAPI.
+    #[cfg(any(windows, test))]
     asio_fallback: AtomicBool,
     /// Devices opened, the first included.
     opened: AtomicU32,
@@ -1434,6 +1453,27 @@ struct Control {
 
 impl Control {
     fn new(options: OutputOptions) -> Control {
+        #[cfg(any(windows, test))]
+        {
+            Self::with_asio_deadline(options, ASIO_STARTUP_DEADLINE)
+        }
+        #[cfg(not(any(windows, test)))]
+        {
+            Control {
+                options: Mutex::new(options),
+                recheck: AtomicBool::new(false),
+                lost: AtomicBool::new(false),
+                recoverable_errors: AtomicU32::new(0),
+                fatal_errors: AtomicU32::new(0),
+                stop: AtomicBool::new(false),
+                exited: AtomicBool::new(false),
+                opened: AtomicU32::new(0),
+            }
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn with_asio_deadline(options: OutputOptions, asio_startup_deadline: Duration) -> Control {
         Control {
             options: Mutex::new(options),
             recheck: AtomicBool::new(false),
@@ -1442,12 +1482,47 @@ impl Control {
             fatal_errors: AtomicU32::new(0),
             stop: AtomicBool::new(false),
             exited: AtomicBool::new(false),
-            #[cfg(windows)]
+            started_at: Instant::now(),
+            asio_startup_deadline,
+            asio_first_callback_seen: AtomicBool::new(false),
+            asio_startup_timed_out: AtomicBool::new(false),
             asio_fallback: AtomicBool::new(false),
             opened: AtomicU32::new(0),
             #[cfg(test)]
             fail: AtomicBool::new(false),
         }
+    }
+
+    /// External ASIO playback-progress deadline check run by [`Output::alive`] outside the vendor
+    /// STA thread. Returns `false` if an active ASIO output has neither delivered an audio
+    /// callback nor transitioned in-thread to WASAPI before `self.asio_startup_deadline`.
+    #[cfg(any(windows, test))]
+    fn check_asio_startup_deadline(&self, asio_active: bool) -> bool {
+        if !asio_active {
+            return true;
+        }
+        if self.asio_startup_timed_out.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.asio_first_callback_seen.load(Ordering::Acquire)
+            || self.asio_fallback.load(Ordering::Acquire)
+        {
+            return true;
+        }
+        if self.started_at.elapsed() < self.asio_startup_deadline {
+            return true;
+        }
+        if !self.asio_startup_timed_out.swap(true, Ordering::AcqRel) {
+            self.asio_fallback.store(true, Ordering::Release);
+            self.stop.store(true, Ordering::Release);
+            #[cfg(windows)]
+            asio::poison_slot_external();
+            eprintln!(
+                "sound: ASIO worker delivered no audio callbacks within {:.1} s; falling back to WASAPI",
+                self.asio_startup_deadline.as_secs_f64()
+            );
+        }
+        false
     }
 
     fn options(&self) -> OutputOptions {
@@ -1595,26 +1670,21 @@ impl Player {
     }
 }
 
-/// Closes `old_player` and returns the `Arc<Ring>` safe for a replacement backend consumer to
-/// take ownership of: reuses the current ring (with `ask_restart`) when the previous worker
-/// exited cleanly, or allocates and installs a fresh `Arc<Ring>` in `ring_slot` whenever `close`
-/// timed out so two consumers can never concurrently touch the same SPSC `Ring`.
+/// Closes `old_player` and always allocates and installs a fresh `Arc<Ring>` in `ring_slot` for
+/// the replacement backend consumer. Even when the old worker thread joins within `close_wait`,
+/// a poisoned ASIO teardown may have intentionally leaked a `RenderState` (and its `Arc<Ring>`)
+/// to a hung callback thread, so never reuse the previous `Ring` across backend switches.
 #[cfg(any(windows, test))]
 fn switch_backend_ring(
     ring_slot: &Mutex<Arc<Ring>>,
     old_player: &mut Player,
     close_wait: Duration,
 ) -> Arc<Ring> {
-    if old_player.close_within(close_wait) {
-        let cur = ring_slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        cur.ask_restart();
-        cur
-    } else {
-        let mut cur = ring_slot.lock().unwrap_or_else(|e| e.into_inner());
-        let fresh = Ring::fresh_replacement(&cur);
-        *cur = fresh.clone();
-        fresh
-    }
+    let _ = old_player.close_within(close_wait);
+    let mut cur = ring_slot.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = Ring::fresh_replacement(&cur);
+    *cur = fresh.clone();
+    fresh
 }
 
 /// The output's thread's first device, or why it couldn't open one, to the opener, once. An
@@ -1687,6 +1757,8 @@ pub struct Output {
     control: Arc<Control>,
     #[cfg(not(windows))]
     _player: Player,
+    #[cfg(all(not(windows), test))]
+    asio_active: bool,
     /// The first device's rate, its callback's size in samples where fixed, and what plays
     /// them, for the log (the thread logs each device it opens after it).
     pub rate: u32,
@@ -1726,12 +1798,14 @@ impl Output {
         }
         #[cfg(not(windows))]
         {
-            if options.asio {
+            let mut opts = options;
+            if opts.asio {
                 eprintln!("sound: ASIO is Windows only; using default backend");
-            } else if options.exclusive {
+                opts.asio = false;
+            } else if opts.exclusive {
                 eprintln!("sound: exclusive mode is Windows only; sharing the device");
             }
-            Output::open_by(options, ring, spawn_cpal)
+            Output::open_by(opts, ring, spawn_cpal)
         }
     }
 
@@ -1769,6 +1843,16 @@ impl Output {
         spawn: impl FnOnce(&Arc<Ring>, &Arc<Control>) -> Started,
     ) -> Result<Output, String> {
         let control = Arc::new(Control::new(options.clone()));
+        Self::open_by_with_control(options, ring, control, spawn)
+    }
+
+    #[allow(dead_code)]
+    fn open_by_with_control(
+        #[cfg_attr(not(any(windows, test)), allow(unused_variables))] options: OutputOptions,
+        ring: Arc<Ring>,
+        control: Arc<Control>,
+        spawn: impl FnOnce(&Arc<Ring>, &Arc<Control>) -> Started,
+    ) -> Result<Output, String> {
         let (player, info) = spawn(&ring, &control)?;
         #[cfg(windows)]
         {
@@ -1783,7 +1867,16 @@ impl Output {
         }
         #[cfg(not(windows))]
         {
-            Ok(Output::with(ring, control, player, info))
+            #[cfg(test)]
+            let asio_active = options.asio;
+            Ok(Output::with(
+                ring,
+                control,
+                player,
+                info,
+                #[cfg(test)]
+                asio_active,
+            ))
         }
     }
 
@@ -1815,12 +1908,20 @@ impl Output {
 
     /// The output playing on `player`'s thread, with its first startup outcome.
     #[cfg(not(windows))]
-    fn with(ring: Arc<Ring>, control: Arc<Control>, player: Player, first: FirstState) -> Output {
+    fn with(
+        ring: Arc<Ring>,
+        control: Arc<Control>,
+        player: Player,
+        first: FirstState,
+        #[cfg(test)] asio_active: bool,
+    ) -> Output {
         let (rate, buffer, describe, waiting) = Self::first_fields(first);
         Output {
             ring: Mutex::new(ring),
             control,
             _player: player,
+            #[cfg(test)]
+            asio_active,
             rate,
             buffer,
             describe,
@@ -1990,21 +2091,27 @@ impl Output {
     }
 
     /// Whether the output's worker thread is still alive. Returns `false` if the worker exited
-    /// unexpectedly or panicked after [`OPEN_WAIT`] timed out.
+    /// unexpectedly or panicked after [`OPEN_WAIT`] timed out, or if an active ASIO output failed
+    /// to deliver its first real audio callback within [`ASIO_STARTUP_DEADLINE`].
     pub fn alive(&self) -> bool {
         #[cfg(windows)]
         {
-            !self
-                .backend
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .control
-                .exited
-                .load(Ordering::Acquire)
+            let slot = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.control.exited.load(Ordering::Acquire) {
+                return false;
+            }
+            slot.control.check_asio_startup_deadline(slot.asio)
         }
         #[cfg(not(windows))]
         {
-            !self.control.exited.load(Ordering::Acquire)
+            if self.control.exited.load(Ordering::Acquire) {
+                return false;
+            }
+            #[cfg(test)]
+            if !self.control.check_asio_startup_deadline(self.asio_active) {
+                return false;
+            }
+            true
         }
     }
 
@@ -4038,7 +4145,10 @@ mod tests {
         }
         assert!(old_player.control.exited.load(Ordering::Acquire));
 
-        // Clean close (worker already exited) reuses the current Ring and asks for a restart.
+        // Clean close (worker joined cleanly) MUST ALSO allocate a fresh Ring (e.g. a poisoned
+        // ASIO worker joins while a hung callback can still hold a clone of the old Ring).
+        let gen_before_clean = replacement_ring.restarts();
+        let leaked_callback_ring = replacement_ring.clone();
         let clean_ctl = Arc::new(Control::new(OutputOptions::default()));
         let clean_ctl_worker = clean_ctl.clone();
         let (mut clean_player, _) = Player::spawn(&clean_ctl, move |tx| {
@@ -4049,11 +4159,161 @@ mod tests {
             }
         })
         .expect("clean worker opened");
-        let reused_ring = switch_backend_ring(&ring_slot, &mut clean_player, CLOSE_WAIT);
+        let fresh_after_clean = switch_backend_ring(&ring_slot, &mut clean_player, CLOSE_WAIT);
         assert!(
-            Arc::ptr_eq(&reused_ring, &replacement_ring),
-            "cleanly joined worker may safely reuse the Ring"
+            !Arc::ptr_eq(&fresh_after_clean, &replacement_ring),
+            "backend switch must ALWAYS allocate a fresh Ring even when the old worker joined cleanly"
         );
-        assert!(reused_ring.restart_asked.load(Ordering::Acquire));
+        assert!(
+            !Arc::ptr_eq(&fresh_after_clean, &leaked_callback_ring),
+            "replacement consumer must never share the Ring held by a leaked callback"
+        );
+        assert!(Arc::ptr_eq(&ring_slot.lock().unwrap(), &fresh_after_clean));
+        assert_eq!(fresh_after_clean.gain(), 0.42);
+        assert_eq!(
+            fresh_after_clean.restarts(),
+            gen_before_clean.wrapping_add(1)
+        );
+    }
+
+    /// Even when a wedged ASIO worker hangs forever inside vendor `init()`/`stop()` and never
+    /// exits, [`Output::alive`] enforces the external startup-progress deadline outside the vendor
+    /// thread so recovery tears down and falls back to WASAPI on a fresh [`Ring`], while healthy
+    /// playback (first callback seen) or in-thread WASAPI fallback stays alive past the deadline.
+    #[test]
+    fn asio_external_startup_watchdog_marks_wedged_worker_dead_for_fallback() {
+        use std::sync::Condvar;
+
+        #[cfg(windows)]
+        let _slot_guard = asio::test_slot_lock();
+        #[cfg(windows)]
+        struct SlotCleanup;
+        #[cfg(windows)]
+        impl Drop for SlotCleanup {
+            fn drop(&mut self) {
+                asio::reset_test_slot();
+            }
+        }
+        #[cfg(windows)]
+        let _slot_cleanup = SlotCleanup;
+
+        let asio_opts = OutputOptions {
+            asio: true,
+            ..OutputOptions::default()
+        };
+
+        // 1. Wedged ASIO worker that never delivers a callback (simulating hung vendor `init()`).
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_gate = gate.clone();
+        let control = Arc::new(Control::with_asio_deadline(
+            asio_opts.clone(),
+            Duration::from_millis(120),
+        ));
+        let out = Output::open_by_with_control(
+            asio_opts.clone(),
+            Arc::new(Ring::new()),
+            control.clone(),
+            move |_ring, ctl| {
+                Player::spawn(ctl, move |tx| {
+                    // Send `Opened` immediately so the test does not block on `OPEN_WAIT`, then
+                    // wedge forever without ever firing a real audio callback.
+                    let _ = tx.send(First::Opened(info()));
+                    let (lock, cv) = &*worker_gate;
+                    let mut done = lock.lock().unwrap();
+                    while !*done {
+                        done = cv.wait(done).unwrap();
+                    }
+                })
+            },
+        )
+        .expect("wedged ASIO test output spawned");
+
+        struct GateCleanup(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for GateCleanup {
+            fn drop(&mut self) {
+                let (lock, cv) = &*self.0;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+        }
+        let _gate_cleanup = GateCleanup(gate);
+
+        assert!(
+            out.alive(),
+            "ASIO output should still be alive before startup deadline"
+        );
+        std::thread::sleep(Duration::from_millis(160));
+        assert!(
+            !out.alive(),
+            "external startup watchdog must mark wedged ASIO output dead past deadline"
+        );
+        assert!(
+            !out.alive(),
+            "alive() must remain false on subsequent ticks"
+        );
+        assert!(control.asio_fallback.load(Ordering::Acquire));
+        assert!(control.stopping());
+        #[cfg(windows)]
+        assert!(
+            asio::is_slot_poisoned(),
+            "external startup timeout must poison ASIO slot so recovery falls back to WASAPI"
+        );
+        drop(out);
+
+        // 2. Active ASIO worker that delivered at least one real callback stays alive past deadline.
+        let ok_ctl = Arc::new(Control::with_asio_deadline(
+            asio_opts.clone(),
+            Duration::from_millis(40),
+        ));
+        let ok_out = Output::open_by_with_control(
+            asio_opts.clone(),
+            Arc::new(Ring::new()),
+            ok_ctl.clone(),
+            |_ring, ctl| {
+                let wctl = ctl.clone();
+                Player::spawn(ctl, move |tx| {
+                    let _ = tx.send(First::Opened(info()));
+                    wctl.asio_first_callback_seen.store(true, Ordering::Release);
+                    while !wctl.stopping() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                })
+            },
+        )
+        .expect("healthy ASIO test output spawned");
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            ok_out.alive(),
+            "ASIO output that delivered audio callbacks must stay alive past startup deadline"
+        );
+        drop(ok_out);
+
+        // 3. ASIO worker that already transitioned in-thread to WASAPI fallback stays alive.
+        let fb_ctl = Arc::new(Control::with_asio_deadline(
+            asio_opts.clone(),
+            Duration::from_millis(40),
+        ));
+        let fb_out = Output::open_by_with_control(
+            asio_opts,
+            Arc::new(Ring::new()),
+            fb_ctl.clone(),
+            |_ring, ctl| {
+                let wctl = ctl.clone();
+                Player::spawn(ctl, move |tx| {
+                    let _ = tx.send(First::Opened(info()));
+                    wctl.asio_fallback.store(true, Ordering::Release);
+                    while !wctl.stopping() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                })
+            },
+        )
+        .expect("fallback test output spawned");
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            fb_out.alive(),
+            "in-thread WASAPI fallback must stay alive past ASIO startup deadline"
+        );
+        drop(fb_out);
     }
 }

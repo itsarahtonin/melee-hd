@@ -43,6 +43,8 @@ pub const HID_USAGE_GENERIC_GAMEPAD: u16 = 0x05;
 
 /// Stick deadzone applied when "No deadzone, exact" is off (matches gilrs's default 0.1 filter).
 pub const DEFAULT_DEADZONE: f32 = 0.1;
+/// Axis jitter threshold applied when "No deadzone, exact" is off (matches gilrs's default 0.01).
+pub const DEFAULT_JITTER: f32 = 0.01;
 
 /// Which report decoder owns a claimed Raw Input HID device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,10 +165,10 @@ pub fn fallback_device_name(vendor_id: u16, product_id: u16) -> String {
 /// without heap allocations after warm-up:
 /// - Only Raw Input devices that have decoded at least one valid report (`snap.has_report`) count
 ///   as verified active Raw Input instances.
-/// - A `(vid, pid)` is claimed (suppressing `gilrs` and exposing the Raw Input instances) iff
-///   `raw_verified > 0` AND `gilrs_count <= raw_verified`. If `gilrs` sees more instances of a
-///   `(vid, pid)` than verified active Raw Input instances, none are suppressed so an arbitrary
-///   `gilrs` controller is never silenced.
+/// - Automatic Raw HID takeover is restricted to single-pad unambiguous matches:
+///   `raw_total == 1 && raw_verified == 1 && gilrs_count <= 1`. When two or more identical pads
+///   share a `(vid, pid)`, physical identity cannot be matched across APIs, so all of them stay
+///   on `gilrs`.
 pub fn unambiguously_claimed_vid_pids(
     raw_snapshots: &[DeviceSnapshot],
     gilrs_vid_pids: &[(Option<u16>, Option<u16>)],
@@ -181,6 +183,10 @@ pub fn unambiguously_claimed_vid_pids(
         if out.contains(&vp) {
             continue;
         }
+        let raw_total = raw_snapshots
+            .iter()
+            .filter(|s| (s.vendor_id, s.product_id) == vp)
+            .count();
         let raw_verified = raw_snapshots
             .iter()
             .filter(|s| s.has_report && (s.vendor_id, s.product_id) == vp)
@@ -189,7 +195,7 @@ pub fn unambiguously_claimed_vid_pids(
             .iter()
             .filter(|&&(v, p)| v == Some(vp.0) && p == Some(vp.1))
             .count();
-        if raw_verified > 0 && gilrs_count <= raw_verified {
+        if raw_total == 1 && raw_verified == 1 && gilrs_count <= 1 {
             out.push(vp);
         }
     }
@@ -346,10 +352,124 @@ pub fn apply_radial_deadzone(x: f32, y: f32, threshold: f32) -> (f32, f32) {
     }
 }
 
-/// View over [`RawGamepadState`] applying `gilrs`'s radial stick deadzone and rescaling when
-/// `"No deadzone, exact"` is off, and passing exact raw stick values straight through when on.
+/// Sequential per-axis filter reproducing `gilrs` 0.11.2's default `Jitter` (`0.01`) +
+/// `deadzone` (`0.1`) state transitions: on an X update, jitter is checked against X's stored
+/// filtered value and radial deadzone is computed using Y's already-filtered value, and vice
+/// versa; when both axes fall inside the deadzone, the partner axis is cleared to `0.0`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GilrsAxisFilter {
+    prev_raw: [f32; bindings::AXES.len()],
+    filtered: [f32; bindings::AXES.len()],
+    has_filtered: [bool; bindings::AXES.len()],
+    have_sent_nonzero: [bool; bindings::AXES.len()],
+}
+
+impl GilrsAxisFilter {
+    pub const fn new() -> Self {
+        Self {
+            prev_raw: [0.0; bindings::AXES.len()],
+            filtered: [0.0; bindings::AXES.len()],
+            has_filtered: [false; bindings::AXES.len()],
+            have_sent_nonzero: [false; bindings::AXES.len()],
+        }
+    }
+
+    /// Convenience constructor filtering a single snapshot from neutral.
+    pub fn from_state(raw: &RawGamepadState) -> Self {
+        let mut filter = Self::new();
+        filter.update(raw);
+        filter
+    }
+
+    /// Feeds every axis whose raw value changed since the previous report in `bindings::AXES`
+    /// order (matching `gilrs-core`'s per-axis update order).
+    pub fn update(&mut self, raw: &RawGamepadState) {
+        for axis in bindings::AXES {
+            self.push_axis(axis, raw.axis_value(axis));
+        }
+    }
+
+    /// Feeds a single raw axis sample into the sequential `Jitter` + `deadzone` pipeline.
+    pub fn push_axis(&mut self, axis: gilrs::Axis, raw: f32) {
+        let Some(idx) = axis_index(axis) else {
+            return;
+        };
+        let val = raw.clamp(-1.0, 1.0);
+        if val == self.prev_raw[idx] {
+            return;
+        }
+        self.prev_raw[idx] = val;
+        self.apply_axis_event(axis, idx, val);
+    }
+
+    fn apply_axis_event(&mut self, axis: gilrs::Axis, idx: usize, val: f32) {
+        // 1. gilrs 0.11.2 `Jitter { threshold: 0.01 }`
+        if self.has_filtered[idx] && val != 0.0 && (val - self.filtered[idx]).abs() < DEFAULT_JITTER
+        {
+            return;
+        }
+
+        // 2. gilrs 0.11.2 `deadzone` (`DEFAULT_DEADZONE = 0.1`)
+        if let Some(other_axis) = axis.second_axis()
+            && let Some(other_idx) = axis_index(other_axis)
+        {
+            let other_val = self.filtered[other_idx];
+            let (out_val, out_other) = apply_radial_deadzone(val, other_val, DEFAULT_DEADZONE);
+
+            let clear_other = out_val == 0.0
+                && out_other == 0.0
+                && self.have_sent_nonzero[other_idx]
+                && other_val != 0.0;
+            if clear_other {
+                self.have_sent_nonzero[other_idx] = false;
+            }
+
+            if self.filtered[idx] != out_val {
+                self.have_sent_nonzero[idx] = out_val != 0.0;
+                self.filtered[idx] = out_val;
+                self.has_filtered[idx] = true;
+            }
+
+            if clear_other {
+                // Mirrors `gilrs::insert_event(AxisChanged(other_axis, 0.0))` processed next.
+                self.apply_axis_event(other_axis, other_idx, 0.0);
+            }
+        } else {
+            let out_val = apply_radial_deadzone(val, 0.0, DEFAULT_DEADZONE).0;
+            if self.filtered[idx] != out_val {
+                self.have_sent_nonzero[idx] = out_val != 0.0;
+                self.filtered[idx] = out_val;
+                self.has_filtered[idx] = true;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn axes(&self) -> &[f32; bindings::AXES.len()] {
+        &self.filtered
+    }
+
+    #[inline]
+    pub fn axis_value(&self, axis: gilrs::Axis) -> f32 {
+        axis_index(axis).map_or(0.0, |i| self.filtered[i])
+    }
+
+    #[inline]
+    pub fn view<'a>(&'a self, state: &'a RawGamepadState, exact: bool) -> FilteredRawState<'a> {
+        FilteredRawState {
+            state,
+            filtered_axes: &self.filtered,
+            exact,
+        }
+    }
+}
+
+/// View over [`RawGamepadState`] and its sequentially filtered [`GilrsAxisFilter`] axes:
+/// exposes exact `gilrs` `Jitter` + `deadzone` sequential state when `"No deadzone, exact"` is
+/// off, and passes raw stick values straight through when on.
 pub struct FilteredRawState<'a> {
     pub state: &'a RawGamepadState,
+    pub filtered_axes: &'a [f32; bindings::AXES.len()],
     pub exact: bool,
 }
 
@@ -366,29 +486,10 @@ impl GamepadState for FilteredRawState<'_> {
 
     #[inline]
     fn axis_value(&self, a: gilrs::Axis) -> f32 {
-        let v = self.state.axis_value(a);
         if self.exact {
-            return v;
-        }
-        use gilrs::Axis;
-        match a {
-            Axis::LeftStickX => {
-                let y = self.state.axis_value(Axis::LeftStickY);
-                apply_radial_deadzone(v, y, DEFAULT_DEADZONE).0
-            }
-            Axis::LeftStickY => {
-                let x = self.state.axis_value(Axis::LeftStickX);
-                apply_radial_deadzone(v, x, DEFAULT_DEADZONE).0
-            }
-            Axis::RightStickX => {
-                let y = self.state.axis_value(Axis::RightStickY);
-                apply_radial_deadzone(v, y, DEFAULT_DEADZONE).0
-            }
-            Axis::RightStickY => {
-                let x = self.state.axis_value(Axis::RightStickX);
-                apply_radial_deadzone(v, x, DEFAULT_DEADZONE).0
-            }
-            _ => v,
+            self.state.axis_value(a)
+        } else {
+            axis_index(a).map_or(0.0, |i| self.filtered_axes[i])
         }
     }
 }
@@ -401,6 +502,7 @@ pub struct DeviceSnapshot {
     pub vendor_id: u16,
     pub product_id: u16,
     pub state: RawGamepadState,
+    pub filtered_axes: [f32; bindings::AXES.len()],
     pub taps: u32,
     pub last_report: Option<Instant>,
     /// Sticky flag set once Raw Input has decoded at least one valid report for this device.
@@ -943,11 +1045,11 @@ mod win32 {
     use std::time::Instant;
 
     use super::{
-        DeviceSnapshot, GenericValueCap, GenericValueRole, HID_USAGE_GENERIC_GAMEPAD,
-        HID_USAGE_GENERIC_JOYSTICK, HID_USAGE_PAGE_BUTTON, HID_USAGE_PAGE_GENERIC, PlannedValueCap,
-        Protocol, RawGamepadState, classify_protocol, decode_ds4, decode_dualsense,
-        decode_hat_switch, decode_switch_pro, device_key_from_path, fallback_device_name,
-        hid_button_usage_to_gilrs, normalize_hid_axis, normalize_hid_trigger,
+        DeviceSnapshot, GenericValueCap, GenericValueRole, GilrsAxisFilter,
+        HID_USAGE_GENERIC_GAMEPAD, HID_USAGE_GENERIC_JOYSTICK, HID_USAGE_PAGE_BUTTON,
+        HID_USAGE_PAGE_GENERIC, PlannedValueCap, Protocol, RawGamepadState, classify_protocol,
+        decode_ds4, decode_dualsense, decode_hat_switch, decode_switch_pro, device_key_from_path,
+        fallback_device_name, hid_button_usage_to_gilrs, normalize_hid_axis, normalize_hid_trigger,
         plan_generic_value_caps, raw_hid_disabled, should_claim_device, sign_extend,
     };
 
@@ -1558,6 +1660,7 @@ mod win32 {
         product_id: u16,
         name: String,
         state: RawGamepadState,
+        filtered_axes: [f32; crate::bindings::AXES.len()],
         game_taps: u32,
         ui_taps: u32,
         fresh_report: Option<Instant>,
@@ -1601,6 +1704,7 @@ mod win32 {
         protocol: Protocol,
         generic: Option<GenericHidLayout>,
         prev_state: RawGamepadState,
+        axis_filter: GilrsAxisFilter,
     }
 
     struct ThreadCtx {
@@ -1669,6 +1773,7 @@ mod win32 {
                 protocol,
                 generic,
                 prev_state: RawGamepadState::default(),
+                axis_filter: GilrsAxisFilter::new(),
             });
 
             let mut shared = self.shared.lock();
@@ -1679,6 +1784,7 @@ mod win32 {
                     product_id: pid,
                     name,
                     state: RawGamepadState::default(),
+                    filtered_axes: [0.0; crate::bindings::AXES.len()],
                     game_taps: 0,
                     ui_taps: 0,
                     fresh_report: None,
@@ -1822,6 +1928,7 @@ mod win32 {
                 };
                 if let Some(next_state) = decoded {
                     new_taps |= next_state.rising_edges(&dev.prev_state);
+                    dev.axis_filter.update(&next_state);
                     dev.prev_state = next_state;
                     updated = true;
                 }
@@ -1830,9 +1937,11 @@ mod win32 {
             if updated {
                 let key = dev.key;
                 let final_state = dev.prev_state;
+                let final_filtered = *dev.axis_filter.axes();
                 let mut shared = self.shared.lock();
                 if let Some(slot) = shared.devices.iter_mut().find(|d| d.key == key) {
                     slot.state = final_state;
+                    slot.filtered_axes = final_filtered;
                     slot.game_taps |= new_taps;
                     slot.ui_taps |= new_taps;
                     slot.fresh_report = Some(now);
@@ -2179,6 +2288,7 @@ mod win32 {
                     vendor_id: dev.vendor_id,
                     product_id: dev.product_id,
                     state: dev.state,
+                    filtered_axes: dev.filtered_axes,
                     taps,
                     last_report,
                     has_report: dev.has_report,
@@ -2683,66 +2793,183 @@ mod tests {
     }
 
     #[test]
-    fn filtered_raw_state_matches_gilrs_radial_deadzone_and_pad_status() {
+    fn filtered_raw_state_matches_gilrs_sequential_jitter_deadzone_and_pad_status() {
+        use std::collections::VecDeque;
+
         let bindings = bindings::Bindings::gamepad();
-        let gilrs_deadzone = |x: f32, y: f32| -> (f32, f32) {
-            let mag = (x * x + y * y).sqrt().clamp(0.0, 1.0);
-            if mag <= DEFAULT_DEADZONE {
-                (0.0, 0.0)
-            } else {
-                let norm = ((mag - DEFAULT_DEADZONE) / (1.0 - DEFAULT_DEADZONE)) / mag;
-                ((x * norm).clamp(-1.0, 1.0), (y * norm).clamp(-1.0, 1.0))
+
+        // Direct mirror of `gilrs 0.11.2`'s `ev::filter::{Jitter, deadzone}` + `GamepadState`
+        // event queue so every axis event transitions through `Jitter(0.01)` -> `deadzone(0.1)` ->
+        // `state.update_axis` in the exact same order.
+        struct GilrsRef {
+            prev_raw: [f32; bindings::AXES.len()],
+            axis_data: [Option<f32>; bindings::AXES.len()],
+            have_sent_nonzero: [bool; bindings::AXES.len()],
+            queue: VecDeque<(Axis, f32)>,
+        }
+        impl GilrsRef {
+            fn new() -> Self {
+                Self {
+                    prev_raw: [0.0; bindings::AXES.len()],
+                    axis_data: [None; bindings::AXES.len()],
+                    have_sent_nonzero: [false; bindings::AXES.len()],
+                    queue: VecDeque::new(),
+                }
             }
-        };
+            fn feed(&mut self, raw: &RawGamepadState) {
+                for a in bindings::AXES {
+                    let i = axis_index(a).unwrap();
+                    let v = raw.axis_value(a);
+                    if v != self.prev_raw[i] {
+                        self.prev_raw[i] = v;
+                        self.queue.push_back((a, v));
+                    }
+                }
+                while let Some((axis, val)) = self.queue.pop_front() {
+                    let i = axis_index(axis).unwrap();
+                    // gilrs `Jitter::new()` (threshold 0.01)
+                    if let Some(prev) = self.axis_data[i]
+                        && val != 0.0
+                        && (val - prev).abs() < 0.01
+                    {
+                        continue;
+                    }
+                    // gilrs `deadzone` (DEFAULT_DEADZONE = 0.1)
+                    let apply_dz = |x: f32, y: f32| -> (f32, f32) {
+                        let mag = (x * x + y * y).sqrt().clamp(0.0, 1.0);
+                        if mag <= 0.1 {
+                            (0.0, 0.0)
+                        } else {
+                            let norm = ((mag - 0.1) / 0.9) / mag;
+                            (x * norm, y * norm)
+                        }
+                    };
+                    if let Some(other) = axis.second_axis() {
+                        let oi = axis_index(other).unwrap();
+                        let other_val = self.axis_data[oi].unwrap_or(0.0);
+                        let (vx, vy) = apply_dz(val, other_val);
+                        if vx == 0.0 && vy == 0.0 && self.have_sent_nonzero[oi] && other_val != 0.0
+                        {
+                            self.queue.push_back((other, 0.0));
+                            self.have_sent_nonzero[oi] = false;
+                        }
+                        if self.axis_data[i].unwrap_or(0.0) != vx {
+                            self.have_sent_nonzero[i] = vx != 0.0;
+                            self.axis_data[i] = Some(vx);
+                        }
+                    } else {
+                        let vx = apply_dz(val, 0.0).0;
+                        if self.axis_data[i].unwrap_or(0.0) != vx {
+                            self.have_sent_nonzero[i] = vx != 0.0;
+                            self.axis_data[i] = Some(vx);
+                        }
+                    }
+                }
+            }
+            fn as_state(&self, template: &RawGamepadState) -> RawGamepadState {
+                let mut out = *template;
+                for a in bindings::AXES {
+                    let i = axis_index(a).unwrap();
+                    out.axes[i] = self.axis_data[i].unwrap_or(0.0);
+                }
+                out
+            }
+        }
 
-        let cases = [
-            (0.0, 0.0),
-            (0.05, 0.0),
-            (0.06, 0.06),
-            (0.1, 0.0),
-            (0.5, 0.0),
-            (0.0, -0.5),
-            (0.05, -0.5),
-            (0.08, 0.08),
-            (0.7, -0.4),
-            (-1.0, 0.0),
-            (1.0, 1.0),
-        ];
-
-        for (lx, ly) in cases {
+        // 1. Exact sequential regression sequence: (0.0, 0.0) -> (0.5, 0.0) -> (0.5, 0.5)
+        // Must produce gilrs's exact (0.44444445, 0.472510...) — NOT simultaneous (0.477, 0.477).
+        let mut filter = GilrsAxisFilter::new();
+        let mut gilrs_ref = GilrsRef::new();
+        for (step_idx, &(lx, ly)) in [(0.0f32, 0.0f32), (0.5, 0.0), (0.5, 0.5)]
+            .iter()
+            .enumerate()
+        {
             let mut raw = RawGamepadState::default();
             raw.set_axis(Axis::LeftStickX, lx);
             raw.set_axis(Axis::LeftStickY, ly);
-            raw.set_axis(Axis::RightStickX, -ly);
-            raw.set_axis(Axis::RightStickY, lx);
+            filter.update(&raw);
+            gilrs_ref.feed(&raw);
+
+            let view = filter.view(&raw, false);
+            let ref_state = gilrs_ref.as_state(&raw);
+            assert_eq!(
+                view.axis_value(Axis::LeftStickX).to_bits(),
+                ref_state.axis_value(Axis::LeftStickX).to_bits(),
+                "step {step_idx} ({lx}, {ly}) LX bit mismatch"
+            );
+            assert_eq!(
+                view.axis_value(Axis::LeftStickY).to_bits(),
+                ref_state.axis_value(Axis::LeftStickY).to_bits(),
+                "step {step_idx} ({lx}, {ly}) LY bit mismatch"
+            );
+            let got_pad = bindings.pad(&bindings::GamepadReader {
+                state: &view,
+                taps: &[],
+                exact: false,
+            });
+            let want_pad = bindings.pad(&bindings::GamepadReader {
+                state: &ref_state,
+                taps: &[],
+                exact: false,
+            });
+            assert_eq!(
+                got_pad, want_pad,
+                "step {step_idx} ({lx}, {ly}) PadStatus mismatch"
+            );
+        }
+        assert!(
+            (filter.axis_value(Axis::LeftStickX) - (0.4 / 0.9)).abs() < 1e-6,
+            "expected gilrs sequential LX ≈ 0.4444, got {}",
+            filter.axis_value(Axis::LeftStickX)
+        );
+        let expected_y = {
+            let x = 0.4f32 / 0.9;
+            let mag = (0.5f32 * 0.5 + x * x).sqrt();
+            0.5 * ((mag - 0.1) / 0.9) / mag
+        };
+        assert!(
+            (filter.axis_value(Axis::LeftStickY) - expected_y).abs() < 1e-6,
+            "expected gilrs sequential LY ≈ 0.4725, got {}",
+            filter.axis_value(Axis::LeftStickY)
+        );
+
+        // 2. Full sequential stream exercising neutral/sub-deadzone, jitter suppression,
+        // return-to-zero bypassing jitter, partner-axis clear ((0.5, 0.05) -> (0.0, 0.05)),
+        // diagonals, negative quadrants, right stick, and exact-mode bypass.
+        let sequence = [
+            (0.0, 0.0, 0.0, 0.0),
+            (0.05, 0.0, 0.0, 0.0),
+            (0.06, 0.06, -0.05, 0.05),
+            (0.1, 0.0, 0.0, 0.1),
+            (0.5, 0.0, 0.0, -0.5),
+            // Raw 0.45 is within 0.01 of filtered 0.4444 -> dropped by Jitter!
+            (0.45, 0.0, 0.0, -0.45),
+            // Return to exact 0.0 bypasses Jitter.
+            (0.0, 0.0, 0.0, 0.0),
+            // Partner-axis clear: (0.5, 0.05) produces nonzero Y, then X->0.0 clears Y to 0.0.
+            (0.5, 0.05, -0.5, 0.05),
+            (0.0, 0.05, 0.0, 0.05),
+            (0.5, 0.5, -0.7, -0.4),
+            (1.0, 1.0, -1.0, 0.0),
+            (0.0, 0.0, 0.0, 0.0),
+        ];
+
+        let mut seq_filter = GilrsAxisFilter::new();
+        let mut seq_ref = GilrsRef::new();
+        for (idx, &(lx, ly, rx, ry)) in sequence.iter().enumerate() {
+            let mut raw = RawGamepadState::default();
+            raw.set_axis(Axis::LeftStickX, lx);
+            raw.set_axis(Axis::LeftStickY, ly);
+            raw.set_axis(Axis::RightStickX, rx);
+            raw.set_axis(Axis::RightStickY, ry);
             raw.set_trigger(Button::LeftTrigger2, 0.05);
 
-            // Default mode: radial deadzone + rescaling matching `gilrs`.
-            let (exp_lx, exp_ly) = gilrs_deadzone(lx, ly);
-            let (exp_rx, exp_ry) = gilrs_deadzone(-ly, lx);
-            let filtered = FilteredRawState {
-                state: &raw,
-                exact: false,
-            };
-            assert!(
-                (filtered.axis_value(Axis::LeftStickX) - exp_lx).abs() < 1e-6,
-                "lx mismatch for ({lx}, {ly}): got {}, expected {exp_lx}",
-                filtered.axis_value(Axis::LeftStickX)
-            );
-            assert!(
-                (filtered.axis_value(Axis::LeftStickY) - exp_ly).abs() < 1e-6,
-                "ly mismatch for ({lx}, {ly}): got {}, expected {exp_ly}",
-                filtered.axis_value(Axis::LeftStickY)
-            );
-            assert!((filtered.button_value(Button::LeftTrigger2) - 0.05).abs() < 1e-5);
+            seq_filter.update(&raw);
+            seq_ref.feed(&raw);
 
-            // Build reference gilrs-filtered RawGamepadState and compare exact `PadStatus` bytes.
-            let mut ref_filtered = RawGamepadState::default();
-            ref_filtered.set_axis(Axis::LeftStickX, exp_lx);
-            ref_filtered.set_axis(Axis::LeftStickY, exp_ly);
-            ref_filtered.set_axis(Axis::RightStickX, exp_rx);
-            ref_filtered.set_axis(Axis::RightStickY, exp_ry);
-            ref_filtered.set_trigger(Button::LeftTrigger2, 0.05);
+            let filtered = seq_filter.view(&raw, false);
+            let ref_state = seq_ref.as_state(&raw);
+            assert!((filtered.button_value(Button::LeftTrigger2) - 0.05).abs() < 1e-5);
 
             let got_default = bindings.pad(&bindings::GamepadReader {
                 state: &filtered,
@@ -2750,22 +2977,19 @@ mod tests {
                 exact: false,
             });
             let want_default = bindings.pad(&bindings::GamepadReader {
-                state: &ref_filtered,
+                state: &ref_state,
                 taps: &[],
                 exact: false,
             });
             assert_eq!(
                 got_default, want_default,
-                "default PadStatus mismatch for ({lx}, {ly})"
+                "default sequential PadStatus mismatch at step {idx}: ({lx}, {ly}, {rx}, {ry})"
             );
 
-            // Exact mode: raw values pass straight through without deadzone or rescaling.
-            let exact = FilteredRawState {
-                state: &raw,
-                exact: true,
-            };
-            assert!((exact.axis_value(Axis::LeftStickX) - lx).abs() < 1e-6);
-            assert!((exact.axis_value(Axis::LeftStickY) - ly).abs() < 1e-6);
+            // Exact mode: raw values pass straight through without jitter or deadzone.
+            let exact = seq_filter.view(&raw, true);
+            assert_eq!(exact.axis_value(Axis::LeftStickX), lx);
+            assert_eq!(exact.axis_value(Axis::LeftStickY), ly);
             let got_exact = bindings.pad(&bindings::GamepadReader {
                 state: &exact,
                 taps: &[],
@@ -2778,24 +3002,9 @@ mod tests {
             });
             assert_eq!(
                 got_exact, want_exact,
-                "exact PadStatus mismatch for ({lx}, {ly})"
+                "exact PadStatus mismatch at step {idx}: ({lx}, {ly}, {rx}, {ry})"
             );
         }
-
-        // Spot-check the concrete (0.5, 0.0) case: (0.5 - 0.1) / (1.0 - 0.1) = 4/9 ≈ 0.4444.
-        let mut half = RawGamepadState::default();
-        half.set_axis(Axis::LeftStickX, 0.5);
-        let filtered = FilteredRawState {
-            state: &half,
-            exact: false,
-        };
-        assert!((filtered.axis_value(Axis::LeftStickX) - (0.4 / 0.9)).abs() < 1e-6);
-        let pad = bindings.pad(&bindings::GamepadReader {
-            state: &filtered,
-            taps: &[],
-            exact: false,
-        });
-        assert_eq!(pad.stick_x, ((0.4f32 / 0.9) * 127.0).round() as i8);
     }
 
     #[test]
@@ -2805,6 +3014,7 @@ mod tests {
             vendor_id: vid,
             product_id: pid,
             state: RawGamepadState::default(),
+            filtered_axes: [0.0; bindings::AXES.len()],
             taps: 0,
             last_report: has_report.then(Instant::now),
             has_report,
@@ -2823,7 +3033,7 @@ mod tests {
             Some(PID_DUALSENSE)
         ));
 
-        // 2. Once a report is decoded (`has_report == true`) and counts match (1 <= 1), claim it.
+        // 2. Single-pad unambiguous match (`raw_total == 1 && raw_verified == 1 && gilrs == 1`).
         let snaps = [mk_snap(1, VID_SONY, PID_DUALSENSE, true)];
         unambiguously_claimed_vid_pids(&snaps, &gilrs, &mut claimed);
         assert_eq!(claimed, vec![(VID_SONY, PID_DUALSENSE)]);
@@ -2833,8 +3043,7 @@ mod tests {
             Some(PID_DUALSENSE)
         ));
 
-        // 3. Ambiguous count: 2 gilrs DualSenses but only 1 verified active Raw HID DualSense ->
-        // must NOT suppress either gilrs instance!
+        // 3. Ambiguous count: 2 gilrs DualSenses with 1 verified Raw HID DualSense -> keep on gilrs.
         let snaps = [
             mk_snap(1, VID_SONY, PID_DUALSENSE, true),
             mk_snap(2, VID_SONY, PID_DUALSENSE, false),
@@ -2846,15 +3055,16 @@ mod tests {
         unambiguously_claimed_vid_pids(&snaps, &two_gilrs, &mut claimed);
         assert!(
             claimed.is_empty(),
-            "ambiguous count (2 gilrs > 1 verified raw) must not suppress gilrs"
+            "ambiguous multi-pad count must not suppress gilrs"
         );
 
-        // 4. Both DualSenses verified (`2 <= 2`), plus 1 unverified Switch Pro and 1 Xbox pad:
-        // DualSense is claimed, Switch Pro and Xbox stay on gilrs.
+        // 4. Two identical DualSenses (even when both are verified!) MUST stay on gilrs because
+        // physical identity cannot be matched across APIs; meanwhile a single verified Switch Pro
+        // alongside them IS claimed, and an Xbox pad stays on gilrs.
         let snaps = [
             mk_snap(1, VID_SONY, PID_DUALSENSE, true),
             mk_snap(2, VID_SONY, PID_DUALSENSE, true),
-            mk_snap(3, VID_NINTENDO, PID_SWITCH_PRO, false),
+            mk_snap(3, VID_NINTENDO, PID_SWITCH_PRO, true),
         ];
         let mixed_gilrs = [
             (Some(VID_SONY), Some(PID_DUALSENSE)),
@@ -2864,13 +3074,13 @@ mod tests {
             (None, None),
         ];
         unambiguously_claimed_vid_pids(&snaps, &mixed_gilrs, &mut claimed);
-        assert_eq!(claimed, vec![(VID_SONY, PID_DUALSENSE)]);
-        assert!(is_claimed_vid_pid(
+        assert_eq!(claimed, vec![(VID_NINTENDO, PID_SWITCH_PRO)]);
+        assert!(!is_claimed_vid_pid(
             &claimed,
             Some(VID_SONY),
             Some(PID_DUALSENSE)
         ));
-        assert!(!is_claimed_vid_pid(
+        assert!(is_claimed_vid_pid(
             &claimed,
             Some(VID_NINTENDO),
             Some(PID_SWITCH_PRO)
@@ -2878,7 +3088,7 @@ mod tests {
         assert!(!is_claimed_vid_pid(&claimed, Some(0x045E), Some(0x02FF)));
         assert!(!is_claimed_vid_pid(&claimed, None, None));
 
-        // 5. Verified Raw HID device when gilrs sees 0 instances (`0 <= 1`) is still claimed.
+        // 5. Single verified Raw HID device when gilrs sees 0 instances is claimed.
         let snaps = [mk_snap(3, VID_NINTENDO, PID_SWITCH_PRO, true)];
         unambiguously_claimed_vid_pids(&snaps, &[], &mut claimed);
         assert_eq!(claimed, vec![(VID_NINTENDO, PID_SWITCH_PRO)]);

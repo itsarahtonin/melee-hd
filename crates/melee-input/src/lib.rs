@@ -103,8 +103,8 @@ pub struct InputAges {
 
 /// Which backend owns a connected gamepad.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PadBackend {
-    Gilrs(gilrs::GamepadId),
+enum PadBackend<G = gilrs::GamepadId> {
+    Gilrs(G),
     RawHid(u64),
 }
 
@@ -117,12 +117,22 @@ enum PadKey {
 
 /// A connected gamepad: its backend handle this run, its identity, and the box it is, if
 /// melee-hd recognizes one.
-struct Pad {
-    backend: PadBackend,
+struct Pad<G = gilrs::GamepadId> {
+    backend: PadBackend<G>,
     device: DeviceId,
     model: Option<&'static boxes::Model>,
     /// Its name in the Controllers tab read as a gamepad, and as the box it is.
     names: (String, Option<String>),
+}
+
+/// Lightweight `Copy` view of a connected `gilrs` gamepad used by [`reconcile_pads`].
+#[derive(Clone, Copy)]
+struct GilrsDescriptor<G> {
+    id: G,
+    raw_id: usize,
+    vendor_id: Option<u16>,
+    product_id: Option<u16>,
+    uuid: [u8; 16],
 }
 
 /// How a connected gamepad is read.
@@ -200,6 +210,7 @@ pub struct Inputs {
     raw_snapshot_scratch: Vec<raw_hid::DeviceSnapshot>,
     raw_claimed_scratch: Vec<(u16, u16)>,
     gilrs_vid_pids_scratch: Vec<(Option<u16>, Option<u16>)>,
+    gilrs_entries_scratch: Vec<GilrsDescriptor<gilrs::GamepadId>>,
     suppressed_gilrs_scratch: Vec<gilrs::GamepadId>,
     present_scratch: Vec<DeviceId>,
     ports_scratch: Vec<Option<u8>>,
@@ -250,6 +261,7 @@ impl Inputs {
             raw_snapshot_scratch: Vec::new(),
             raw_claimed_scratch: Vec::new(),
             gilrs_vid_pids_scratch: Vec::new(),
+            gilrs_entries_scratch: Vec::new(),
             suppressed_gilrs_scratch: Vec::new(),
             present_scratch: Vec::new(),
             ports_scratch: Vec::new(),
@@ -306,30 +318,12 @@ impl Inputs {
             .max()
     }
 
-    /// Rebuilds the unambiguously Raw HID-owned `(vendor_id, product_id)` set: only VID/PIDs with
-    /// at least one verified decoded Raw HID report (`has_report == true`) and at most as many
-    /// `gilrs` instances as verified Raw HID instances are claimed.
-    fn rebuild_raw_claimed(&mut self, g: Option<&gilrs::Gilrs>) {
-        self.gilrs_vid_pids_scratch.clear();
-        if let Some(g) = g {
-            for (_, gp) in g.gamepads() {
-                if !is_adapter(&gp) {
-                    self.gilrs_vid_pids_scratch
-                        .push((gp.vendor_id(), gp.product_id()));
-                }
-            }
-        }
-        raw_hid::unambiguously_claimed_vid_pids(
-            &self.raw_snapshot_scratch,
-            &self.gilrs_vid_pids_scratch,
-            &mut self.raw_claimed_scratch,
-        );
-    }
-
     /// Takes in Raw HID snapshots and gilrs's events: the gamepads connected and the buttons
     /// pressed since. Each gilrs event goes through gilrs's default filters (its D-pad axes as
     /// buttons, the jitter filter, the deadzone, as `Gilrs::next_event` applies them) unless its
-    /// gamepad reads exact (a box, or "No deadzone, exact"), then into gilrs's state. Returns
+    /// gamepad reads exact (a box, or "No deadzone, exact"), then into gilrs's state. Suppressed
+    /// gilrs pads (owned by Raw HID) still drain through filters into `g.update` so their standby
+    /// state stays current on handback, without emitting duplicate taps or gamepad age. Returns
     /// `(newest_gilrs_time, newest_raw_hid_time)`.
     fn pump_with_config(
         &mut self,
@@ -345,25 +339,27 @@ impl Inputs {
             return (None, newest_raw);
         };
         // Reconcile Raw HID claims before draining gilrs events so events from a Raw HID-claimed
-        // controller are immediately suppressed with zero double-input.
+        // controller are immediately suppressed from gameplay/UI output while still updating
+        // gilrs's standby state.
         self.connect_with_gilrs(Some(&g));
         let mut newest: Option<SystemTime> = None;
         while let Some(e) = g.next_event() {
+            if is_adapter(&g.gamepad(e.id)) {
+                continue;
+            }
             // A gamepad not yet known takes its identity before its first event is filtered;
-            // the adapter (macOS) and Raw HID-claimed controllers never become gilrs pads.
+            // the adapter (macOS) and Raw HID-claimed controllers never become active gilrs pads.
             if !self
                 .pads
                 .iter()
                 .any(|p| p.backend == PadBackend::Gilrs(e.id))
                 && !self.suppressed_gilrs_scratch.contains(&e.id)
-                && !is_adapter(&g.gamepad(e.id))
             {
                 self.connect_with_gilrs(Some(&g));
             }
-            if self.suppressed_gilrs_scratch.contains(&e.id) || is_adapter(&g.gamepad(e.id)) {
-                continue;
-            }
-            let ev = match self.how_for_with_config(e.id, config) {
+            let suppressed = self.suppressed_gilrs_scratch.contains(&e.id);
+            let pad_how = self.how_for_with_config(e.id, &g.gamepad(e.id), config);
+            let ev = match pad_how {
                 How::Box(boxes::Report::HayBoxXInput) => {
                     // On Linux, `xpad` exposes Xbox 360 D-pad presses as ABS_HAT0X/Y axes while
                     // `XInput::of` reads DPad buttons; convert D-pad axes only, preserving raw sticks.
@@ -379,25 +375,27 @@ impl Inputs {
             let Some(ev) = ev.filter(|ev| !ev.is_dropped()) else {
                 continue;
             };
-            g.update(&ev);
-            match ev.event {
-                gilrs::EventType::ButtonPressed(b, _) => {
-                    let id = usize::from(ev.id);
-                    if ui {
-                        self.ui_taps.push((id, b));
-                    } else {
-                        self.taps.push((id, b));
-                    }
-                }
-                gilrs::EventType::Disconnected => {
-                    let id = usize::from(ev.id);
-                    self.taps.retain(|t| t.0 != id);
-                    self.ui_taps.retain(|t| t.0 != id);
-                    self.pads.retain(|p| p.backend != PadBackend::Gilrs(ev.id));
-                }
-                _ => {}
-            }
-            newest = newest.max(Some(ev.time));
+            let raw_id = usize::from(ev.id);
+            let action = match ev.event {
+                gilrs::EventType::ButtonPressed(b, _) => GilrsEventAction::ButtonPressed(b),
+                gilrs::EventType::Disconnected => GilrsEventAction::Disconnected,
+                _ => GilrsEventAction::Other,
+            };
+            let mut taps = TapState {
+                taps: &mut self.taps,
+                ui_taps: &mut self.ui_taps,
+                newest: &mut newest,
+            };
+            route_gilrs_event(
+                action,
+                raw_id,
+                ev.time,
+                suppressed,
+                ui,
+                &mut taps,
+                || g.update(&ev),
+                || self.pads.retain(|p| p.backend != PadBackend::Gilrs(ev.id)),
+            );
         }
         self.connect_with_gilrs(Some(&g));
         self.gilrs = Some(g);
@@ -406,27 +404,40 @@ impl Inputs {
 
     /// How gilrs's gamepad `id` is read under `config` (or `self.config` when `None`): a box read
     /// raw, or a standard gamepad (exact mode keeps hat-to-D-pad-button conversion while bypassing
-    /// jitter and deadzone filters).
-    fn how_for_with_config(&self, id: gilrs::GamepadId, config: Option<&Config>) -> How {
+    /// jitter and deadzone filters). For a suppressed `gilrs` pad whose controller is owned by Raw
+    /// HID, resolves the active Raw HID pad's `DeviceId` so standby filtering matches its `exact`
+    /// setting.
+    fn how_for_with_config(
+        &self,
+        id: gilrs::GamepadId,
+        gp: &gilrs::Gamepad<'_>,
+        config: Option<&Config>,
+    ) -> How {
         let cfg = config.unwrap_or(&self.config);
-        self.pads
+        if let Some(p) = self
+            .pads
             .iter()
             .find(|p| p.backend == PadBackend::Gilrs(id))
-            .map_or(How::Pad { exact: false }, |p| how(cfg, &p.device, p.model))
+        {
+            return how(cfg, &p.device, p.model);
+        }
+        if let Some((v, p)) = gp.vendor_id().zip(gp.product_id()) {
+            let uuid = raw_hid::device_uuid(v, p);
+            if let Some(pad) = self.pads.iter().find(|pad| {
+                matches!(pad.backend, PadBackend::RawHid(_))
+                    && matches!(pad.device, DeviceId::Gamepad { uuid: u, .. } if u == uuid)
+            }) {
+                return how(cfg, &pad.device, pad.model);
+            }
+        }
+        How::Pad { exact: false }
     }
 
-    /// Reconciles connected Raw HID and gilrs gamepads: suppresses any gilrs device whose
-    /// `(vendor_id, product_id)` is claimed by Raw HID, assigns stable ordinals, and drops
-    /// disconnected devices.
+    /// Reconciles connected Raw HID and gilrs gamepads: restricts Raw HID takeover to single-pad
+    /// unambiguous matches, preserves `DeviceId` ordinals across Raw HID <-> gilrs handoffs, and
+    /// drops disconnected devices.
     fn connect_with_gilrs(&mut self, g: Option<&gilrs::Gilrs>) {
-        self.rebuild_raw_claimed(g);
-        let mut connected = std::mem::take(&mut self.connected_scratch);
-        let mut connected_raw = std::mem::take(&mut self.connected_raw_scratch);
-        let mut suppressed = std::mem::take(&mut self.suppressed_gilrs_scratch);
-        connected.clear();
-        connected_raw.clear();
-        suppressed.clear();
-
+        self.gilrs_entries_scratch.clear();
         if let Some(g) = g {
             for (id, gp) in g.gamepads() {
                 // The adapter, where gilrs sees it (macOS's HID driver), is the adapter's to
@@ -434,131 +445,38 @@ impl Inputs {
                 if is_adapter(&gp) {
                     continue;
                 }
-                // Any controller unambiguously owned by verified Windows Raw Input is suppressed
-                // from gilrs so it never produces double input or a duplicate device entry.
-                if raw_hid::is_claimed_vid_pid(
-                    &self.raw_claimed_scratch,
-                    gp.vendor_id(),
-                    gp.product_id(),
-                ) {
-                    suppressed.push(id);
-                    let raw_id = usize::from(id);
-                    self.seen_pads.retain(|(k, _)| *k != PadKey::Gilrs(raw_id));
-                    self.pads.retain(|p| p.backend != PadBackend::Gilrs(id));
-                    self.taps.retain(|t| t.0 != raw_id);
-                    self.ui_taps.retain(|t| t.0 != raw_id);
-                    continue;
-                }
-                connected.push(id);
-                if !self.pads.iter().any(|p| p.backend == PadBackend::Gilrs(id)) {
-                    let model = gp
-                        .vendor_id()
-                        .zip(gp.product_id())
-                        .and_then(|(v, p)| boxes::model(v, p));
-                    let uuid = gp.uuid();
-                    let device = |nth| match model {
-                        Some(m) => DeviceId::Box {
-                            vendor: m.vendor,
-                            product: m.product,
-                            nth,
-                        },
-                        None => DeviceId::Gamepad { uuid, nth },
-                    };
-                    let key = PadKey::Gilrs(usize::from(id));
-                    let nth = assign_pad_ordinal(
-                        key,
-                        &device,
-                        &self.pads,
-                        &self.seen_pads,
-                        !cfg!(target_os = "macos"),
-                    );
-                    let assigned = device(nth);
-                    if cfg!(target_os = "macos") {
-                        // On macOS, gilrs assigns a fresh GamepadId on every reconnect, so drop
-                        // any stale disconnected entry that previously held this ordinal to keep
-                        // `seen_pads` bounded and unambiguous.
-                        self.seen_pads.retain(|(k, d)| *k != key && *d != assigned);
-                        self.seen_pads.push((key, assigned.clone()));
-                    } else if let Some(slot) = self.seen_pads.iter_mut().find(|(k, _)| *k == key) {
-                        slot.1 = assigned.clone();
-                    } else {
-                        self.seen_pads.push((key, assigned.clone()));
-                    }
-                    let name = |base: &str| match nth {
-                        0 => base.to_owned(),
-                        n => format!("{base} ({})", n + 1),
-                    };
-                    let names = (name(gp.name()), model.map(|m| name(m.name)));
-                    self.pads.push(Pad {
-                        backend: PadBackend::Gilrs(id),
-                        device: assigned,
-                        model,
-                        names,
-                    });
-                }
-            }
-        }
-
-        for i in 0..self.raw_snapshot_scratch.len() {
-            let snap = self.raw_snapshot_scratch[i];
-            if !snap.has_report
-                || !self
-                    .raw_claimed_scratch
-                    .contains(&(snap.vendor_id, snap.product_id))
-            {
-                continue;
-            }
-            connected_raw.push(snap.key);
-            if !self
-                .pads
-                .iter()
-                .any(|p| p.backend == PadBackend::RawHid(snap.key))
-            {
-                let uuid = raw_hid::device_uuid(snap.vendor_id, snap.product_id);
-                let device = |nth| DeviceId::Gamepad { uuid, nth };
-                let key = PadKey::RawHid(snap.key);
-                let nth = assign_pad_ordinal(key, &device, &self.pads, &self.seen_pads, true);
-                let assigned = device(nth);
-                if let Some(slot) = self.seen_pads.iter_mut().find(|(k, _)| *k == key) {
-                    slot.1 = assigned.clone();
-                } else {
-                    self.seen_pads.push((key, assigned.clone()));
-                }
-                let base_name = self
-                    .raw_hid
-                    .as_ref()
-                    .and_then(|r| r.device_name(snap.key))
-                    .unwrap_or_else(|| {
-                        raw_hid::fallback_device_name(snap.vendor_id, snap.product_id)
-                    });
-                let display_name = match nth {
-                    0 => base_name,
-                    n => format!("{base_name} ({})", n + 1),
-                };
-                self.pads.push(Pad {
-                    backend: PadBackend::RawHid(snap.key),
-                    device: assigned,
-                    model: None,
-                    names: (display_name, None),
+                self.gilrs_entries_scratch.push(GilrsDescriptor {
+                    id,
+                    raw_id: usize::from(id),
+                    vendor_id: gp.vendor_id(),
+                    product_id: gp.product_id(),
+                    uuid: gp.uuid(),
                 });
             }
         }
-
-        self.pads.retain(|p| match p.backend {
-            PadBackend::Gilrs(id) => connected.contains(&id),
-            PadBackend::RawHid(key) => connected_raw.contains(&key),
-        });
-        self.pads.sort_by_key(|p| match p.backend {
-            PadBackend::RawHid(key) => (0u8, connected_raw.iter().position(|&c| c == key)),
-            PadBackend::Gilrs(id) => (1u8, connected.iter().position(|&c| c == id)),
-        });
-        self.taps
-            .retain(|t| connected.iter().any(|&c| usize::from(c) == t.0));
-        self.ui_taps
-            .retain(|t| connected.iter().any(|&c| usize::from(c) == t.0));
-        self.connected_scratch = connected;
-        self.connected_raw_scratch = connected_raw;
-        self.suppressed_gilrs_scratch = suppressed;
+        let raw_hid = self.raw_hid.as_ref();
+        let mut state = ReconcileState {
+            pads: &mut self.pads,
+            seen_pads: &mut self.seen_pads,
+            connected: &mut self.connected_scratch,
+            connected_raw: &mut self.connected_raw_scratch,
+            suppressed: &mut self.suppressed_gilrs_scratch,
+            gilrs_vid_pids: &mut self.gilrs_vid_pids_scratch,
+            raw_claimed: &mut self.raw_claimed_scratch,
+            taps: &mut self.taps,
+            ui_taps: &mut self.ui_taps,
+        };
+        reconcile_pads(
+            &mut state,
+            &self.gilrs_entries_scratch,
+            &self.raw_snapshot_scratch,
+            |id| {
+                g.map(|g| g.gamepad(id).name().to_owned())
+                    .unwrap_or_default()
+            },
+            |key| raw_hid.and_then(|r| r.device_name(key)),
+            !cfg!(target_os = "macos"),
+        );
     }
 
     /// Fills `self.present_scratch` with the devices present, in [`Ports::assign`]'s order:
@@ -709,6 +627,7 @@ impl Inputs {
                         let b = self.bindings(d);
                         let filtered = raw_hid::FilteredRawState {
                             state: &snap.state,
+                            filtered_axes: &snap.filtered_axes,
                             exact,
                         };
                         Some(b.pad(&bindings::GamepadReader {
@@ -1017,6 +936,287 @@ fn motors(playing: &[(DeviceId, Option<u8>)], on: [bool; 4]) -> [bool; 4] {
     m
 }
 
+#[derive(Clone, Copy)]
+enum GilrsEventAction {
+    ButtonPressed(gilrs::Button),
+    Disconnected,
+    Other,
+}
+
+struct TapState<'a> {
+    taps: &'a mut Vec<(usize, gilrs::Button)>,
+    ui_taps: &'a mut Vec<(usize, gilrs::Button)>,
+    newest: &'a mut Option<SystemTime>,
+}
+
+/// Routes a filtered `gilrs` event: ALWAYS invokes `on_update` (`g.update(&ev)`) so `gilrs`'s
+/// standby state stays current even while Raw HID owns the controller, and only records gameplay/UI
+/// taps, disconnect pad removal, and event age when not suppressed.
+#[allow(clippy::too_many_arguments)]
+fn route_gilrs_event(
+    action: GilrsEventAction,
+    raw_id: usize,
+    time: SystemTime,
+    suppressed: bool,
+    ui: bool,
+    taps: &mut TapState<'_>,
+    on_update: impl FnOnce(),
+    on_disconnect: impl FnOnce(),
+) {
+    on_update();
+    if suppressed {
+        return;
+    }
+    match action {
+        GilrsEventAction::ButtonPressed(b) => {
+            if ui {
+                taps.ui_taps.push((raw_id, b));
+            } else {
+                taps.taps.push((raw_id, b));
+            }
+        }
+        GilrsEventAction::Disconnected => {
+            taps.taps.retain(|t| t.0 != raw_id);
+            taps.ui_taps.retain(|t| t.0 != raw_id);
+            on_disconnect();
+        }
+        GilrsEventAction::Other => {}
+    }
+    *taps.newest = (*taps.newest).max(Some(time));
+}
+
+struct ReconcileState<'a, G> {
+    pads: &'a mut Vec<Pad<G>>,
+    seen_pads: &'a mut Vec<(PadKey, DeviceId)>,
+    connected: &'a mut Vec<G>,
+    connected_raw: &'a mut Vec<u64>,
+    suppressed: &'a mut Vec<G>,
+    gilrs_vid_pids: &'a mut Vec<(Option<u16>, Option<u16>)>,
+    raw_claimed: &'a mut Vec<(u16, u16)>,
+    taps: &'a mut Vec<(usize, gilrs::Button)>,
+    ui_taps: &'a mut Vec<(usize, gilrs::Button)>,
+}
+
+/// Reconciles active `gilrs` and Raw HID gamepads:
+/// 1. Computes single-pad unambiguous Raw HID claims (`raw_total == 1 && raw_verified == 1 && gilrs_count <= 1`).
+/// 2. Removes outgoing Raw HID pads (capturing their `DeviceId`s and clearing their `seen_pads`
+///    entries) BEFORE rebuilding `gilrs` pads so a Raw HID -> `gilrs` handoff reuses `nth == 0`
+///    instead of bumping to `nth == 1`.
+/// 3. Suppresses claimed `gilrs` pads (capturing their `DeviceId`s for the incoming Raw HID pad)
+///    and transfers `DeviceId` ordinals cleanly in both directions.
+fn reconcile_pads<G: Copy + PartialEq>(
+    state: &mut ReconcileState<'_, G>,
+    gilrs_entries: &[GilrsDescriptor<G>],
+    raw_snapshots: &[raw_hid::DeviceSnapshot],
+    gilrs_name: impl Fn(G) -> String,
+    device_name: impl Fn(u64) -> Option<String>,
+    stable_backend_ids: bool,
+) {
+    state.gilrs_vid_pids.clear();
+    for gp in gilrs_entries {
+        state.gilrs_vid_pids.push((gp.vendor_id, gp.product_id));
+    }
+    raw_hid::unambiguously_claimed_vid_pids(raw_snapshots, state.gilrs_vid_pids, state.raw_claimed);
+
+    state.connected.clear();
+    state.connected_raw.clear();
+    state.suppressed.clear();
+
+    for snap in raw_snapshots {
+        if snap.has_report
+            && state
+                .raw_claimed
+                .contains(&(snap.vendor_id, snap.product_id))
+        {
+            state.connected_raw.push(snap.key);
+        }
+    }
+
+    // Remove outgoing Raw HID pads BEFORE processing `gilrs` so a pad handing back from Raw HID
+    // to `gilrs` reclaims its exact `DeviceId` / ordinal (`nth == 0`) instead of bumping to 1.
+    let mut handoff_from_raw: Vec<DeviceId> = Vec::new();
+    let connected_raw = &state.connected_raw;
+    state.pads.retain(|p| {
+        if let PadBackend::RawHid(key) = p.backend
+            && !connected_raw.contains(&key)
+        {
+            if matches!(p.device, DeviceId::Gamepad { .. }) {
+                handoff_from_raw.push(p.device.clone());
+            }
+            state.seen_pads.retain(|(k, _)| *k != PadKey::RawHid(key));
+            return false;
+        }
+        true
+    });
+
+    let mut handoff_from_gilrs: Vec<DeviceId> = Vec::new();
+    for gp in gilrs_entries {
+        if raw_hid::is_claimed_vid_pid(state.raw_claimed, gp.vendor_id, gp.product_id) {
+            state.suppressed.push(gp.id);
+            if let Some(existing) = state
+                .pads
+                .iter()
+                .find(|p| p.backend == PadBackend::Gilrs(gp.id))
+                && matches!(existing.device, DeviceId::Gamepad { .. })
+            {
+                handoff_from_gilrs.push(existing.device.clone());
+            }
+            state
+                .seen_pads
+                .retain(|(k, _)| *k != PadKey::Gilrs(gp.raw_id));
+            state.pads.retain(|p| p.backend != PadBackend::Gilrs(gp.id));
+            state.taps.retain(|t| t.0 != gp.raw_id);
+            state.ui_taps.retain(|t| t.0 != gp.raw_id);
+            continue;
+        }
+        state.connected.push(gp.id);
+        if !state
+            .pads
+            .iter()
+            .any(|p| p.backend == PadBackend::Gilrs(gp.id))
+        {
+            let model = gp
+                .vendor_id
+                .zip(gp.product_id)
+                .and_then(|(v, p)| boxes::model(v, p));
+            let uuid = gp.uuid;
+            let device = |nth| match model {
+                Some(m) => DeviceId::Box {
+                    vendor: m.vendor,
+                    product: m.product,
+                    nth,
+                },
+                None => DeviceId::Gamepad { uuid, nth },
+            };
+            let key = PadKey::Gilrs(gp.raw_id);
+            let transferred_nth = if model.is_none() {
+                handoff_from_raw
+                    .iter()
+                    .position(|d| {
+                        matches!(d, DeviceId::Gamepad { uuid: u, .. } if *u == uuid)
+                            && !state.pads.iter().any(|p| p.device == *d)
+                    })
+                    .and_then(|idx| match handoff_from_raw.remove(idx) {
+                        DeviceId::Gamepad { nth, .. } => Some(nth),
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            let nth = transferred_nth.unwrap_or_else(|| {
+                assign_pad_ordinal_in_use(
+                    key,
+                    &device,
+                    |n| state.pads.iter().any(|p| p.device == device(n)),
+                    state.seen_pads,
+                    stable_backend_ids,
+                )
+            });
+            let assigned = device(nth);
+            if !stable_backend_ids {
+                // On macOS, gilrs assigns a fresh GamepadId on every reconnect, so drop any stale
+                // disconnected entry that previously held this ordinal to keep `seen_pads`
+                // bounded and unambiguous.
+                state.seen_pads.retain(|(k, d)| *k != key && *d != assigned);
+                state.seen_pads.push((key, assigned.clone()));
+            } else if let Some(slot) = state.seen_pads.iter_mut().find(|(k, _)| *k == key) {
+                slot.1 = assigned.clone();
+            } else {
+                state.seen_pads.push((key, assigned.clone()));
+            }
+            let name = |base: &str| match nth {
+                0 => base.to_owned(),
+                n => format!("{base} ({})", n + 1),
+            };
+            let base_name = gilrs_name(gp.id);
+            let names = (name(&base_name), model.map(|m| name(m.name)));
+            state.pads.push(Pad {
+                backend: PadBackend::Gilrs(gp.id),
+                device: assigned,
+                model,
+                names,
+            });
+        }
+    }
+
+    for snap in raw_snapshots {
+        if !snap.has_report
+            || !state
+                .raw_claimed
+                .contains(&(snap.vendor_id, snap.product_id))
+        {
+            continue;
+        }
+        if !state
+            .pads
+            .iter()
+            .any(|p| p.backend == PadBackend::RawHid(snap.key))
+        {
+            let uuid = raw_hid::device_uuid(snap.vendor_id, snap.product_id);
+            let device = |nth| DeviceId::Gamepad { uuid, nth };
+            let key = PadKey::RawHid(snap.key);
+            let transferred_nth = handoff_from_gilrs
+                .iter()
+                .position(|d| {
+                    matches!(d, DeviceId::Gamepad { uuid: u, .. } if *u == uuid)
+                        && !state.pads.iter().any(|p| p.device == *d)
+                })
+                .and_then(|idx| match handoff_from_gilrs.remove(idx) {
+                    DeviceId::Gamepad { nth, .. } => Some(nth),
+                    _ => None,
+                });
+            let nth = transferred_nth.unwrap_or_else(|| {
+                assign_pad_ordinal_in_use(
+                    key,
+                    &device,
+                    |n| state.pads.iter().any(|p| p.device == device(n)),
+                    state.seen_pads,
+                    true,
+                )
+            });
+            let assigned = device(nth);
+            if let Some(slot) = state.seen_pads.iter_mut().find(|(k, _)| *k == key) {
+                slot.1 = assigned.clone();
+            } else {
+                state.seen_pads.push((key, assigned.clone()));
+            }
+            let base_name = device_name(snap.key)
+                .unwrap_or_else(|| raw_hid::fallback_device_name(snap.vendor_id, snap.product_id));
+            let display_name = match nth {
+                0 => base_name,
+                n => format!("{base_name} ({})", n + 1),
+            };
+            state.pads.push(Pad {
+                backend: PadBackend::RawHid(snap.key),
+                device: assigned,
+                model: None,
+                names: (display_name, None),
+            });
+        }
+    }
+
+    let connected = &state.connected;
+    let connected_raw = &state.connected_raw;
+    state.pads.retain(|p| match p.backend {
+        PadBackend::Gilrs(id) => connected.contains(&id),
+        PadBackend::RawHid(key) => connected_raw.contains(&key),
+    });
+    state.pads.sort_by_key(|p| match p.backend {
+        PadBackend::RawHid(key) => (0u8, connected_raw.iter().position(|&c| c == key)),
+        PadBackend::Gilrs(id) => (1u8, connected.iter().position(|&c| c == id)),
+    });
+    state.taps.retain(|t| {
+        gilrs_entries
+            .iter()
+            .any(|gp| connected.contains(&gp.id) && gp.raw_id == t.0)
+    });
+    state.ui_taps.retain(|t| {
+        gilrs_entries
+            .iter()
+            .any(|gp| connected.contains(&gp.id) && gp.raw_id == t.0)
+    });
+}
+
 /// Chooses the ordinal (`nth`) for a newly connected gamepad with backend id `raw_id`: if this
 /// backend id previously belonged to the same device kind in this session and that ordinal is not
 /// currently held by another connected pad, reclaim it. When `stable_backend_ids` is true
@@ -1025,6 +1225,7 @@ fn motors(playing: &[(DeviceId, Option<u8>)], on: [bool; 4]) -> [bool; 4] {
 /// When `stable_backend_ids` is false (macOS, where gilrs assigns a fresh id on every reconnect),
 /// reuse the lowest currently-unconnected ordinal so reconnecting a pad keeps its bindings and
 /// port.
+#[cfg(test)]
 fn assign_pad_ordinal<K: Copy + PartialEq>(
     raw_id: K,
     device: &impl Fn(u8) -> DeviceId,
@@ -1032,7 +1233,22 @@ fn assign_pad_ordinal<K: Copy + PartialEq>(
     seen: &[(K, DeviceId)],
     stable_backend_ids: bool,
 ) -> u8 {
-    let in_use = |n: u8| connected.iter().any(|p| p.device == device(n));
+    assign_pad_ordinal_in_use(
+        raw_id,
+        device,
+        |n| connected.iter().any(|p| p.device == device(n)),
+        seen,
+        stable_backend_ids,
+    )
+}
+
+fn assign_pad_ordinal_in_use<K: Copy + PartialEq>(
+    raw_id: K,
+    device: &impl Fn(u8) -> DeviceId,
+    in_use: impl Fn(u8) -> bool,
+    seen: &[(K, DeviceId)],
+    stable_backend_ids: bool,
+) -> u8 {
     if let Some((_, prev)) = seen.iter().find(|(k, _)| *k == raw_id) {
         let prev_nth = match prev {
             DeviceId::Gamepad { nth, .. } | DeviceId::Box { nth, .. } => Some(*nth),
@@ -1272,6 +1488,7 @@ mod tests {
             raw_snapshot_scratch: Vec::new(),
             raw_claimed_scratch: Vec::new(),
             gilrs_vid_pids_scratch: Vec::new(),
+            gilrs_entries_scratch: Vec::new(),
             suppressed_gilrs_scratch: Vec::new(),
             present_scratch: Vec::new(),
             ports_scratch: Vec::new(),
@@ -1709,15 +1926,15 @@ mod tests {
     #[test]
     fn raw_hid_dualsense_reads_rebinds_exact_mode_and_hotplug_recovery() {
         let mut inputs = keyboard_only();
-        let key_a = raw_hid::device_key_from_path(r"\\?\HID#VID_054C&PID_0CE6#portA");
-        let key_b = raw_hid::device_key_from_path(r"\\?\HID#VID_054C&PID_0CE6#portB");
-        let dev0 = DeviceId::Gamepad {
+        let key_ds = raw_hid::device_key_from_path(r"\\?\HID#VID_054C&PID_0CE6#portA");
+        let key_ds4 = raw_hid::device_key_from_path(r"\\?\HID#VID_054C&PID_09CC#portB");
+        let dev_ds = DeviceId::Gamepad {
             uuid: raw_hid::device_uuid(raw_hid::VID_SONY, raw_hid::PID_DUALSENSE),
             nth: 0,
         };
-        let dev1 = DeviceId::Gamepad {
-            uuid: raw_hid::device_uuid(raw_hid::VID_SONY, raw_hid::PID_DUALSENSE),
-            nth: 1,
+        let dev_ds4 = DeviceId::Gamepad {
+            uuid: raw_hid::device_uuid(raw_hid::VID_SONY, raw_hid::PID_DS4_V2),
+            nth: 0,
         };
 
         // Inject a DualSense USB report with slight stick deflection (0.05 -> inside default 0.1
@@ -1726,14 +1943,16 @@ mod tests {
         state.set_axis(gilrs::Axis::LeftStickX, 0.05);
         state.set_button(gilrs::Button::South, true);
         state.set_trigger(gilrs::Button::LeftTrigger2, 1.0);
+        let filtered_axes = *raw_hid::GilrsAxisFilter::from_state(&state).axes();
         let start_tap = 1u32 << raw_hid::button_index(gilrs::Button::Start).unwrap();
 
         // An unverified Raw HID device (`has_report == false`) must not be exposed yet.
         inputs.raw_snapshot_scratch.push(raw_hid::DeviceSnapshot {
-            key: key_a,
+            key: key_ds,
             vendor_id: raw_hid::VID_SONY,
             product_id: raw_hid::PID_DUALSENSE,
             state,
+            filtered_axes,
             taps: start_tap,
             last_report: None,
             has_report: false,
@@ -1744,10 +1963,11 @@ mod tests {
 
         // Once Raw HID decodes a valid report (`has_report == true`), it is claimed and read.
         inputs.raw_snapshot_scratch.push(raw_hid::DeviceSnapshot {
-            key: key_a,
+            key: key_ds,
             vendor_id: raw_hid::VID_SONY,
             product_id: raw_hid::PID_DUALSENSE,
             state,
+            filtered_axes,
             taps: start_tap,
             last_report: Some(Instant::now()),
             has_report: true,
@@ -1766,10 +1986,10 @@ mod tests {
 
         // Enable "No deadzone, exact" and rebind East -> A: exact mode passes 0.05 through.
         let mut cfg = Config::default();
-        cfg.set_exact(&dev0, true);
+        cfg.set_exact(&dev_ds, true);
         let mut rebind = Bindings::gamepad();
         rebind.set(Target::A, Some(Source::Button(gilrs::Button::East)));
-        cfg.set_bindings(&dev0, rebind);
+        cfg.set_bindings(&dev_ds, rebind);
         inputs.set_config(cfg.clone());
 
         let pads_exact = inputs.read();
@@ -1784,34 +2004,35 @@ mod tests {
         inputs.raw_snapshot_scratch[0]
             .state
             .set_axis(gilrs::Axis::RightStickY, -0.8);
-        let active = inputs.active_with_config(&dev0, &cfg);
+        let active = inputs.active_with_config(&dev_ds, &cfg);
         assert!(active.contains(&Source::Button(gilrs::Button::South)));
         assert!(active.contains(&Source::Button(gilrs::Button::Start)));
         assert!(active.contains(&Source::Axis(gilrs::Axis::RightStickY, false)));
 
-        // Plug in a second identical DualSense (key_b -> ordinal 1 on P2).
+        // Plug in a second distinct controller (DS4 -> P2) alongside the DualSense (P1).
         inputs.raw_snapshot_scratch.push(raw_hid::DeviceSnapshot {
-            key: key_b,
+            key: key_ds4,
             vendor_id: raw_hid::VID_SONY,
-            product_id: raw_hid::PID_DUALSENSE,
+            product_id: raw_hid::PID_DS4_V2,
             state: raw_hid::RawGamepadState::default(),
+            filtered_axes: [0.0; bindings::AXES.len()],
             taps: 0,
             last_report: None,
             has_report: true,
         });
         let info = inputs.look(&cfg);
-        assert!(info.iter().any(|d| d.id == dev0 && d.port == Some(0)));
-        assert!(info.iter().any(|d| d.id == dev1 && d.port == Some(1)));
+        assert!(info.iter().any(|d| d.id == dev_ds && d.port == Some(0)));
+        assert!(info.iter().any(|d| d.id == dev_ds4 && d.port == Some(1)));
 
-        // Unplug both, then replug only the second one (key_b): it reclaims ordinal 1 (P2),
-        // leaving ordinal 0 (P1) untouched for key_a.
+        // Unplug both, then replug only the DS4: it keeps P2 while DualSense stays away on P1.
         inputs.raw_snapshot_scratch.clear();
         inputs.read();
         inputs.raw_snapshot_scratch.push(raw_hid::DeviceSnapshot {
-            key: key_b,
+            key: key_ds4,
             vendor_id: raw_hid::VID_SONY,
-            product_id: raw_hid::PID_DUALSENSE,
+            product_id: raw_hid::PID_DS4_V2,
             state: raw_hid::RawGamepadState::default(),
+            filtered_axes: [0.0; bindings::AXES.len()],
             taps: 0,
             last_report: None,
             has_report: true,
@@ -1820,12 +2041,285 @@ mod tests {
         assert!(
             info_after
                 .iter()
-                .any(|d| d.id == dev1 && d.connected && d.port == Some(1))
+                .any(|d| d.id == dev_ds4 && d.connected && d.port == Some(1))
         );
         assert!(
             info_after
                 .iter()
-                .any(|d| d.id == dev0 && !d.connected && d.port == Some(0))
+                .any(|d| d.id == dev_ds && !d.connected && d.port == Some(0))
         );
+    }
+
+    #[test]
+    fn two_identical_pads_stay_on_gilrs_instead_of_raw_hid() {
+        let uuid = raw_hid::device_uuid(raw_hid::VID_SONY, raw_hid::PID_DUALSENSE);
+        let dev0 = DeviceId::Gamepad { uuid, nth: 0 };
+        let dev1 = DeviceId::Gamepad { uuid, nth: 1 };
+        let key_a = raw_hid::device_key_from_path(r"\\?\HID#VID_054C&PID_0CE6#portA");
+        let key_b = raw_hid::device_key_from_path(r"\\?\HID#VID_054C&PID_0CE6#portB");
+
+        let mut pads: Vec<Pad<usize>> = Vec::new();
+        let mut seen_pads = Vec::new();
+        let mut connected = Vec::new();
+        let mut connected_raw = Vec::new();
+        let mut suppressed = Vec::new();
+        let mut gilrs_vid_pids = Vec::new();
+        let mut raw_claimed = Vec::new();
+        let mut taps = Vec::new();
+        let mut ui_taps = Vec::new();
+
+        let gilrs_two = [
+            GilrsDescriptor {
+                id: 10,
+                raw_id: 10,
+                vendor_id: Some(raw_hid::VID_SONY),
+                product_id: Some(raw_hid::PID_DUALSENSE),
+                uuid,
+            },
+            GilrsDescriptor {
+                id: 20,
+                raw_id: 20,
+                vendor_id: Some(raw_hid::VID_SONY),
+                product_id: Some(raw_hid::PID_DUALSENSE),
+                uuid,
+            },
+        ];
+        let mk_snap = |key| raw_hid::DeviceSnapshot {
+            key,
+            vendor_id: raw_hid::VID_SONY,
+            product_id: raw_hid::PID_DUALSENSE,
+            state: raw_hid::RawGamepadState::default(),
+            filtered_axes: [0.0; bindings::AXES.len()],
+            taps: 0,
+            last_report: Some(Instant::now()),
+            has_report: true,
+        };
+        let raw_two = [mk_snap(key_a), mk_snap(key_b)];
+
+        let mut state = ReconcileState {
+            pads: &mut pads,
+            seen_pads: &mut seen_pads,
+            connected: &mut connected,
+            connected_raw: &mut connected_raw,
+            suppressed: &mut suppressed,
+            gilrs_vid_pids: &mut gilrs_vid_pids,
+            raw_claimed: &mut raw_claimed,
+            taps: &mut taps,
+            ui_taps: &mut ui_taps,
+        };
+        reconcile_pads(
+            &mut state,
+            &gilrs_two,
+            &raw_two,
+            |_| "DualSense Wireless Controller".to_owned(),
+            |_| None,
+            true,
+        );
+
+        assert!(raw_claimed.is_empty());
+        assert!(suppressed.is_empty());
+        assert!(connected_raw.is_empty());
+        assert_eq!(pads.len(), 2);
+        assert_eq!(pads[0].backend, PadBackend::Gilrs(10));
+        assert_eq!(pads[0].device, dev0);
+        assert_eq!(pads[1].backend, PadBackend::Gilrs(20));
+        assert_eq!(pads[1].device, dev1);
+    }
+
+    #[test]
+    fn raw_hid_single_pad_handoff_preserves_device_id_and_gilrs_standby_state() {
+        let uuid = raw_hid::device_uuid(raw_hid::VID_SONY, raw_hid::PID_DUALSENSE);
+        let dev0 = DeviceId::Gamepad { uuid, nth: 0 };
+        let dev1 = DeviceId::Gamepad { uuid, nth: 1 };
+        let key_a = raw_hid::device_key_from_path(r"\\?\HID#VID_054C&PID_0CE6#portA");
+
+        let mut pads: Vec<Pad<usize>> = Vec::new();
+        let mut seen_pads = Vec::new();
+        let mut connected = Vec::new();
+        let mut connected_raw = Vec::new();
+        let mut suppressed = Vec::new();
+        let mut gilrs_vid_pids = Vec::new();
+        let mut raw_claimed = Vec::new();
+        let mut taps = Vec::new();
+        let mut ui_taps = Vec::new();
+
+        let gilrs_one = [GilrsDescriptor {
+            id: 10,
+            raw_id: 10,
+            vendor_id: Some(raw_hid::VID_SONY),
+            product_id: Some(raw_hid::PID_DUALSENSE),
+            uuid,
+        }];
+        let raw_unverified = [raw_hid::DeviceSnapshot {
+            key: key_a,
+            vendor_id: raw_hid::VID_SONY,
+            product_id: raw_hid::PID_DUALSENSE,
+            state: raw_hid::RawGamepadState::default(),
+            filtered_axes: [0.0; bindings::AXES.len()],
+            taps: 0,
+            last_report: None,
+            has_report: false,
+        }];
+        let raw_verified = [raw_hid::DeviceSnapshot {
+            has_report: true,
+            last_report: Some(Instant::now()),
+            ..raw_unverified[0]
+        }];
+        let ds_name = |_| "DualSense Wireless Controller".to_owned();
+
+        // 1. Starts on gilrs (`nth == 0`).
+        {
+            let mut state = ReconcileState {
+                pads: &mut pads,
+                seen_pads: &mut seen_pads,
+                connected: &mut connected,
+                connected_raw: &mut connected_raw,
+                suppressed: &mut suppressed,
+                gilrs_vid_pids: &mut gilrs_vid_pids,
+                raw_claimed: &mut raw_claimed,
+                taps: &mut taps,
+                ui_taps: &mut ui_taps,
+            };
+            reconcile_pads(
+                &mut state,
+                &gilrs_one,
+                &raw_unverified,
+                ds_name,
+                |_| None,
+                true,
+            );
+        }
+        assert_eq!(pads.len(), 1);
+        assert_eq!(pads[0].backend, PadBackend::Gilrs(10));
+        assert_eq!(pads[0].device, dev0);
+        assert!(suppressed.is_empty());
+
+        // 2. Transitions gilrs -> Raw HID: preserves `dev0` (`nth == 0`) and marks gilrs(10) suppressed.
+        {
+            let mut state = ReconcileState {
+                pads: &mut pads,
+                seen_pads: &mut seen_pads,
+                connected: &mut connected,
+                connected_raw: &mut connected_raw,
+                suppressed: &mut suppressed,
+                gilrs_vid_pids: &mut gilrs_vid_pids,
+                raw_claimed: &mut raw_claimed,
+                taps: &mut taps,
+                ui_taps: &mut ui_taps,
+            };
+            reconcile_pads(
+                &mut state,
+                &gilrs_one,
+                &raw_verified,
+                ds_name,
+                |_| None,
+                true,
+            );
+        }
+        assert_eq!(pads.len(), 1);
+        assert_eq!(pads[0].backend, PadBackend::RawHid(key_a));
+        assert_eq!(pads[0].device, dev0);
+        assert_eq!(suppressed, vec![10]);
+
+        // 3. While Raw HID owns the pad, gilrs events STILL update standby state via `route_gilrs_event`
+        // without emitting duplicate taps or gamepad age.
+        let mut standby_south_pressed = false;
+        let mut newest: Option<SystemTime> = None;
+        let mut tap_state = TapState {
+            taps: &mut taps,
+            ui_taps: &mut ui_taps,
+            newest: &mut newest,
+        };
+        route_gilrs_event(
+            GilrsEventAction::ButtonPressed(gilrs::Button::South),
+            10,
+            SystemTime::now(),
+            suppressed.contains(&10),
+            false,
+            &mut tap_state,
+            || standby_south_pressed = true,
+            || panic!("ButtonPressed must not trigger disconnect"),
+        );
+        assert!(
+            standby_south_pressed,
+            "suppressed gilrs pad must still update its standby state via g.update"
+        );
+        assert!(taps.is_empty(), "suppressed gilrs pad must not emit taps");
+        assert!(newest.is_none(), "suppressed gilrs pad must not update age");
+
+        // 4. Transitions Raw HID -> gilrs (Raw HID drops out): must preserve `dev0` (`nth == 0`),
+        // NOT bump to `nth == 1`, and standby state remains current (`standby_south_pressed == true`).
+        {
+            let mut state = ReconcileState {
+                pads: &mut pads,
+                seen_pads: &mut seen_pads,
+                connected: &mut connected,
+                connected_raw: &mut connected_raw,
+                suppressed: &mut suppressed,
+                gilrs_vid_pids: &mut gilrs_vid_pids,
+                raw_claimed: &mut raw_claimed,
+                taps: &mut taps,
+                ui_taps: &mut ui_taps,
+            };
+            reconcile_pads(&mut state, &gilrs_one, &[], ds_name, |_| None, true);
+        }
+        assert_eq!(pads.len(), 1);
+        assert_eq!(pads[0].backend, PadBackend::Gilrs(10));
+        assert_eq!(
+            pads[0].device, dev0,
+            "Raw HID -> gilrs handoff must preserve nth == 0 instead of bumping to 1"
+        );
+        assert!(suppressed.is_empty());
+        assert!(standby_south_pressed);
+
+        // 5. Re-claim on Raw HID, then plug in a 2nd identical DualSense: Raw HID hands back
+        // pad 10 with `dev0` (`nth == 0`) while new pad 20 gets `dev1` (`nth == 1`).
+        {
+            let mut state = ReconcileState {
+                pads: &mut pads,
+                seen_pads: &mut seen_pads,
+                connected: &mut connected,
+                connected_raw: &mut connected_raw,
+                suppressed: &mut suppressed,
+                gilrs_vid_pids: &mut gilrs_vid_pids,
+                raw_claimed: &mut raw_claimed,
+                taps: &mut taps,
+                ui_taps: &mut ui_taps,
+            };
+            reconcile_pads(
+                &mut state,
+                &gilrs_one,
+                &raw_verified,
+                ds_name,
+                |_| None,
+                true,
+            );
+            assert_eq!(state.pads[0].backend, PadBackend::RawHid(key_a));
+            assert_eq!(state.pads[0].device, dev0);
+
+            let gilrs_two = [
+                gilrs_one[0],
+                GilrsDescriptor {
+                    id: 20,
+                    raw_id: 20,
+                    vendor_id: Some(raw_hid::VID_SONY),
+                    product_id: Some(raw_hid::PID_DUALSENSE),
+                    uuid,
+                },
+            ];
+            reconcile_pads(
+                &mut state,
+                &gilrs_two,
+                &raw_verified,
+                ds_name,
+                |_| None,
+                true,
+            );
+        }
+        assert_eq!(pads.len(), 2);
+        assert_eq!(pads[0].backend, PadBackend::Gilrs(10));
+        assert_eq!(pads[0].device, dev0);
+        assert_eq!(pads[1].backend, PadBackend::Gilrs(20));
+        assert_eq!(pads[1].device, dev1);
     }
 }

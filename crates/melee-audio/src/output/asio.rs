@@ -884,6 +884,7 @@ struct RenderState {
     channels: [Option<ChannelTarget>; 2],
     channel_count: usize,
     buffer_frames: usize,
+    control: Option<Arc<Control>>,
 }
 
 // SAFETY: `RenderState` is only accessed by the single real-time callback guarded by
@@ -986,6 +987,11 @@ fn render_buffer(double_buffer_index: i32) {
     if let Some(state) = unsafe { (*SLOT.render.get()).as_mut() } {
         fill_asio_buffers(state, buf_idx);
         SLOT.callback_count.fetch_add(1, Ordering::Relaxed);
+        if let Some(ctl) = &state.control
+            && !ctl.asio_first_callback_seen.load(Ordering::Relaxed)
+        {
+            ctl.asio_first_callback_seen.store(true, Ordering::Release);
+        }
     }
 
     // Notify the driver immediately if it supports `outputReady()`.
@@ -1167,8 +1173,39 @@ const TEARDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const ASIO_STALL_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_REOPEN_FAILURES: u32 = 3;
 
+/// Poisons the global ASIO callback slot from outside the vendor STA thread (e.g., when the
+/// external startup watchdog abandons a worker wedged inside vendor `init()`/`stop()`) so any
+/// subsequent ASIO open refuses immediately without blocking on `ASIO_OWNER_LOCK`.
+pub(super) fn poison_slot_external() {
+    SLOT.render_ready.store(false, Ordering::Release);
+    SLOT.state.fetch_and(!ACTIVE_BIT, Ordering::AcqRel);
+    SLOT.state.fetch_or(POISONED_BIT, Ordering::AcqRel);
+}
+
+#[cfg(test)]
+pub(super) fn test_slot_lock() -> MutexGuard<'static, ()> {
+    tests::TEST_SLOT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(super) fn is_slot_poisoned() -> bool {
+    SLOT.state.load(Ordering::Acquire) & POISONED_BIT != 0
+}
+
+#[cfg(test)]
+pub(super) fn reset_test_slot() {
+    let _owner = ASIO_OWNER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    SLOT.render_ready.store(false, Ordering::Release);
+    SLOT.state.store(0, Ordering::Release);
+    // SAFETY: caller holds `TEST_SLOT_LOCK` and no callbacks are active.
+    unsafe {
+        *SLOT.render.get() = None;
+    }
+}
+
 pub(crate) struct AsioSession {
-    _owner_lock: MutexGuard<'static, ()>,
     driver: Option<AsioDriver>,
     slot_acquired: bool,
     buffers_created: bool,
@@ -1181,6 +1218,9 @@ pub(crate) struct AsioSession {
     driver_name: String,
     clsid: GUID,
     ring: Arc<Ring>,
+    /// Declared last so Rust drops `driver` (invoking COM `Release()`) while `ASIO_OWNER_LOCK` is
+    /// still held, preventing a replacement session from racing teardown.
+    _owner_lock: MutexGuard<'static, ()>,
 }
 
 impl AsioSession {
@@ -1197,6 +1237,7 @@ impl AsioSession {
     ///
     /// # Safety
     /// Must be called on the STA thread that created `driver`.
+    #[cfg(test)]
     pub(crate) unsafe fn open_driver(
         driver: AsioDriver,
         display_name: String,
@@ -1204,7 +1245,28 @@ impl AsioSession {
         sys_handle: *mut c_void,
         ring: Arc<Ring>,
     ) -> Result<Self, String> {
+        unsafe {
+            Self::open_driver_with_control(driver, display_name, clsid, sys_handle, ring, None)
+        }
+    }
+
+    /// Like [`Self::open_driver`], optionally attaching `control` so the first real audio callback
+    /// signals `asio_first_callback_seen` lock-free to the external startup watchdog.
+    ///
+    /// # Safety
+    /// Must be called on the STA thread that created `driver`.
+    pub(crate) unsafe fn open_driver_with_control(
+        driver: AsioDriver,
+        display_name: String,
+        clsid: GUID,
+        sys_handle: *mut c_void,
+        ring: Arc<Ring>,
+        control: Option<Arc<Control>>,
+    ) -> Result<Self, String> {
         let owner_lock = ASIO_OWNER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Rebind after acquiring `owner_lock` so any early error drops `driver` (`Release()`)
+        // while `ASIO_OWNER_LOCK` is still held.
+        let driver = driver;
 
         // Refuse immediately if the slot is poisoned or still draining from an earlier hanging
         // callback; never touch `SLOT` fields or initialize a new driver while `state != 0`.
@@ -1284,7 +1346,6 @@ impl AsioSession {
             // Build the session guard now so any failure from `createBuffers` onward cleans up
             // deterministically via `Drop`.
             let mut session = Self {
-                _owner_lock: owner_lock,
                 driver: Some(driver),
                 slot_acquired: false,
                 buffers_created: false,
@@ -1297,6 +1358,7 @@ impl AsioSession {
                 driver_name,
                 clsid,
                 ring,
+                _owner_lock: owner_lock,
             };
 
             // Atomically claim the callback slot BEFORE `createBuffers` (drivers may call
@@ -1354,6 +1416,7 @@ impl AsioSession {
                 channels,
                 channel_count,
                 buffer_frames: buffer_frames as usize,
+                control,
             });
             SLOT.output_ready_driver
                 .store(session.driver().as_ptr(), Ordering::Release);
@@ -1398,17 +1461,37 @@ impl AsioSession {
         }
     }
 
+    fn poison_and_leak(&mut self, reason: &str) {
+        // Poison the global slot and intentionally leak the driver, its buffers, and `SLOT.render`
+        // so any hanging or late audio callback cannot UAF or data-race, and any future open falls
+        // back to WASAPI.
+        SLOT.render_ready.store(false, Ordering::Release);
+        SLOT.state.fetch_and(!ACTIVE_BIT, Ordering::AcqRel);
+        SLOT.state.fetch_or(POISONED_BIT, Ordering::AcqRel);
+        self.started = false;
+        self.buffers_created = false;
+        self.slot_acquired = false;
+        if let Some(driver) = self.driver.take() {
+            std::mem::forget(driver);
+        }
+        eprintln!("sound: {reason}; leaking driver and disabling ASIO");
+    }
+
     fn teardown(&mut self) {
         if !self.slot_acquired {
+            // Release COM driver while `ASIO_OWNER_LOCK` is held.
+            drop(self.driver.take());
             return;
         }
         SLOT.output_ready_driver
             .store(null_mut(), Ordering::Release);
+        let mut stop_failed: Option<AsioError> = None;
         if self.started {
             if let Some(driver) = self.driver.as_ref() {
                 // SAFETY: called once on the STA owner thread.
-                unsafe {
-                    let _ = driver.stop();
+                let rc = unsafe { driver.stop() };
+                if !asio_ok(rc) {
+                    stop_failed = Some(rc);
                 }
             }
             self.started = false;
@@ -1422,34 +1505,43 @@ impl AsioSession {
             std::thread::yield_now();
         }
         if SLOT.state.load(Ordering::Acquire) != 0 {
-            // A driver callback is still in flight after the wait. Poison the global slot and
-            // intentionally leak the driver, its buffers, and `SLOT.render` so the hanging audio
-            // thread cannot UAF or data-race, and any future open falls back to WASAPI.
-            SLOT.state.fetch_or(POISONED_BIT, Ordering::AcqRel);
-            self.buffers_created = false;
-            self.slot_acquired = false;
-            if let Some(driver) = self.driver.take() {
-                std::mem::forget(driver);
-            }
-            eprintln!(
-                "sound: ASIO callback failed to exit during teardown; leaking driver and disabling ASIO"
-            );
+            self.poison_and_leak("ASIO callback failed to exit during teardown");
+            return;
+        }
+        if let Some(rc) = stop_failed {
+            // A zero callback refcount only proves no callback was active at this instant; a
+            // driver whose `stop()` failed can still fire a late callback into the shared global
+            // entry points, so poison the slot and preserve driver/buffers/`SLOT.render`.
+            self.poison_and_leak(&format!(
+                "ASIO stop failed during teardown ({})",
+                asio_err_name(rc)
+            ));
             return;
         }
         if self.buffers_created {
             if let Some(driver) = self.driver.as_ref() {
-                // SAFETY: no callbacks are running (`SLOT.state == 0`); safe to dispose buffers.
-                unsafe {
-                    let _ = driver.dispose_buffers();
+                // SAFETY: `stop()` succeeded and no callbacks are running (`SLOT.state == 0`);
+                // safe to dispose buffers.
+                let rc = unsafe { driver.dispose_buffers() };
+                if !asio_ok(rc) {
+                    self.poison_and_leak(&format!(
+                        "ASIO disposeBuffers failed during teardown ({})",
+                        asio_err_name(rc)
+                    ));
+                    return;
                 }
             }
             self.buffers_created = false;
         }
-        // SAFETY: zero callbacks active, `ACTIVE_BIT == 0`, and `ASIO_OWNER_LOCK` is held.
+        // SAFETY: `stop()` and `disposeBuffers()` succeeded, zero callbacks active,
+        // `ACTIVE_BIT == 0`, and `ASIO_OWNER_LOCK` is held.
         unsafe {
             *SLOT.render.get() = None;
         }
         self.slot_acquired = false;
+        // Release the COM driver while `ASIO_OWNER_LOCK` is still held so no new session can race
+        // driver release.
+        drop(self.driver.take());
     }
 }
 
@@ -1492,6 +1584,12 @@ enum PumpExit {
     ReopenNow,
     ReopenAfterReset,
     Stalled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PumpResult {
+    exit: PumpExit,
+    callbacks_seen: u64,
 }
 
 /// Starts the ASIO output worker thread on a dedicated STA COM + MMCSS `"Pro Audio"` thread.
@@ -1575,12 +1673,13 @@ unsafe fn keep(
                     if reopen {
                         ring.restart();
                     }
-                    AsioSession::open_driver(
+                    AsioSession::open_driver_with_control(
                         driver,
                         drv_info.name,
                         drv_info.clsid,
                         sys_handle,
                         ring.clone(),
+                        Some(control.clone()),
                     )
                 })
             },
@@ -1627,7 +1726,6 @@ unsafe fn keep_with(
         let reopen = first.is_none();
         match open_session(&options, reopen) {
             Ok(session) => {
-                reopen_failures = 0;
                 if control.stopping() {
                     drop(session);
                     break;
@@ -1640,11 +1738,19 @@ unsafe fn keep_with(
                     }
                     None => eprintln!("sound: now {} Hz, {}", info.rate, info.describe),
                 }
-                let exit = unsafe {
+                let pump = unsafe {
                     run_pump_with(&session, ring, control, stall_timeout, |opts| {
                         driver_changed(&session, opts)
                     })
                 };
+                let session_played =
+                    pump.callbacks_seen > 0 || SLOT.callback_count.load(Ordering::Relaxed) > 0;
+                if session_played {
+                    control
+                        .asio_first_callback_seen
+                        .store(true, Ordering::Release);
+                    reopen_failures = 0;
+                }
                 drop(session);
                 if SLOT.state.load(Ordering::Acquire) & POISONED_BIT != 0 {
                     if !control.stopping() {
@@ -1653,7 +1759,7 @@ unsafe fn keep_with(
                     }
                     break;
                 }
-                match exit {
+                match pump.exit {
                     PumpExit::Stopped => break,
                     PumpExit::Stalled => {
                         if !control.stopping() {
@@ -1662,8 +1768,23 @@ unsafe fn keep_with(
                         }
                         break;
                     }
-                    PumpExit::ReopenNow => {}
+                    PumpExit::ReopenNow => {
+                        reopen_failures = 0;
+                    }
                     PumpExit::ReopenAfterReset => {
+                        if !session_played {
+                            reopen_failures = reopen_failures.saturating_add(1);
+                            if reopen_failures >= MAX_REOPEN_FAILURES {
+                                if !control.stopping() {
+                                    eprintln!(
+                                        "sound: ASIO driver requested reset {reopen_failures} times without delivering audio; falling back to WASAPI"
+                                    );
+                                    control.asio_fallback.store(true, Ordering::Release);
+                                    return KeepOutcome::FallbackToWasapi;
+                                }
+                                break;
+                            }
+                        }
                         if !control.stopping() {
                             // Brief pause before reopening after an asynchronous driver reset so
                             // the driver finishes settling its hardware buffers.
@@ -1715,32 +1836,36 @@ unsafe fn run_pump_with(
     control: &Arc<Control>,
     base_stall_timeout: Duration,
     mut driver_changed: impl FnMut(&OutputOptions) -> bool,
-) -> PumpExit {
+) -> PumpResult {
     let min_for_buffer =
         Duration::from_secs_f64(f64::from(session.buffer_frames) * 4.0 / f64::from(session.rate));
     let stall_timeout = base_stall_timeout.max(min_for_buffer);
     let mut last_callbacks = SLOT.callback_count.load(Ordering::Relaxed);
     let mut last_progress = Instant::now();
+    let finish = |exit: PumpExit| PumpResult {
+        exit,
+        callbacks_seen: SLOT.callback_count.load(Ordering::Relaxed),
+    };
 
     loop {
         unsafe { pump_sta_messages() };
         if control.stopping() {
-            return PumpExit::Stopped;
+            return finish(PumpExit::Stopped);
         }
         #[cfg(test)]
         if control.failed() {
-            return PumpExit::ReopenAfterReset;
+            return finish(PumpExit::ReopenAfterReset);
         }
         if SLOT.reset_requested.swap(false, Ordering::Acquire) {
             eprintln!("sound: ASIO driver requested reset; reopening");
-            return PumpExit::ReopenAfterReset;
+            return finish(PumpExit::ReopenAfterReset);
         }
         let new_rate_bits = SLOT.sample_rate_changed.swap(0, Ordering::Acquire);
         if new_rate_bits != 0 {
             let new_rate = f64::from_bits(new_rate_bits);
             if new_rate.is_finite() && (new_rate.round() as u32) != session.rate {
                 eprintln!("sound: ASIO sample rate changed to {new_rate:.0} Hz; reopening");
-                return PumpExit::ReopenAfterReset;
+                return finish(PumpExit::ReopenAfterReset);
             }
         }
         if SLOT.resync_requested.swap(false, Ordering::Acquire) {
@@ -1752,14 +1877,19 @@ unsafe fn run_pump_with(
         if control.recheck.swap(false, Ordering::AcqRel) {
             let opts = control.options();
             if !opts.asio {
-                return PumpExit::Stopped;
+                return finish(PumpExit::Stopped);
             }
             if driver_changed(&opts) {
                 eprintln!("sound: the ASIO driver changed");
-                return PumpExit::ReopenNow;
+                return finish(PumpExit::ReopenNow);
             }
         }
         let callbacks = SLOT.callback_count.load(Ordering::Relaxed);
+        if callbacks > 0 && !control.asio_first_callback_seen.load(Ordering::Relaxed) {
+            control
+                .asio_first_callback_seen
+                .store(true, Ordering::Release);
+        }
         if callbacks != last_callbacks {
             last_callbacks = callbacks;
             last_progress = Instant::now();
@@ -1769,7 +1899,7 @@ unsafe fn run_pump_with(
                 session.driver_name,
                 stall_timeout.as_secs_f64()
             );
-            return PumpExit::Stalled;
+            return finish(PumpExit::Stalled);
         }
         // Sleep up to 15 ms, waking immediately on any queued Windows/COM STA message.
         // SAFETY: empty handle list with valid flags and finite timeout.
@@ -2231,7 +2361,7 @@ mod tests {
     };
 
     /// Serializes tests that share the process-global ASIO callback [`SLOT`].
-    static TEST_SLOT_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static TEST_SLOT_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn mock_com_vtable_full_lifecycle() {
@@ -2814,5 +2944,345 @@ mod tests {
         assert_eq!(outcome, KeepOutcome::FallbackToWasapi);
         assert!(control.asio_fallback.load(Ordering::Acquire));
         assert!(released.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn failed_teardown_poisons_slot_and_tolerates_late_callback() {
+        let _slot_guard = TEST_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        #[repr(C)]
+        struct FailTeardownMock {
+            vtable: *const IAsioVtable,
+            callbacks: Option<AsioCallbacks>,
+            buf_l: [[f32; 64]; 2],
+            buf_r: [[f32; 64]; 2],
+            stop_rc: AsioError,
+            dispose_rc: AsioError,
+            disposed: Arc<AtomicBool>,
+            released: Arc<AtomicBool>,
+        }
+
+        unsafe extern "system" fn ft_qi(
+            _: *mut IAsio,
+            _: *const GUID,
+            _: *mut *mut c_void,
+        ) -> HRESULT {
+            HRESULT(0)
+        }
+        unsafe extern "system" fn ft_add_ref(_: *mut IAsio) -> u32 {
+            1
+        }
+        unsafe extern "system" fn ft_release(this: *mut IAsio) -> u32 {
+            let m = unsafe { &mut *this.cast::<FailTeardownMock>() };
+            m.released.store(true, Ordering::Release);
+            0
+        }
+        macro_rules! def_ft_methods {
+            ($abi:literal) => {
+                unsafe extern $abi fn ft_init(_: *mut IAsio, _: *mut c_void) -> AsioBool {
+                    ASIO_TRUE
+                }
+                unsafe extern $abi fn ft_name(_: *mut IAsio, s: *mut c_char) {
+                    let bytes = b"FailTeardown ASIO\0";
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), s.cast::<u8>(), bytes.len());
+                    }
+                }
+                unsafe extern $abi fn ft_start(_: *mut IAsio) -> AsioError {
+                    ASE_OK
+                }
+                unsafe extern $abi fn ft_stop(this: *mut IAsio) -> AsioError {
+                    let m = unsafe { &*this.cast::<FailTeardownMock>() };
+                    m.stop_rc
+                }
+                unsafe extern $abi fn ft_channels(
+                    _: *mut IAsio,
+                    ins: *mut i32,
+                    outs: *mut i32,
+                ) -> AsioError {
+                    unsafe {
+                        *ins = 0;
+                        *outs = 2;
+                    }
+                    ASE_OK
+                }
+                unsafe extern $abi fn ft_latencies(
+                    _: *mut IAsio,
+                    in_l: *mut i32,
+                    out_l: *mut i32,
+                ) -> AsioError {
+                    unsafe {
+                        *in_l = 0;
+                        *out_l = 128;
+                    }
+                    ASE_OK
+                }
+                unsafe extern $abi fn ft_buf_size(
+                    _: *mut IAsio,
+                    min_s: *mut i32,
+                    max_s: *mut i32,
+                    pref_s: *mut i32,
+                    gran: *mut i32,
+                ) -> AsioError {
+                    unsafe {
+                        *min_s = 64;
+                        *max_s = 64;
+                        *pref_s = 64;
+                        *gran = 0;
+                    }
+                    ASE_OK
+                }
+                unsafe extern $abi fn ft_get_rate(_: *mut IAsio, rate: *mut f64) -> AsioError {
+                    unsafe { *rate = 32_000.0 };
+                    ASE_OK
+                }
+                unsafe extern $abi fn ft_ch_info(
+                    _: *mut IAsio,
+                    info: *mut AsioChannelInfo,
+                ) -> AsioError {
+                    unsafe {
+                        (*info).is_active = ASIO_TRUE;
+                        (*info).sample_type = ASIO_ST_FLOAT32_LSB;
+                    }
+                    ASE_OK
+                }
+                unsafe extern $abi fn ft_create_buffers(
+                    this: *mut IAsio,
+                    infos: *mut AsioBufferInfo,
+                    _: i32,
+                    _: i32,
+                    callbacks: *const AsioCallbacks,
+                ) -> AsioError {
+                    let m = unsafe { &mut *this.cast::<FailTeardownMock>() };
+                    m.callbacks = Some(unsafe { *callbacks });
+                    let slice = unsafe { std::slice::from_raw_parts_mut(infos, 2) };
+                    slice[0].buffers[0] = m.buf_l[0].as_mut_ptr().cast::<c_void>();
+                    slice[0].buffers[1] = m.buf_l[1].as_mut_ptr().cast::<c_void>();
+                    slice[1].buffers[0] = m.buf_r[0].as_mut_ptr().cast::<c_void>();
+                    slice[1].buffers[1] = m.buf_r[1].as_mut_ptr().cast::<c_void>();
+                    ASE_OK
+                }
+                unsafe extern $abi fn ft_dispose(this: *mut IAsio) -> AsioError {
+                    let m = unsafe { &*this.cast::<FailTeardownMock>() };
+                    m.disposed.store(true, Ordering::Release);
+                    m.dispose_rc
+                }
+                unsafe extern $abi fn ft_output_ready(_: *mut IAsio) -> AsioError {
+                    ASE_OK
+                }
+            };
+        }
+        #[cfg(target_arch = "x86")]
+        def_ft_methods!("thiscall");
+        #[cfg(not(target_arch = "x86"))]
+        def_ft_methods!("system");
+
+        static FT_VTABLE: IAsioVtable = IAsioVtable {
+            query_interface: ft_qi,
+            add_ref: ft_add_ref,
+            release: ft_release,
+            init: ft_init,
+            get_driver_name: ft_name,
+            start: ft_start,
+            stop: ft_stop,
+            get_channels: ft_channels,
+            get_latencies: ft_latencies,
+            get_buffer_size: ft_buf_size,
+            get_sample_rate: ft_get_rate,
+            get_channel_info: ft_ch_info,
+            create_buffers: ft_create_buffers,
+            dispose_buffers: ft_dispose,
+            output_ready: ft_output_ready,
+            ..MOCK_VTABLE
+        };
+
+        struct SlotReset;
+        impl Drop for SlotReset {
+            fn drop(&mut self) {
+                reset_test_slot();
+            }
+        }
+
+        for (label, stop_rc, dispose_rc, expect_disposed) in [
+            ("stop failure", ASE_HW_MALFUNCTION, ASE_OK, false),
+            ("disposeBuffers failure", ASE_OK, ASE_HW_MALFUNCTION, true),
+        ] {
+            let _reset = SlotReset;
+            let disposed = Arc::new(AtomicBool::new(false));
+            let released = Arc::new(AtomicBool::new(false));
+            let mut mock = Box::new(FailTeardownMock {
+                vtable: &FT_VTABLE,
+                callbacks: None,
+                buf_l: [[0.0; 64]; 2],
+                buf_r: [[0.0; 64]; 2],
+                stop_rc,
+                dispose_rc,
+                disposed: disposed.clone(),
+                released: released.clone(),
+            });
+
+            let raw_ptr = (&mut *mock as *mut FailTeardownMock).cast::<IAsio>();
+            let driver = unsafe { AsioDriver::from_raw(raw_ptr) }.unwrap();
+            let session = unsafe {
+                AsioSession::open_driver(
+                    driver,
+                    "FailTeardown".into(),
+                    GUID::zeroed(),
+                    null_mut(),
+                    Arc::new(Ring::new()),
+                )
+            }
+            .expect("mock should open");
+            let cb = mock.callbacks.expect("callbacks stored");
+
+            drop(session);
+
+            assert_ne!(
+                SLOT.state.load(Ordering::Acquire) & POISONED_BIT,
+                0,
+                "{label}: failed teardown must set POISONED_BIT"
+            );
+            assert_eq!(
+                disposed.load(Ordering::Acquire),
+                expect_disposed,
+                "{label}: unexpected disposeBuffers state"
+            );
+            assert!(
+                !released.load(Ordering::Acquire),
+                "{label}: driver Release must be skipped when poisoned"
+            );
+            // SAFETY: serialized by `TEST_SLOT_LOCK`; no callback is running.
+            assert!(
+                unsafe { (*SLOT.render.get()).is_some() },
+                "{label}: SLOT.render must remain preserved on failed teardown"
+            );
+
+            // A late callback firing after failed teardown must see POISONED_BIT and return
+            // immediately without UAF or advancing callback_count.
+            let before_cb = SLOT.callback_count.load(Ordering::Acquire);
+            unsafe { (cb.buffer_switch)(0, ASIO_TRUE) };
+            assert_eq!(SLOT.callback_count.load(Ordering::Acquire), before_cb);
+            assert_eq!(SLOT.state.load(Ordering::Acquire), POISONED_BIT);
+
+            // Subsequent `open_driver` must immediately refuse without touching `SLOT`.
+            let second_released = Arc::new(AtomicBool::new(false));
+            let mut second_mock = Box::new(MockAsio {
+                vtable: &MOCK_VTABLE,
+                calls: Vec::new(),
+                callbacks: None,
+                buf_l: [[0.0; 64]; 2],
+                buf_r: [[0.0; 64]; 2],
+                out_latency: AtomicI32::new(64),
+                output_ready_calls: 0,
+                released: second_released.clone(),
+                sys_handle_seen: 0,
+            });
+            let second_ptr = (&mut *second_mock as *mut MockAsio).cast::<IAsio>();
+            let second_driver = unsafe { AsioDriver::from_raw(second_ptr) }.unwrap();
+            let err = unsafe {
+                AsioSession::open_driver(
+                    second_driver,
+                    "Second ASIO".into(),
+                    GUID::zeroed(),
+                    null_mut(),
+                    Arc::new(Ring::new()),
+                )
+            }
+            .err()
+            .expect("poisoned slot must refuse subsequent opens");
+            assert!(err.contains("poisoned"), "{label}: err={err}");
+            assert!(second_released.load(Ordering::Acquire));
+            assert_eq!(second_mock.calls, vec!["release"]);
+        }
+    }
+
+    #[test]
+    fn pre_playback_reset_loop_falls_back_to_wasapi() {
+        let _slot_guard = TEST_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ring = Arc::new(Ring::new());
+        let control = Arc::new(Control::new(OutputOptions {
+            asio: true,
+            ..OutputOptions::default()
+        }));
+        let (tx, rx) = mpsc::channel();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_worker = attempts.clone();
+
+        let worker_ring = ring.clone();
+        let open_ring = ring.clone();
+        let worker_ctl = control.clone();
+        let open_ctl = control.clone();
+        let releases: Arc<Mutex<Vec<Arc<AtomicBool>>>> = Arc::new(Mutex::new(Vec::new()));
+        let releases_worker = releases.clone();
+        let handle = std::thread::spawn(move || {
+            let mut mocks: Vec<Box<MockAsio>> = Vec::new();
+            unsafe {
+                keep_with(
+                    &worker_ring,
+                    &worker_ctl,
+                    tx,
+                    Duration::from_secs(2),
+                    move |_opts, _reopen| {
+                        attempts_worker.fetch_add(1, Ordering::AcqRel);
+                        let released = Arc::new(AtomicBool::new(false));
+                        releases_worker.lock().unwrap().push(released.clone());
+                        let mock = Box::new(MockAsio {
+                            vtable: &MOCK_VTABLE,
+                            calls: Vec::new(),
+                            callbacks: None,
+                            buf_l: [[0.0; 64]; 2],
+                            buf_r: [[0.0; 64]; 2],
+                            out_latency: AtomicI32::new(64),
+                            output_ready_calls: 0,
+                            released,
+                            sys_handle_seen: 0,
+                        });
+                        mocks.push(mock);
+                        let ptr =
+                            (&mut **mocks.last_mut().unwrap() as *mut MockAsio).cast::<IAsio>();
+                        let driver = AsioDriver::from_raw(ptr)?;
+                        let session = AsioSession::open_driver_with_control(
+                            driver,
+                            "ResetLoop Mock".into(),
+                            GUID::zeroed(),
+                            null_mut(),
+                            open_ring.clone(),
+                            Some(open_ctl.clone()),
+                        )?;
+                        // Request reset immediately before any `buffer_switch` callback fires.
+                        let cb = (*(ptr.cast::<MockAsio>()))
+                            .callbacks
+                            .expect("callbacks stored");
+                        let _ = (cb.asio_message)(K_ASIO_RESET_REQUEST, 0, null_mut(), null_mut());
+                        Ok(session)
+                    },
+                    |_session, _opts| false,
+                )
+            }
+        });
+
+        let first = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first open reported");
+        assert!(matches!(first, First::Opened(_)));
+
+        let outcome = handle.join().expect("worker exited cleanly");
+        assert_eq!(outcome, KeepOutcome::FallbackToWasapi);
+        assert_eq!(
+            attempts.load(Ordering::Acquire),
+            MAX_REOPEN_FAILURES as usize,
+            "open->reset loop without audio callbacks must fall back after MAX_REOPEN_FAILURES"
+        );
+        assert!(
+            releases
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| r.load(Ordering::Acquire)),
+            "every mock driver in the reset loop must be cleanly released"
+        );
+        assert!(control.asio_fallback.load(Ordering::Acquire));
+        assert!(!control.asio_first_callback_seen.load(Ordering::Acquire));
+        assert_eq!(SLOT.state.load(Ordering::Acquire), 0);
     }
 }

@@ -898,9 +898,20 @@ mod hw_tests {
     /// huge values, infinities, NaNs, and random inputs.
     #[test]
     fn hw_trig_matches_portable_bit_for_bit() {
-        if !fp::hw_fma_fast() {
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
             return;
         }
+        struct ResetFp;
+        impl Drop for ResetFp {
+            fn drop(&mut self) {
+                fp::set_portable_fma(false);
+                fp::set_fp_mode(fp::FpMode::Hardware);
+            }
+        }
+        let _reset = ResetFp;
+        fp::set_fp_mode(fp::FpMode::Hardware);
         let mut samples: Vec<f32> = vec![
             0.0,
             -0.0,
@@ -951,7 +962,7 @@ mod hw_tests {
             let p_acos = acos(x);
             let p_asin = asin(x);
             fp::set_portable_fma(false);
-            // SAFETY: checked `fp::hw_fma_fast()` above.
+            // SAFETY: AVX2+FMA checked above.
             let (h_sin, h_cos, h_sc, h_atan, h_acos, h_asin) = unsafe {
                 (
                     sin_uncached_hw(x),
@@ -1005,7 +1016,7 @@ mod hw_tests {
             fp::set_portable_fma(true);
             let p = atan2(y, x);
             fp::set_portable_fma(false);
-            // SAFETY: checked `fp::hw_fma_fast()` above.
+            // SAFETY: AVX2+FMA checked above.
             let h = unsafe { atan2_hw(y, x) };
             assert_eq!(h.to_bits(), p.to_bits(), "atan2({y:#?}, {x:#?})");
         }
