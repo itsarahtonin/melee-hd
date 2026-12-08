@@ -707,6 +707,9 @@ struct App {
     viewer_pads: viewer::Pads,
     pads_read: Option<Instant>,
     bar_painter: Option<ui::Painter>,
+    bar_input: viewer::BarInput,
+    bar_repaint_at: Option<Instant>,
+    pending_viewer_controls: VecDeque<viewer::Control>,
     /// `--viewer-script`'s controls still to come, and when the replay started.
     script: VecDeque<(Duration, viewer::Control)>,
     script_from: Option<Instant>,
@@ -746,6 +749,9 @@ struct App {
     /// Hides the OS mouse cursor over the game window during live play (and after 2 s idle in
     /// the replay viewer).
     hide_cursor: bool,
+    /// Left-clicking the video canvas outside the replay bar toggles pause/play (off by default).
+    click_video_to_pause: bool,
+    canvas_click: viewer::CanvasClickGuard,
     cursor: cursor::CursorVisibility,
 }
 
@@ -893,7 +899,18 @@ impl App {
     }
 
     fn clamp_cursor_wait(&self, flow: ControlFlow, now: Instant) -> ControlFlow {
-        let Some(deadline) = self.cursor.hide_deadline(self.cursor_context(), now) else {
+        let mut deadline = self.cursor.hide_deadline(self.cursor_context(), now);
+        if !self.panel_open() {
+            if let Some(settle) = self.viewer.as_ref().and_then(|v| v.scrub.settle_deadline()) {
+                deadline = Some(deadline.map_or(settle, |d| d.min(settle)));
+            }
+            if self.viewer.as_ref().is_some_and(|v| !v.plays())
+                && let Some(repaint) = self.bar_repaint_at
+            {
+                deadline = Some(deadline.map_or(repaint, |d| d.min(repaint)));
+            }
+        }
+        let Some(deadline) = deadline else {
             return flow;
         };
         match flow {
@@ -2875,8 +2892,9 @@ impl App {
         };
         let scan = self.scan.as_mut().map(|s| (s, meta));
         // The replay viewer's bar, while it shows (never with `--hide-seekbar`).
+        let bar_now = Instant::now();
         let bar = (self.viewer.as_ref())
-            .filter(|v| v.bar_shows(Instant::now()) && !self.args.hide_seekbar)
+            .filter(|v| v.bar_shows(bar_now) && !self.args.hide_seekbar)
             .map(|v| v.bar_text(self.ticks));
         if bar.is_some() && self.bar_painter.is_none() {
             let mut p = ui::Painter::new(&self.gpu, shown.format());
@@ -2884,6 +2902,8 @@ impl App {
             self.bar_painter = Some(p);
         }
         let bar_painter = &mut self.bar_painter;
+        let bar_input = &mut self.bar_input;
+        let viewer_scrub = self.viewer.as_mut().map(|v| &mut v.scrub);
         let front = &mut self.front;
         let restoring = &self.restoring;
         let mut panel_out = if live_panel
@@ -2904,6 +2924,8 @@ impl App {
             None
         };
         let mut drawn_bar = None;
+        let mut emitted_bar_control = None;
+        let mut bar_repaint_after = None;
         let has_over = (overlay.is_some() && overlay_text.is_some())
             || (bar_painter.is_some() && bar.is_some())
             || (note_painter.is_some() && (note.is_some() || options))
@@ -2930,10 +2952,14 @@ impl App {
                         scale,
                     ));
                 }
-                if let (Some(p), Some(b)) = (bar_painter, &bar) {
-                    let (rect, s) = viewer::bar(p, gpu, b, view, w, h, scale);
-                    drawn_bar = Some(rect);
-                    sub = Some(s);
+                if let (Some(p), Some(b), Some(scrub)) = (bar_painter, &bar, viewer_scrub) {
+                    let out = viewer::bar(p, gpu, b, bar_input, scrub, bar_now, view, w, h, scale);
+                    drawn_bar = Some(out.rect);
+                    if let Some(c) = out.control {
+                        emitted_bar_control = Some(c);
+                    }
+                    bar_repaint_after = out.repaint_after;
+                    sub = Some(out.submission);
                 }
                 match (note_painter, note) {
                     (Some(p), Some(text)) => {
@@ -2963,7 +2989,16 @@ impl App {
         {
             pw.defer_deltas(out.textures_delta);
         }
-        self.cursor.set_bar_rect(drawn_bar);
+        if bar.is_none() || drawn_bar.is_some() {
+            self.cursor.set_bar_rect(drawn_bar);
+            if let Some(v) = &mut self.viewer {
+                v.set_bar_hovered(self.cursor.bar_hovered(), bar_now);
+            }
+        }
+        self.bar_repaint_at = bar_repaint_after.and_then(|d| bar_now.checked_add(d));
+        if let Some(c) = emitted_bar_control {
+            self.pending_viewer_controls.push_back(c);
+        }
         if self.last_image.is_none()
             && !FIRST_FRAME.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
@@ -3395,8 +3430,15 @@ impl App {
         self.pending_sample = None;
         self.pending_panel_actions.clear();
         self.panel_settings_dirty = false;
-        // End any active replay rewind: its release event won't reach the viewer once paneled.
+        // End any active replay rewind or seek-bar drag: release events won't reach the viewer.
         self.cancel_rewind();
+        if let Some(v) = &mut self.viewer {
+            v.cancel_scrub();
+            v.set_bar_hovered(false, Instant::now());
+        }
+        self.bar_input.clear();
+        self.bar_repaint_at = None;
+        self.pending_viewer_controls.clear();
         // What the controllers hold as it opens (the Z that opened it) does nothing in it, and
         // any delayed inputs already queued for Melee are replaced with connected-port neutral.
         let pads = self.inputs.read();
@@ -3585,6 +3627,7 @@ impl App {
             s.high_refresh.for_scene(sess.run.is_match_scene())
         });
         self.hide_cursor = s.hide_cursor;
+        self.click_video_to_pause = s.click_video_to_pause;
         self.args.record = s.record;
         self.args.replays = Some(s.replays.clone()).filter(|d| !d.is_empty());
         self.args.compress_replays = s.compress_replays;
@@ -3959,6 +4002,7 @@ impl App {
             }
         }
         self.hide_cursor = s.hide_cursor;
+        self.click_video_to_pause = s.click_video_to_pause;
         if s.reflex != self.reflex {
             self.reflex = s.reflex;
             present::set_reflex(s.reflex);
@@ -4680,6 +4724,9 @@ impl App {
     /// Lets the replay viewer go, saying what its keyframes came to.
     fn drop_viewer(&mut self) {
         self.cursor.set_bar_rect(None);
+        self.bar_input.clear();
+        self.bar_repaint_at = None;
+        self.pending_viewer_controls.clear();
         if let Some(v) = self.viewer.take() {
             eprintln!("{}", v.summary());
         }
@@ -4695,8 +4742,10 @@ impl App {
         v.build_ahead(s);
         if self.standalone_replay() {
             v.leave = viewer::LEAVE_PANEL_QUIT;
+            v.has_panel = true;
         } else if self.front.is_some() {
             v.leave = viewer::LEAVE_PANEL;
+            v.has_panel = true;
         }
         Some(v)
     }
@@ -4746,6 +4795,7 @@ impl App {
         let (Some(shown), Some(image)) = (&mut self.shown, &self.last_image) else {
             return;
         };
+        let bar_now = Instant::now();
         let bar = (self.viewer.as_ref())
             .filter(|_| !self.args.hide_seekbar)
             .map(|v| v.bar_text(v.seek.map_or(self.ticks, |s| s.at)));
@@ -4754,19 +4804,46 @@ impl App {
             p.clear = false;
             self.bar_painter = Some(p);
         }
-        let (gpu, painter) = (&self.gpu, &mut self.bar_painter);
+        let (gpu, painter, bar_input) = (&self.gpu, &mut self.bar_painter, &mut self.bar_input);
+        let viewer_scrub = self.viewer.as_mut().map(|v| &mut v.scrub);
         let mut drawn_bar = None;
-        if let (Some(p), Some(b)) = (painter.as_mut(), &bar) {
+        let mut emitted_bar_control = None;
+        let mut bar_repaint_after = None;
+        if let (Some(p), Some(b), Some(scrub)) = (painter.as_mut(), &bar, viewer_scrub) {
             let scale = shown.window.scale_factor() as f32;
             let _ = shown.present(gpu, image, None, None, None, |view, w, h| {
-                let (rect, sub) = viewer::bar(p, gpu, b, view, w, h, scale);
-                drawn_bar = Some(rect);
-                Some(sub)
+                let out = viewer::bar(p, gpu, b, bar_input, scrub, bar_now, view, w, h, scale);
+                drawn_bar = Some(out.rect);
+                if let Some(c) = out.control {
+                    emitted_bar_control = Some(c);
+                }
+                bar_repaint_after = out.repaint_after;
+                Some(out.submission)
             });
         } else {
             let _ = shown.present_frame(gpu, image, None, None, None);
         }
-        self.cursor.set_bar_rect(drawn_bar);
+        if bar.is_none() || drawn_bar.is_some() {
+            self.cursor.set_bar_rect(drawn_bar);
+            if let Some(v) = &mut self.viewer {
+                v.set_bar_hovered(self.cursor.bar_hovered(), bar_now);
+            }
+        }
+        if let Some(delay) = bar_repaint_after {
+            if delay.is_zero() {
+                self.bar_repaint_at = None;
+                if let Some(s) = &self.shown {
+                    s.window.request_redraw();
+                }
+            } else {
+                self.bar_repaint_at = bar_now.checked_add(delay);
+            }
+        } else {
+            self.bar_repaint_at = None;
+        }
+        if let Some(c) = emitted_bar_control {
+            self.pending_viewer_controls.push_back(c);
+        }
     }
 
     /// The sound as the viewer has it: heard while it plays forward at normal speed (fading in
@@ -4848,6 +4925,7 @@ impl App {
             }
             Control::Rewind(true) => {
                 self.pending_step = false;
+                v.cancel_scrub();
                 if v.rewinding.is_none() {
                     v.rewinding = Some(Instant::now());
                     v.abandon_seek();
@@ -4862,6 +4940,7 @@ impl App {
             }
             Control::SeekBy(d) => {
                 self.pending_step = false;
+                v.cancel_scrub();
                 self.viewer_seek(at.saturating_add_signed(d));
             }
             Control::SeekTo(t) => {
@@ -4873,11 +4952,16 @@ impl App {
             Control::Slower => v.speed = v.speed.step(-1),
             Control::Settings => {
                 self.pending_step = false;
+                v.cancel_scrub();
+                if let Some(f) = &mut self.front {
+                    f.panel.tab = front::Tab::Recordings;
+                }
                 self.open_panel();
                 return;
             }
             Control::Leave => {
                 self.pending_step = false;
+                v.cancel_scrub();
                 self.leave_asked = true;
                 return;
             }
@@ -5013,6 +5097,25 @@ impl App {
             return None;
         }
         let now = Instant::now();
+        while !paneled && let Some(c) = self.pending_viewer_controls.pop_front() {
+            self.viewer_control(c);
+            if self.front.as_ref().is_some_and(|f| f.panel.open) {
+                return None;
+            }
+        }
+        if !paneled && let Some(tick) = self.viewer.as_mut().and_then(|v| v.scrub.poll_settle(now))
+        {
+            self.viewer_control(viewer::Control::SeekTo(tick));
+        }
+        if !paneled
+            && self.viewer.as_ref().is_some_and(|v| !v.plays())
+            && self.bar_repaint_at.is_some_and(|t| now >= t)
+        {
+            self.bar_repaint_at = None;
+            if let Some(s) = &self.shown {
+                s.window.request_redraw();
+            }
+        }
         while let (Some(&(at, c)), Some(from)) = (self.script.front(), self.script_from)
             && from.checked_add(at).is_some_and(|due| now >= due)
         {
@@ -5351,6 +5454,7 @@ impl ApplicationHandler for App {
             progress::mark("the window shown");
             self.surface_format = Some(shown.format());
             self.cursor.on_focus(shown.window.has_focus());
+            self.canvas_click = viewer::CanvasClickGuard::new(shown.window.has_focus());
             self.shown = Some(shown);
             self.start_clock();
             if self.args.latency_overlay {
@@ -5527,36 +5631,111 @@ impl ApplicationHandler for App {
             WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => self.update_refresh(),
             WindowEvent::ModifiersChanged(m) => self.alt = m.state().alt_key(),
             WindowEvent::Focused(focused) => {
+                let now = Instant::now();
                 self.cursor.on_focus(focused);
+                self.canvas_click.on_focus(focused, now);
                 if focused {
                     self.update_refresh();
                 } else {
                     // Alt+Tab or clicking away drops release events: clear Alt, held keyboard
-                    // inputs, keyboard box-mode SOCD state, and any active replay-viewer rewind.
+                    // inputs, keyboard box-mode SOCD state, and any active replay-viewer rewind
+                    // or seek-bar scrub.
                     self.alt = false;
                     self.inputs.release_keyboard();
                     self.pending_sample = None;
                     self.cancel_rewind();
+                    if let Some(v) = &mut self.viewer {
+                        v.cancel_scrub();
+                        v.set_bar_hovered(false, now);
+                    }
+                    self.bar_input.clear();
+                    self.bar_repaint_at = None;
                 }
-                self.sync_cursor(Instant::now());
+                self.sync_cursor(now);
             }
             WindowEvent::CursorEntered { .. } => {
                 self.cursor.on_cursor_entered();
                 self.sync_cursor(Instant::now());
             }
             WindowEvent::CursorLeft { .. } => {
+                let now = Instant::now();
                 self.cursor.on_cursor_left();
-                self.sync_cursor(Instant::now());
+                if !paneled && self.viewer.is_some() && !self.args.hide_seekbar {
+                    self.bar_input.on_cursor_left();
+                    if let Some(v) = &mut self.viewer {
+                        v.set_bar_hovered(false, now);
+                        v.cancel_scrub();
+                        if !v.plays()
+                            && let Some(s) = &self.shown
+                        {
+                            s.window.request_redraw();
+                        }
+                    }
+                }
+                self.sync_cursor(now);
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor
-                    .on_cursor_moved(position.x as f32, position.y as f32, Instant::now());
-                self.sync_cursor(Instant::now());
+                let now = Instant::now();
+                let (x, y) = (position.x as f32, position.y as f32);
+                let moved = self.cursor.on_cursor_moved(x, y, now);
+                if !paneled && self.viewer.is_some() && !self.args.hide_seekbar {
+                    let hovered = self.cursor.bar_hovered();
+                    self.bar_input.on_cursor_moved(x, y);
+                    if let Some(v) = &mut self.viewer {
+                        if moved {
+                            v.show_bar_at(now);
+                        }
+                        v.set_bar_hovered(hovered, now);
+                        if !v.plays()
+                            && let Some(s) = &self.shown
+                        {
+                            s.window.request_redraw();
+                        }
+                    }
+                }
+                self.sync_cursor(now);
             }
-            WindowEvent::MouseInput { state, .. } => {
-                self.cursor
-                    .on_mouse_input(state == ElementState::Pressed, Instant::now());
-                self.sync_cursor(Instant::now());
+            WindowEvent::MouseInput { state, button, .. } => {
+                let now = Instant::now();
+                let pressed = state == ElementState::Pressed;
+                self.cursor.on_mouse_input(pressed, now);
+                if !paneled && self.viewer.is_some() && button == winit::event::MouseButton::Left {
+                    let on_bar = self.cursor.bar_hovered();
+                    let bar_active = !self.args.hide_seekbar
+                        && (self.cursor.bar_visible()
+                            || self.viewer.as_ref().is_some_and(|v| v.scrub.is_dragging()));
+                    if pressed {
+                        if bar_active && on_bar {
+                            self.bar_input.on_left_button(true);
+                            if let Some(v) = &mut self.viewer {
+                                v.show_bar_at(now);
+                                if !v.plays()
+                                    && let Some(s) = &self.shown
+                                {
+                                    s.window.request_redraw();
+                                }
+                            }
+                        } else if self.canvas_click.on_left_press(
+                            self.click_video_to_pause,
+                            on_bar,
+                            now,
+                        ) {
+                            self.viewer_control(viewer::Control::PlayPause);
+                        }
+                    } else {
+                        self.canvas_click.on_left_release();
+                        if bar_active {
+                            self.bar_input.on_left_button(false);
+                            if let Some(v) = &self.viewer
+                                && !v.plays()
+                                && let Some(s) = &self.shown
+                            {
+                                s.window.request_redraw();
+                            }
+                        }
+                    }
+                }
+                self.sync_cursor(now);
             }
             WindowEvent::RedrawRequested
                 if self.panel_pauses()
@@ -5901,6 +6080,7 @@ impl ApplicationHandler for App {
                 if self.ended()
                     || self.panel_asked()
                     || !self.pending_panel_actions.is_empty()
+                    || !self.pending_viewer_controls.is_empty()
                     || self.panel_settings_dirty
                     || self.panel_pauses()
                 {
@@ -5915,9 +6095,19 @@ impl ApplicationHandler for App {
                 {
                     yielded = true;
                 }
+                if !self.panel_open()
+                    && let Some(tick) = self
+                        .viewer
+                        .as_mut()
+                        .and_then(|v| v.scrub.poll_settle(Instant::now()))
+                {
+                    self.pending_viewer_controls
+                        .push_back(viewer::Control::SeekTo(tick));
+                }
                 let next = next_frame.map_or(next_tick, |f| f.min(next_tick));
                 if yielded
                     || !self.pending_panel_actions.is_empty()
+                    || !self.pending_viewer_controls.is_empty()
                     || self.panel_settings_dirty
                     || self.panel_pauses()
                 {
@@ -5964,6 +6154,11 @@ impl ApplicationHandler for App {
                 if self.quit {
                     return;
                 }
+            }
+            while !self.panel_open()
+                && let Some(c) = self.pending_viewer_controls.pop_front()
+            {
+                self.viewer_control(c);
             }
             if !self.ended() && !self.panel_pauses() {
                 event_loop.set_control_flow(ControlFlow::Poll);
@@ -6547,6 +6742,9 @@ fn run(
         args.filters.supersampling,
     );
     let hide_cursor = front.as_ref().is_none_or(|f| f.panel.settings.hide_cursor);
+    let click_video_to_pause = front
+        .as_ref()
+        .is_some_and(|f| f.panel.settings.click_video_to_pause);
     let inputs = inputs_start
         .join()
         .unwrap_or_else(|p| std::panic::resume_unwind(p));
@@ -6696,6 +6894,9 @@ fn run(
         viewer_pads: viewer::Pads::default(),
         pads_read: None,
         bar_painter: None,
+        bar_input: viewer::BarInput::default(),
+        bar_repaint_at: None,
+        pending_viewer_controls: VecDeque::new(),
         script: VecDeque::new(),
         script_from: None,
         leave_asked: false,
@@ -6721,6 +6922,8 @@ fn run(
         gpu_lost: false,
         failed: false,
         hide_cursor,
+        click_video_to_pause,
+        canvas_click: viewer::CanvasClickGuard::default(),
         cursor: cursor::CursorVisibility::default(),
         args,
     };

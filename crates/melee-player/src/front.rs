@@ -388,6 +388,8 @@ pub struct Settings {
     /// Saves them compressed, as `.slpz` (design call 12 of docs/milestone-7.md: off by
     /// default; reading is always on).
     pub compress_replays: bool,
+    /// Left-clicking the video canvas outside the replay bar toggles pause/play (off by default).
+    pub click_video_to_pause: bool,
     /// Records each session from power-on (`session_rec`).
     pub record_sessions: bool,
     /// The developer setting: the debug level Melee's next power-on raises `DbLevel` to
@@ -768,6 +770,7 @@ impl Default for Settings {
             record: true,
             replays: String::new(),
             compress_replays: false,
+            click_video_to_pause: false,
             record_sessions: true,
             debug_level: 0,
             volume: 100,
@@ -860,11 +863,12 @@ impl Settings {
             on(self.update_check),
             self.language.key()
         ) + &*format!(
-            "no-screen-shake = {}\npal-stock-icons = {}\nhide-cursor = {}\npause-on-settings = {}\nsim-delay = {:.2}\npanel-lag-ms = {}\nreflex = {}\n",
+            "no-screen-shake = {}\npal-stock-icons = {}\nhide-cursor = {}\npause-on-settings = {}\nclick_video_to_pause = {}\nsim-delay = {:.2}\npanel-lag-ms = {}\nreflex = {}\n",
             on(self.no_screen_shake),
             on(self.pal_stock_icons),
             on(self.hide_cursor),
             on(self.pause_on_settings),
+            on(self.click_video_to_pause),
             crate::crt_feel::snap_sim_delay(self.sim_delay),
             match self.panel_lag_ms {
                 Some(ms) => format!("{:.1}", ms.clamp(0.0, crate::crt_feel::MAX_PANEL_LAG_MS)),
@@ -1029,6 +1033,11 @@ impl Settings {
                 "pause-on-settings" => {
                     if let Some(b) = on(v) {
                         self.pause_on_settings = b;
+                    }
+                }
+                "click_video_to_pause" => {
+                    if let Some(b) = on(v) {
+                        self.click_video_to_pause = b;
                     }
                 }
                 "scale" if !given.scale => {
@@ -2930,6 +2939,15 @@ impl Panel {
                     );
                     with_help(ui, r, Text::CompressHelp.get());
                     ui.end_row();
+
+                    label_help(
+                        ui,
+                        Text::ClickVideoToPause.get(),
+                        Text::ClickVideoToPauseHelp.get(),
+                    );
+                    let r = ui.checkbox(&mut s.click_video_to_pause, "");
+                    with_help(ui, r, Text::ClickVideoToPauseHelp.get());
+                    ui.end_row();
                 });
             if !saves {
                 ui.add_space(4.0);
@@ -3344,6 +3362,7 @@ mod tests {
             record: false,
             replays: "D:/Slippi/melee-hd".to_owned(),
             compress_replays: true,
+            click_video_to_pause: true,
             record_sessions: false,
             debug_level: 4,
             volume: 35,
@@ -3415,6 +3434,7 @@ mod tests {
             tick_timing: rng.pick(&Timing::CHOICES.map(|(t, _)| t)),
             jit_margin: rng.below(33) as f32 / 4.0,
             record: rng.yes(),
+            click_video_to_pause: rng.yes(),
             record_sessions: rng.yes(),
             debug_level: rng.pick(&[0, 3, 4]),
             volume: rng.below(101) as u32,
@@ -3615,6 +3635,43 @@ mod tests {
         // Unrecognized value leaves the setting untouched.
         legacy.restore("hide-cursor = sometimes\n", &Given::default());
         assert!(legacy.hide_cursor);
+    }
+
+    /// `click_video_to_pause` defaults to off, round-trips `on` and `off`, and stays off when
+    /// absent from an older `settings.txt` file or given an unrecognized value.
+    #[test]
+    fn click_video_to_pause_defaults_off_and_round_trips() {
+        let mut s = Settings::default();
+        assert!(!s.click_video_to_pause);
+        assert!(s.save().contains("click_video_to_pause = off\n"));
+
+        s.click_video_to_pause = true;
+        let saved_on = s.save();
+        assert!(saved_on.contains("click_video_to_pause = on\n"));
+        let mut back = Settings::default();
+        back.restore(&saved_on, &Given::default());
+        assert!(back.click_video_to_pause);
+
+        back.click_video_to_pause = false;
+        let saved_off = back.save();
+        let mut back2 = Settings {
+            click_video_to_pause: true,
+            ..Settings::default()
+        };
+        back2.restore(&saved_off, &Given::default());
+        assert!(!back2.click_video_to_pause);
+
+        // Older settings file without `click_video_to_pause` keeps default false.
+        let mut legacy = Settings::default();
+        legacy.restore(
+            "fullscreen = true\nsettings-version = 2\n",
+            &Given::default(),
+        );
+        assert!(!legacy.click_video_to_pause);
+
+        // Unrecognized value leaves the setting untouched.
+        legacy.restore("click_video_to_pause = maybe\n", &Given::default());
+        assert!(!legacy.click_video_to_pause);
     }
 
     /// Fountain of Dreams reflection and Pokémon Stadium screen default on at 50% / 60%,

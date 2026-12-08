@@ -106,6 +106,8 @@ pub struct StockLoss {
     pub stocks_left: u8,
     /// Victim's damage percent right before the stock was lost.
     pub percent: f32,
+    /// Slippi `lastAttackLanded` move ID of the finishing hit, if killed by an opponent move.
+    pub kill_move_id: Option<u8>,
     pub self_destruct: bool,
 }
 
@@ -403,6 +405,7 @@ impl MatchStats {
                     killer_port: s.killer_port,
                     stocks_left: s.stocks_left,
                     percent: s.end_percent.unwrap_or(s.current_percent),
+                    kill_move_id: s.kill_move_id,
                     self_destruct: s.self_destruct,
                 })
             })
@@ -700,9 +703,11 @@ mod tests {
         assert_eq!(stats.stock_losses.len(), 2);
         assert_eq!(stats.stock_losses[0].victim_port, 1);
         assert_eq!(stats.stock_losses[0].killer_port, Some(0));
+        assert_eq!(stats.stock_losses[0].kill_move_id, Some(11));
         assert!(!stats.stock_losses[0].self_destruct);
         assert_eq!(stats.stock_losses[1].victim_port, 0);
         assert_eq!(stats.stock_losses[1].killer_port, None);
+        assert_eq!(stats.stock_losses[1].kill_move_id, None);
         assert!(stats.stock_losses[1].self_destruct);
 
         let p1_lost_stock = stats

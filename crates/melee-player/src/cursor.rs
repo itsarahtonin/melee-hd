@@ -89,14 +89,15 @@ impl CursorVisibility {
 
     /// Records a pointer move in window physical pixels. Duplicate events at the exact same
     /// coordinates (synthesized by some OSes on repaint or cursor toggle) do not reset the
-    /// replay-viewer idle timer.
-    pub fn on_cursor_moved(&mut self, x: f32, y: f32, now: Instant) {
+    /// replay-viewer idle timer. Returns `true` when the pointer coordinates actually changed.
+    pub fn on_cursor_moved(&mut self, x: f32, y: f32, now: Instant) -> bool {
         self.inside = true;
         let moved = self.pointer != Some((x, y));
         self.pointer = Some((x, y));
         if moved {
             self.last_move = Some(now);
         }
+        moved
     }
 
     /// Records a mouse button press or release. Pressing over the replay controls bar starts a
@@ -123,6 +124,11 @@ impl CursorVisibility {
     /// Whether the pointer is currently inside the visible replay controls bar.
     pub fn bar_hovered(&self) -> bool {
         matches!((self.pointer, self.bar_rect), (Some((x, y)), Some(r)) if r.contains(x, y))
+    }
+
+    /// Whether the replay controls bar currently has a visible hit-test rectangle.
+    pub fn bar_visible(&self) -> bool {
+        self.bar_rect.is_some()
     }
 
     /// Desired cursor visibility at `now` for `ctx`.

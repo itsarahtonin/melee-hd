@@ -353,6 +353,9 @@ texts! {
     /// The replays' compression's box and its line (milestone 7's task 14, proposed 2026-11-27).
     CompressReplays = "Compress replays (.slpz)";
     CompressHelp = "Saves each replay compressed (.slpz). Slippi Launcher and Slippi Dolphin open only .slp files.";
+    /// Click-to-pause setting in the Replays section (off by default).
+    ClickVideoToPause = "Click video to pause";
+    ClickVideoToPauseHelp = "Left-clicking the video outside the replay bar pauses or resumes playback. Ignored on the click that focuses the window.";
     RecordSessions = "Record sessions";
     RecordSessionsHelp = "Keeps a recording of each session from power-on, to report a bug.";
 
@@ -805,6 +808,21 @@ texts! {
     /// The keys' and the controller's help lines.
     ViewerKeys = "Space pauses, . steps a frame, , rewinds, left and right seek five seconds, up and down change the speed";
     ViewerPad = "Controller: A pauses, D-pad right steps, D-pad left rewinds, L and R seek, D-pad up and down change the speed, Start opens the settings";
+    /// Interactive replay overlay bar buttons, tooltips, and seek-track hover labels.
+    ViewerBarPlayHover = "Play (Space)";
+    ViewerBarPauseHover = "Pause (Space)";
+    ViewerBarStepBack = "-1f";
+    ViewerBarStepBackHover = "Step back 1 frame (hold , to rewind)";
+    ViewerBarStepForward = "+1f";
+    ViewerBarStepForwardHover = "Step forward 1 frame (.)";
+    ViewerBarSpeedFast = "Fast";
+    ViewerBarSpeedHover = "Playback speed (Up / Down)";
+    ViewerBarStats = "Stats";
+    ViewerBarStatsHover = "Match stats and settings (Esc)";
+    ViewerSeekTooltip = "{time} \u{00b7} frame {frame}";
+    ViewerMarkerMove = "P{port} {move_name} \u{00b7} {percent}%";
+    ViewerMarkerSd = "P{port} SD \u{00b7} {percent}%";
+    ViewerMarkerKo = "P{port} KO \u{00b7} {percent}%";
 
     // The meters (`crate::progress`).
     Cancel = "Cancel";

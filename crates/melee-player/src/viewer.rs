@@ -63,8 +63,12 @@ pub const WARM_FRAMES: u64 = 10;
 pub const REWIND_EVERY: u64 = 10;
 /// A seek runs at most this long between the window's events; the rest runs after.
 pub const SEEK_SLICE: Duration = Duration::from_millis(40);
-/// How long the bar shows after a control while playing.
-const BAR_SHOWS: Duration = Duration::from_secs(3);
+/// How long the bar shows after a control or pointer move while playing.
+pub const BAR_SHOWS: Duration = Duration::from_secs(3);
+/// How long a dragged seek-bar pointer pauses on one tick before firing a mid-drag seek.
+pub const SCRUB_SETTLE: Duration = Duration::from_millis(200);
+/// Grace window after gaining window focus so a focusing click never triggers click-to-pause.
+pub const FOCUS_CLICK_GRACE: Duration = Duration::from_millis(150);
 /// How far a seek key moves: five seconds.
 pub const SEEK_STEP: i64 = 300;
 /// About a match's state's size (docs/milestone-7.md's survey: 1.45 MB), for the keyframes'
@@ -112,6 +116,26 @@ impl Speed {
     pub fn step(self, by: i32) -> Speed {
         let i = Speed::ALL.iter().position(|&s| s == self).unwrap_or(1) as i32;
         Speed::ALL[(i + by).clamp(0, Speed::ALL.len() as i32 - 1) as usize]
+    }
+
+    /// Cycles through playback speeds: `Half -> Normal -> Double -> Fast -> Half`.
+    pub fn cycle(self) -> Speed {
+        match self {
+            Speed::Half => Speed::Normal,
+            Speed::Normal => Speed::Double,
+            Speed::Double => Speed::Fast,
+            Speed::Fast => Speed::Half,
+        }
+    }
+
+    /// Compact speed label for the video-player overlay bar (`0.5x`, `1x`, `2x`, `Fast`).
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Speed::Half => "0.5x",
+            Speed::Normal => "1x",
+            Speed::Double => "2x",
+            Speed::Fast => crate::text::Text::ViewerBarSpeedFast.get(),
+        }
     }
 }
 
@@ -612,6 +636,12 @@ pub struct Viewer {
     pub frame: i32,
     /// The bar shows until then while playing (always while paused).
     pub shown_until: Option<Instant>,
+    /// Whether the Esc settings panel is attached (shows the Stats button on the overlay bar).
+    pub has_panel: bool,
+    /// Whether the mouse pointer is currently over the visible overlay bar (pins it open).
+    pub bar_hovered: bool,
+    /// Hybrid seek-bar click/drag/settle scrub state.
+    pub scrub: ScrubState,
     /// Tier 1 match summary and stock-loss timeline computed once from the replay.
     pub stats: Option<std::sync::Arc<melee_slippi::stats::MatchStats>>,
 }
@@ -686,6 +716,9 @@ impl Viewer {
             offset: 1 - i64::from(first),
             frame: first.saturating_sub(1),
             shown_until: None,
+            has_panel: false,
+            bar_hovered: false,
+            scrub: ScrubState::default(),
             finished: false,
             leave: LEAVE_QUITS,
             stats,
@@ -855,6 +888,7 @@ impl Viewer {
         self.finished = true;
         self.paused = true;
         self.stop_rewind();
+        self.scrub.cancel();
     }
 
     /// Whether the bar shows at `now`.
@@ -863,12 +897,33 @@ impl Viewer {
             || self.seek.is_some()
             || self.rewinding.is_some()
             || self.speed != Speed::Normal
+            || self.bar_hovered
+            || self.scrub.is_dragging()
             || self.shown_until.is_some_and(|u| now < u)
     }
 
-    /// The bar shows a while (a control was used).
+    /// The bar shows a while (a control or pointer movement occurred).
     pub fn show_bar(&mut self) {
-        self.shown_until = Some(Instant::now() + BAR_SHOWS);
+        self.show_bar_at(Instant::now());
+    }
+
+    /// The bar shows for [`BAR_SHOWS`] from `now`.
+    pub fn show_bar_at(&mut self, now: Instant) {
+        self.shown_until = Some(now + BAR_SHOWS);
+    }
+
+    /// Updates whether the pointer hovers over the overlay bar; moving off starts the fade timer.
+    pub fn set_bar_hovered(&mut self, hovered: bool, now: Instant) {
+        let was = self.bar_hovered;
+        self.bar_hovered = hovered;
+        if was && !hovered {
+            self.show_bar_at(now);
+        }
+    }
+
+    /// Cancels any active seek-bar drag without firing a seek.
+    pub fn cancel_scrub(&mut self) {
+        self.scrub.cancel();
     }
 
     /// Whether the session's ticks run on the clock now: playing forward, nothing else under
@@ -1261,7 +1316,13 @@ impl Viewer {
 
     /// The bar's text for the replay at `tick` ticks.
     pub fn bar_text(&self, tick: u64) -> BarText {
-        let p = self.position(tick);
+        let base_pos = self.position(tick);
+        let display_tick = self.scrub.preview_tick().unwrap_or(tick);
+        let p = if self.scrub.preview_tick().is_some() {
+            base_pos.at_tick(display_tick)
+        } else {
+            base_pos
+        };
         let meter = self
             .seek
             .filter(|s| s.started.elapsed() >= METER_AFTER)
@@ -1290,9 +1351,21 @@ impl Viewer {
             .map(|st| {
                 st.stock_losses
                     .iter()
-                    .map(|loss| StockMarker {
-                        fraction: p.frame_fraction(loss.frame),
-                        port: loss.victim_port,
+                    .map(|loss| {
+                        let elapsed_frames =
+                            (i64::from(loss.frame) - i64::from(base_pos.first)).max(0);
+                        StockMarker {
+                            fraction: base_pos.frame_fraction(loss.frame),
+                            port: loss.victim_port,
+                            frame: loss.frame,
+                            percent: loss.percent,
+                            kill_move_name: loss
+                                .kill_move_id
+                                .and_then(melee_slippi::stats::move_name),
+                            self_destruct: loss.self_destruct,
+                            elapsed_secs: (elapsed_frames / TICKS_A_SECOND).min(i64::from(u32::MAX))
+                                as u32,
+                        }
                     })
                     .collect()
             })
@@ -1302,11 +1375,15 @@ impl Viewer {
             time: format!(
                 "{} / {}",
                 time_text(&p),
-                clock(i64::from(p.last) + 1 - i64::from(p.first))
+                clock(i64::from(base_pos.last) + 1 - i64::from(base_pos.first))
             ),
-            progress: tick as f32 / p.end.max(1) as f32,
+            progress: fraction_of_tick(display_tick, base_pos.end),
             meter,
             markers,
+            position: base_pos,
+            paused: self.paused,
+            speed: self.speed,
+            has_panel: self.has_panel,
         }
     }
 }
@@ -1619,6 +1696,255 @@ fn buttons(p: &PadStatus) -> u16 {
     }
 }
 
+/// Horizontal hit radius in logical egui points for snapping a seek-bar hover tooltip to a
+/// stock-loss marker.
+const MARKER_HOVER_RADIUS: f32 = 8.0;
+
+/// Hybrid seek-bar click / drag / 200 ms settle state machine.
+///
+/// - Pressing anywhere on the track immediately commits that tick (`Control::SeekTo`).
+/// - Dragging updates the live preview tick at full refresh rate without firing per-pixel seeks.
+/// - Pausing on one tick for [`SCRUB_SETTLE`] (200 ms) during a drag commits one seek for that
+///   tick; releasing commits the final tick if it has not already been committed.
+/// - Focus loss, opening the panel, replay end/switch, or `CursorLeft` cancels cleanly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrubState {
+    active: Option<ActiveScrub>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActiveScrub {
+    target: u64,
+    changed_at: Instant,
+    committed: Option<u64>,
+}
+
+impl ScrubState {
+    /// Whether the user is actively dragging the seek track.
+    pub fn is_dragging(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Current live preview tick while dragging (visually overrides the bar's progress and time).
+    pub fn preview_tick(&self) -> Option<u64> {
+        self.active.map(|a| a.target)
+    }
+
+    /// Starts a click or drag on the seek track at `tick`, immediately returning `Some(tick)` so
+    /// single clicks seek without delay.
+    pub fn on_press(&mut self, tick: u64, now: Instant) -> Option<u64> {
+        self.active = Some(ActiveScrub {
+            target: tick,
+            changed_at: now,
+            committed: Some(tick),
+        });
+        Some(tick)
+    }
+
+    /// Updates the dragged target tick without firing an immediate seek.
+    pub fn on_drag(&mut self, tick: u64, now: Instant) {
+        if let Some(a) = &mut self.active
+            && tick != a.target
+        {
+            a.target = tick;
+            a.changed_at = now;
+        }
+    }
+
+    /// Next instant when an uncommitted dragged target will settle and fire a seek.
+    pub fn settle_deadline(&self) -> Option<Instant> {
+        let a = self.active?;
+        (a.committed != Some(a.target)).then_some(a.changed_at + SCRUB_SETTLE)
+    }
+
+    /// Fires a settled mid-drag seek once [`SCRUB_SETTLE`] has elapsed since the target stopped
+    /// moving.
+    pub fn poll_settle(&mut self, now: Instant) -> Option<u64> {
+        let a = self.active.as_mut()?;
+        if a.committed != Some(a.target)
+            && now.saturating_duration_since(a.changed_at) >= SCRUB_SETTLE
+        {
+            a.committed = Some(a.target);
+            Some(a.target)
+        } else {
+            None
+        }
+    }
+
+    /// Ends the drag and returns `Some(tick)` if the final target has not yet been committed.
+    pub fn on_release(&mut self) -> Option<u64> {
+        let a = self.active.take()?;
+        (a.committed != Some(a.target)).then_some(a.target)
+    }
+
+    /// Cancels any active scrub without emitting a seek (focus loss, panel open, replay switch).
+    pub fn cancel(&mut self) {
+        self.active = None;
+    }
+}
+
+/// Focus-aware guard for the `click_video_to_pause` canvas click action so clicking an unfocused
+/// window to focus it never accidentally toggles pause.
+#[derive(Clone, Copy, Debug)]
+pub struct CanvasClickGuard {
+    focused: bool,
+    focus_gained_at: Option<Instant>,
+    absorbed_focus_click: bool,
+}
+
+impl Default for CanvasClickGuard {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl CanvasClickGuard {
+    pub fn new(focused: bool) -> Self {
+        Self {
+            focused,
+            focus_gained_at: None,
+            absorbed_focus_click: false,
+        }
+    }
+
+    /// Records window focus transitions. Gaining focus opens a brief [`FOCUS_CLICK_GRACE`] window
+    /// to absorb OS-delivered `Focused(true)` -> `MouseInput(Pressed)` focusing-click pairs.
+    pub fn on_focus(&mut self, focused: bool, now: Instant) {
+        if !focused {
+            self.focused = false;
+            self.focus_gained_at = None;
+            self.absorbed_focus_click = false;
+        } else if !self.focused {
+            self.focused = true;
+            self.focus_gained_at = Some(now);
+            self.absorbed_focus_click = false;
+        }
+    }
+
+    /// Evaluates a left mouse button press at `now`; returns `true` iff `click_video_to_pause`
+    /// should toggle `Control::PlayPause`.
+    pub fn on_left_press(&mut self, enabled: bool, on_bar: bool, now: Instant) -> bool {
+        if !self.focused {
+            self.absorbed_focus_click = true;
+            return false;
+        }
+        if self
+            .focus_gained_at
+            .is_some_and(|t| now.saturating_duration_since(t) < FOCUS_CLICK_GRACE)
+        {
+            self.absorbed_focus_click = true;
+            return false;
+        }
+        self.focus_gained_at = None;
+        enabled && !on_bar
+    }
+
+    /// Records left mouse button release so a deliberate second click after an absorbed focusing
+    /// click works immediately without waiting for [`FOCUS_CLICK_GRACE`].
+    pub fn on_left_release(&mut self) {
+        if std::mem::take(&mut self.absorbed_focus_click) {
+            self.focus_gained_at = None;
+        }
+    }
+}
+
+/// Queued window pointer events fed into the standalone interactive replay bar.
+#[derive(Default)]
+pub struct BarInput {
+    pointer_px: Option<(f32, f32)>,
+    events: Vec<BarPointerEvent>,
+    started: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BarPointerEvent {
+    Moved(f32, f32),
+    LeftButton { x: f32, y: f32, pressed: bool },
+    Gone,
+}
+
+impl BarInput {
+    /// Records pointer movement in physical window pixels.
+    pub fn on_cursor_moved(&mut self, x: f32, y: f32) {
+        self.pointer_px = Some((x, y));
+        self.events.push(BarPointerEvent::Moved(x, y));
+    }
+
+    /// Records left mouse press/release at the latest pointer coordinates.
+    pub fn on_left_button(&mut self, pressed: bool) {
+        if let Some((x, y)) = self.pointer_px {
+            self.events
+                .push(BarPointerEvent::LeftButton { x, y, pressed });
+        }
+    }
+
+    /// Records the pointer leaving the window.
+    pub fn on_cursor_left(&mut self) {
+        self.pointer_px = None;
+        self.events.push(BarPointerEvent::Gone);
+    }
+
+    /// Clears queued pointer events and notifies egui that the pointer is gone (focus loss, panel
+    /// open, replay switch).
+    pub fn clear(&mut self) {
+        self.pointer_px = None;
+        self.events.clear();
+        self.events.push(BarPointerEvent::Gone);
+    }
+
+    fn drain_for_egui(&mut self, ppp: f32, now: Instant) -> (Vec<egui::Event>, f64) {
+        let ppp = if ppp.is_finite() && ppp > 0.0 {
+            ppp
+        } else {
+            1.0
+        };
+        let events = self
+            .events
+            .drain(..)
+            .map(|ev| match ev {
+                BarPointerEvent::Moved(x, y) => {
+                    egui::Event::PointerMoved(egui::pos2(x / ppp, y / ppp))
+                }
+                BarPointerEvent::LeftButton { x, y, pressed } => egui::Event::PointerButton {
+                    pos: egui::pos2(x / ppp, y / ppp),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                BarPointerEvent::Gone => egui::Event::PointerGone,
+            })
+            .collect();
+        let started = *self.started.get_or_insert(now);
+        (events, now.saturating_duration_since(started).as_secs_f64())
+    }
+}
+
+/// Converts a normalized horizontal fraction (`0.0..=1.0`) along the seek track to a replay tick
+/// clamped to `1..=end.max(1)`.
+pub fn tick_at_fraction(end: u64, fraction: f32) -> u64 {
+    let end = end.max(1);
+    if end == 1 {
+        return 1;
+    }
+    let f = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let tick = 1 + (f * (end - 1) as f32).round() as u64;
+    tick.clamp(1, end)
+}
+
+/// Converts a replay `tick` to a normalized horizontal fraction (`0.0..=1.0`) along a track of
+/// length `end`.
+pub fn fraction_of_tick(tick: u64, end: u64) -> f32 {
+    let end = end.max(1);
+    if end == 1 {
+        return 1.0;
+    }
+    (tick.saturating_sub(1) as f32 / (end - 1) as f32).clamp(0.0, 1.0)
+}
+
 /// One stock-loss marker positioned along the seek bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StockMarker {
@@ -1626,6 +1952,36 @@ pub struct StockMarker {
     pub fraction: f32,
     /// Victim port (`0..4`) for color coding.
     pub port: u8,
+    /// Slippi frame number when the stock was lost.
+    pub frame: i32,
+    /// Victim's damage percent right before the stock was lost.
+    pub percent: f32,
+    /// Human-readable finishing move name (from `@slippi/slippi-js`), if killed by a move.
+    pub kill_move_name: Option<&'static str>,
+    /// Whether the stock loss was a self-destruct / uncredited KO.
+    pub self_destruct: bool,
+    /// Elapsed seconds since the replay's first frame.
+    pub elapsed_secs: u32,
+}
+
+impl StockMarker {
+    /// Localized KO summary shown in the seek-bar hover tooltip (e.g. `P1 Neutral Air · 70%` or
+    /// `P2 SD · 10%`).
+    pub fn summary(&self) -> String {
+        let port = self.port + 1;
+        let percent = format!("{:.0}", self.percent.max(0.0));
+        if self.self_destruct {
+            crate::text::Text::ViewerMarkerSd.with(&[("port", &port), ("percent", &percent)])
+        } else if let Some(move_name) = self.kill_move_name {
+            crate::text::Text::ViewerMarkerMove.with(&[
+                ("port", &port),
+                ("move_name", &move_name),
+                ("percent", &percent),
+            ])
+        } else {
+            crate::text::Text::ViewerMarkerKo.with(&[("port", &port), ("percent", &percent)])
+        }
+    }
 }
 
 /// Classic Melee port accent colors (P1 red, P2 blue, P3 yellow, P4 green).
@@ -1649,106 +2005,490 @@ pub struct BarText {
     pub meter: Option<f32>,
     /// Stock-loss markers to paint along the seek bar.
     pub markers: Vec<StockMarker>,
+    /// Position metadata for converting seek-track clicks/hovers to replay ticks and frames.
+    pub position: Position,
+    /// Whether playback is currently paused (chooses Play vs Pause transport icon and tooltip).
+    pub paused: bool,
+    /// Current playback speed (shown on the Speed button and cycled on click).
+    pub speed: Speed,
+    /// Whether the Esc settings panel is attached (shows the Stats button).
+    pub has_panel: bool,
+}
+
+/// Result of painting one frame of the interactive replay bar.
+pub struct BarOutput {
+    /// Bar bounds in physical window pixels (for cursor hover hit-testing).
+    pub rect: crate::cursor::Rect,
+    /// Control emitted by clicking a transport button or scrubbing the seek track this frame.
+    pub control: Option<Control>,
+    /// Repaint delay requested by egui (if finite), for hover/tooltip updates while paused.
+    pub repaint_after: Option<Duration>,
+    /// GPU submission index of the overlay render pass.
+    pub submission: wgpu::SubmissionIndex,
 }
 
 /// A seek still running after this shows a meter of how far it's got.
 pub const METER_AFTER: Duration = Duration::from_secs(1);
 
-/// The bar over a frame `w` by `h`: what plays, a line of how far, the time and the frame, and
-/// the keys' and the controller's help. Returns the bar's bounds in physical window pixels.
-pub fn bar(
-    painter: &mut crate::ui::Painter,
-    gpu: &crate::present::Gpu,
+/// Paints a compact dark-glass transport button on the replay bar.
+fn bar_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let fill = if active {
+        egui::Color32::from_rgba_unmultiplied(90, 160, 255, 70)
+    } else {
+        egui::Color32::from_white_alpha(20)
+    };
+    let stroke = if active {
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 180, 255))
+    } else {
+        egui::Stroke::new(1.0, egui::Color32::from_white_alpha(36))
+    };
+    ui.add(
+        egui::Button::new(
+            egui::RichText::new(label)
+                .color(egui::Color32::WHITE)
+                .small(),
+        )
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(4.0)
+        .min_size(egui::vec2(24.0, 22.0)),
+    )
+}
+
+/// Paints a custom vector Play triangle or Pause double-bar button (font-independent).
+fn play_pause_button(ui: &mut egui::Ui, paused: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 22.0), egui::Sense::click());
+    let fill = if resp.is_pointer_button_down_on() {
+        egui::Color32::from_white_alpha(72)
+    } else if resp.hovered() {
+        egui::Color32::from_white_alpha(48)
+    } else {
+        egui::Color32::from_white_alpha(24)
+    };
+    let p = ui.painter();
+    p.rect(
+        rect,
+        4.0,
+        fill,
+        egui::Stroke::new(1.0, egui::Color32::from_white_alpha(42)),
+        egui::StrokeKind::Inside,
+    );
+    let c = rect.center();
+    if paused {
+        let tri = vec![
+            egui::pos2(c.x - 3.5, c.y - 5.5),
+            egui::pos2(c.x - 3.5, c.y + 5.5),
+            egui::pos2(c.x + 5.5, c.y),
+        ];
+        p.add(egui::Shape::convex_polygon(
+            tri,
+            egui::Color32::WHITE,
+            egui::Stroke::NONE,
+        ));
+    } else {
+        let left = egui::Rect::from_min_max(
+            egui::pos2(c.x - 4.5, c.y - 5.5),
+            egui::pos2(c.x - 1.5, c.y + 5.5),
+        );
+        let right = egui::Rect::from_min_max(
+            egui::pos2(c.x + 1.5, c.y - 5.5),
+            egui::pos2(c.x + 4.5, c.y + 5.5),
+        );
+        p.rect_filled(left, 1.0, egui::Color32::WHITE);
+        p.rect_filled(right, 1.0, egui::Color32::WHITE);
+    }
+    resp
+}
+
+/// Formats the primary hover line for a seek-track position (`M:SS · frame N`).
+fn seek_tooltip_line(p: &Position) -> String {
+    let first = i64::from(p.first);
+    let end = i64::from(p.last) + 1;
+    let frame = if first <= end {
+        i64::from(p.frame).clamp(first, end)
+    } else {
+        i64::from(p.frame)
+    };
+    crate::text::Text::ViewerSeekTooltip.with(&[("time", &clock(frame - first)), ("frame", &frame)])
+}
+
+/// Paints a floating dark tooltip bubble above `anchor_x` / `bounds.top()`, clamped horizontally
+/// to `bounds`'s left and right edges.
+fn paint_seek_tooltip(
+    ui: &egui::Ui,
+    anchor_x: f32,
+    bounds: egui::Rect,
+    time_line: &str,
+    marker: Option<&StockMarker>,
+) {
+    let p = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::new("replay-seek-tooltip"),
+    ));
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        time_line,
+        0.0,
+        egui::TextFormat::simple(font.clone(), egui::Color32::WHITE),
+    );
+    if let Some(m) = marker {
+        job.append(
+            "\n",
+            0.0,
+            egui::TextFormat::simple(font.clone(), egui::Color32::WHITE),
+        );
+        job.append(
+            &m.summary(),
+            0.0,
+            egui::TextFormat::simple(font, port_color(m.port)),
+        );
+    }
+    let galley = p.layout_job(job);
+    let pad = egui::vec2(8.0, 5.0);
+    let box_size = galley.size() + 2.0 * pad;
+    let left = (anchor_x - box_size.x * 0.5).clamp(
+        bounds.left(),
+        (bounds.right() - box_size.x).max(bounds.left()),
+    );
+    let top = (bounds.top() - 6.0 - box_size.y).max(4.0);
+    let rect = egui::Rect::from_min_size(egui::pos2(left, top), box_size);
+    p.rect(
+        rect,
+        4.0,
+        egui::Color32::from_black_alpha(232),
+        egui::Stroke::new(1.0, egui::Color32::from_white_alpha(48)),
+        egui::StrokeKind::Inside,
+    );
+    p.galley(rect.min + pad, galley, egui::Color32::WHITE);
+}
+
+/// Runs one egui frame of the interactive replay bar without painting to a GPU target (shared by
+/// [`bar`] and headless unit tests).
+fn bar_ui(
+    ctx: &egui::Context,
+    input: egui::RawInput,
     text: &BarText,
-    view: &wgpu::TextureView,
-    w: u32,
-    h: u32,
-    scale: f32,
-) -> (crate::cursor::Rect, wgpu::SubmissionIndex) {
-    let (input, _) = crate::present::overlay_input(&painter.ctx, w, h, scale);
+    scrub: &mut ScrubState,
+    now: Instant,
+) -> (egui::Rect, Option<Control>, egui::FullOutput) {
+    ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.0);
     let size = input.screen_rect.expect("overlay screen rect").size();
     let mut area_rect = egui::Rect::NOTHING;
-    let out = painter.ctx.run_ui(input, |ui| {
+    let mut control = None;
+    let out = ctx.run_ui(input, |ui| {
         let resp = egui::Area::new(egui::Id::new("replay-bar"))
             .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -12.0])
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
-                    .fill(egui::Color32::from_black_alpha(200))
-                    .inner_margin(10.0)
-                    .corner_radius(4.0)
+                    .fill(egui::Color32::from_black_alpha(208))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(28)))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .corner_radius(6.0)
                     .show(ui, |ui| {
-                        let width = (size.x - 48.0).clamp(200.0, 900.0);
+                        let width = (size.x - 48.0).clamp(260.0, 900.0);
                         ui.set_width(width);
-                        let white = egui::Color32::WHITE;
+                        ui.spacing_mut().item_spacing.y = 6.0;
+
+                        // Interactive seek track at the top of the bar (video-player layout).
+                        let (hit_rect, track_resp) = ui.allocate_exact_size(
+                            egui::vec2(width, 18.0),
+                            egui::Sense::click_and_drag(),
+                        );
+                        let pointer_pos = ui.input(|i| i.pointer.latest_pos());
+                        let pointer_x =
+                            pointer_pos.map(|pos| pos.x.clamp(hit_rect.left(), hit_rect.right()));
+                        let pointer_tick = pointer_x.map(|x| {
+                            let frac =
+                                ((x - hit_rect.left()) / hit_rect.width().max(1.0)).clamp(0.0, 1.0);
+                            tick_at_fraction(text.position.end, frac)
+                        });
+                        let primary_down = ui.input(|i| i.pointer.primary_down());
+
+                        if !scrub.is_dragging()
+                            && (track_resp.is_pointer_button_down_on()
+                                || track_resp.drag_started_by(egui::PointerButton::Primary))
+                        {
+                            if let Some(tick) = pointer_tick
+                                && let Some(seek_tick) = scrub.on_press(tick, now)
+                            {
+                                control = Some(Control::SeekTo(seek_tick));
+                            }
+                        } else if scrub.is_dragging()
+                            && (track_resp.dragged_by(egui::PointerButton::Primary)
+                                || track_resp.is_pointer_button_down_on())
+                            && let Some(tick) = pointer_tick
+                        {
+                            scrub.on_drag(tick, now);
+                        }
+
+                        if scrub.is_dragging()
+                            && (track_resp.drag_stopped_by(egui::PointerButton::Primary)
+                                || !primary_down)
+                        {
+                            if let Some(tick) = pointer_tick {
+                                scrub.on_drag(tick, now);
+                            }
+                            if let Some(seek_tick) = scrub.on_release() {
+                                control = Some(Control::SeekTo(seek_tick));
+                            }
+                        } else if !scrub.is_dragging()
+                            && track_resp.clicked_by(egui::PointerButton::Primary)
+                            && let Some(tick) = pointer_tick
+                        {
+                            // Single fast click whose press and release landed in the same frame.
+                            if let Some(seek_tick) = scrub.on_press(tick, now) {
+                                control = Some(Control::SeekTo(seek_tick));
+                            }
+                            if let Some(seek_tick) = scrub.on_release() {
+                                control = Some(Control::SeekTo(seek_tick));
+                            }
+                        }
+
+                        let track_active = track_resp.hovered() || scrub.is_dragging();
+                        let track_h = if track_active { 7.0 } else { 5.0 };
+                        let track_rect = egui::Rect::from_center_size(
+                            hit_rect.center(),
+                            egui::vec2(hit_rect.width(), track_h),
+                        );
+                        let display_progress = scrub
+                            .preview_tick()
+                            .map_or(text.progress, |t| fraction_of_tick(t, text.position.end))
+                            .clamp(0.0, 1.0);
+                        let knob_x = track_rect.left() + track_rect.width() * display_progress;
+
+                        // Find closest stock marker under the pointer when hovering/scrubbing.
+                        let hovered_marker = if track_active && let Some(hx) = pointer_x {
+                            text.markers
+                                .iter()
+                                .filter_map(|m| {
+                                    let mx = track_rect.left()
+                                        + track_rect.width() * m.fraction.clamp(0.0, 1.0);
+                                    let dist = (mx - hx).abs();
+                                    (dist <= MARKER_HOVER_RADIUS).then_some((dist, m))
+                                })
+                                .min_by(|(a, _), (b, _)| a.total_cmp(b))
+                                .map(|(_, m)| m)
+                        } else {
+                            None
+                        };
+
+                        let p = ui.painter();
+                        p.rect_filled(track_rect, track_h * 0.5, egui::Color32::from_gray(72));
+                        let mut done = track_rect;
+                        done.set_width((knob_x - track_rect.left()).max(0.0));
+                        p.rect_filled(done, track_h * 0.5, egui::Color32::from_rgb(90, 160, 255));
+
+                        if track_resp.hovered()
+                            && !scrub.is_dragging()
+                            && let Some(hx) = pointer_x
+                        {
+                            p.line_segment(
+                                [
+                                    egui::pos2(hx, track_rect.top() - 2.0),
+                                    egui::pos2(hx, track_rect.bottom() + 2.0),
+                                ],
+                                egui::Stroke::new(1.0, egui::Color32::from_white_alpha(150)),
+                            );
+                        }
+
+                        for m in &text.markers {
+                            let x =
+                                track_rect.left() + track_rect.width() * m.fraction.clamp(0.0, 1.0);
+                            let is_hot = hovered_marker.is_some_and(|hm| std::ptr::eq(hm, m));
+                            let half_w = if is_hot { 1.75 } else { 1.25 };
+                            let top = if is_hot {
+                                hit_rect.top()
+                            } else {
+                                hit_rect.top() + 2.0
+                            };
+                            let bottom = if is_hot {
+                                hit_rect.bottom()
+                            } else {
+                                hit_rect.bottom() - 2.0
+                            };
+                            let m_rect = egui::Rect::from_min_max(
+                                egui::pos2(x - half_w, top),
+                                egui::pos2(x + half_w, bottom),
+                            );
+                            p.rect_filled(m_rect, 1.0, port_color(m.port));
+                            if is_hot {
+                                p.rect_stroke(
+                                    m_rect,
+                                    1.0,
+                                    egui::Stroke::new(1.0, egui::Color32::WHITE),
+                                    egui::StrokeKind::Outside,
+                                );
+                            }
+                        }
+
+                        // Playhead knob.
+                        let knob_r = if track_active { 6.5 } else { 5.0 };
+                        let knob_center = egui::pos2(knob_x, track_rect.center().y);
+                        p.circle_filled(
+                            knob_center,
+                            knob_r + 1.0,
+                            egui::Color32::from_black_alpha(160),
+                        );
+                        p.circle_filled(knob_center, knob_r, egui::Color32::WHITE);
+
+                        // Floating hover / drag tooltip above the track.
+                        if track_active && let (Some(hx), Some(tick)) = (pointer_x, pointer_tick) {
+                            let hover_pos = text.position.at_tick(tick);
+                            let line = seek_tooltip_line(&hover_pos);
+                            paint_seek_tooltip(ui, hx, hit_rect, &line, hovered_marker);
+                        }
+
+                        if let Some(m) = text.meter {
+                            // A long seek's meter, under the seek track.
+                            let (rect, _) = ui
+                                .allocate_exact_size(egui::vec2(width, 5.0), egui::Sense::hover());
+                            let p = ui.painter();
+                            p.rect_filled(rect, 2.5, egui::Color32::from_gray(70));
+                            let mut done = rect;
+                            done.set_width(rect.width() * m.clamp(0.0, 1.0));
+                            p.rect_filled(done, 2.5, egui::Color32::from_rgb(255, 200, 80));
+                        }
+
+                        // Compact video-player transport controls row.
+                        let display_time = scrub.preview_tick().map(|t| {
+                            format!(
+                                "{} / {}",
+                                time_text(&text.position.at_tick(t)),
+                                clock(
+                                    i64::from(text.position.last) + 1
+                                        - i64::from(text.position.first)
+                                )
+                            )
+                        });
+                        let shown_time = display_time.as_deref().unwrap_or(&text.time);
+
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(&text.status).color(white).strong());
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let pp_hover = if text.paused {
+                                crate::text::Text::ViewerBarPlayHover.get()
+                            } else {
+                                crate::text::Text::ViewerBarPauseHover.get()
+                            };
+                            if play_pause_button(ui, text.paused)
+                                .on_hover_text(pp_hover)
+                                .clicked()
+                            {
+                                control = Some(Control::PlayPause);
+                            }
+                            if bar_button(ui, crate::text::Text::ViewerBarStepBack.get(), false)
+                                .on_hover_text(crate::text::Text::ViewerBarStepBackHover.get())
+                                .clicked()
+                            {
+                                control = Some(Control::Back);
+                            }
+                            if bar_button(ui, crate::text::Text::ViewerBarStepForward.get(), false)
+                                .on_hover_text(crate::text::Text::ViewerBarStepForwardHover.get())
+                                .clicked()
+                            {
+                                control = Some(Control::Step);
+                            }
+                            if bar_button(ui, text.speed.short_label(), text.speed != Speed::Normal)
+                                .on_hover_text(crate::text::Text::ViewerBarSpeedHover.get())
+                                .clicked()
+                            {
+                                control = Some(Control::Speed(text.speed.cycle()));
+                            }
+                            if text.has_panel
+                                && bar_button(ui, crate::text::Text::ViewerBarStats.get(), false)
+                                    .on_hover_text(crate::text::Text::ViewerBarStatsHover.get())
+                                    .clicked()
+                            {
+                                control = Some(Control::Settings);
+                            }
+
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(&text.status)
+                                    .color(egui::Color32::from_gray(235))
+                                    .small()
+                                    .strong(),
+                            );
+
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let help_tip = format!(
+                                        "{}\n{}",
+                                        crate::text::Text::ViewerKeys.get(),
+                                        crate::text::Text::ViewerPad.get()
+                                    );
+                                    let help_btn = egui::Button::new(
+                                        egui::RichText::new("?")
+                                            .color(egui::Color32::from_gray(215))
+                                            .small()
+                                            .strong(),
+                                    )
+                                    .fill(egui::Color32::from_white_alpha(18))
+                                    .stroke(egui::Stroke::new(
+                                        1.0,
+                                        egui::Color32::from_white_alpha(36),
+                                    ))
+                                    .corner_radius(11.0)
+                                    .min_size(egui::vec2(22.0, 22.0));
+                                    ui.add(help_btn).on_hover_text(help_tip);
+
                                     ui.label(
-                                        egui::RichText::new(&text.time).color(white).monospace(),
+                                        egui::RichText::new(shown_time)
+                                            .color(egui::Color32::WHITE)
+                                            .monospace()
+                                            .small(),
                                     );
                                 },
                             );
                         });
-                        let (outer, _) =
-                            ui.allocate_exact_size(egui::vec2(width, 10.0), egui::Sense::hover());
-                        let rect = egui::Rect::from_min_max(
-                            egui::pos2(outer.left(), outer.top() + 2.0),
-                            egui::pos2(outer.right(), outer.bottom() - 2.0),
-                        );
-                        let p = ui.painter();
-                        p.rect_filled(rect, 3.0, egui::Color32::from_gray(70));
-                        let mut done = rect;
-                        done.set_width(rect.width() * text.progress.clamp(0.0, 1.0));
-                        p.rect_filled(done, 3.0, egui::Color32::from_rgb(90, 160, 255));
-                        for m in &text.markers {
-                            let x = rect.left() + rect.width() * m.fraction.clamp(0.0, 1.0);
-                            p.rect_filled(
-                                egui::Rect::from_min_max(
-                                    egui::pos2(x - 1.25, outer.top()),
-                                    egui::pos2(x + 1.25, outer.bottom()),
-                                ),
-                                1.0,
-                                port_color(m.port),
-                            );
-                        }
-                        if let Some(m) = text.meter {
-                            // A long seek's meter, under the line of how far through.
-                            let (rect, _) = ui
-                                .allocate_exact_size(egui::vec2(width, 6.0), egui::Sense::hover());
-                            let p = ui.painter();
-                            p.rect_filled(rect, 3.0, egui::Color32::from_gray(70));
-                            let mut done = rect;
-                            done.set_width(rect.width() * m.clamp(0.0, 1.0));
-                            p.rect_filled(done, 3.0, egui::Color32::from_rgb(255, 200, 80));
-                        }
-                        let grey = egui::Color32::from_gray(190);
-                        ui.label(
-                            egui::RichText::new(crate::text::Text::ViewerKeys.get())
-                                .color(grey)
-                                .small(),
-                        );
-                        ui.label(
-                            egui::RichText::new(crate::text::Text::ViewerPad.get())
-                                .color(grey)
-                                .small(),
-                        );
                     });
             });
         area_rect = resp.response.rect;
     });
-    let ppp = out.pixels_per_point;
-    let sub = painter.paint(gpu, out, view, w, h);
-    (
-        crate::cursor::Rect {
-            min_x: area_rect.min.x * ppp,
-            min_y: area_rect.min.y * ppp,
-            max_x: area_rect.max.x * ppp,
-            max_y: area_rect.max.y * ppp,
+    (area_rect, control, out)
+}
+
+/// Interactive video-player overlay bar over a frame `w` by `h`: draggable seek track with
+/// stock-loss markers and hover tooltips, compact transport buttons, status, monospace timestamp,
+/// and `?` shortcuts badge.
+#[allow(clippy::too_many_arguments)]
+pub fn bar(
+    painter: &mut crate::ui::Painter,
+    gpu: &crate::present::Gpu,
+    text: &BarText,
+    bar_input: &mut BarInput,
+    scrub: &mut ScrubState,
+    now: Instant,
+    view: &wgpu::TextureView,
+    w: u32,
+    h: u32,
+    scale: f32,
+) -> BarOutput {
+    let (mut input, ppp) = crate::present::overlay_input(&painter.ctx, w, h, scale);
+    let (events, time) = bar_input.drain_for_egui(ppp, now);
+    input.events = events;
+    input.time = Some(time);
+    let (area_rect, control, out) = bar_ui(&painter.ctx, input, text, scrub, now);
+    let repaint_after = out
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|v| v.repaint_delay)
+        .filter(|d| *d < Duration::from_secs(60));
+    let out_ppp = out.pixels_per_point;
+    let submission = painter.paint(gpu, out, view, w, h);
+    BarOutput {
+        rect: crate::cursor::Rect {
+            min_x: area_rect.min.x * out_ppp,
+            min_y: area_rect.min.y * out_ppp,
+            max_x: area_rect.max.x * out_ppp,
+            max_y: area_rect.max.y * out_ppp,
         },
-        sub,
-    )
+        control,
+        repaint_after,
+        submission,
+    }
 }
 
 #[cfg(test)]
@@ -2484,5 +3224,311 @@ mod tests {
         let mid = p.frame_fraction(188);
         assert!(mid > 0.49 && mid < 0.51, "mid={mid}");
         assert!((p.frame_fraction(501) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn speed_cycles_and_short_labels_match_bar_order() {
+        assert_eq!(Speed::Half.cycle(), Speed::Normal);
+        assert_eq!(Speed::Normal.cycle(), Speed::Double);
+        assert_eq!(Speed::Double.cycle(), Speed::Fast);
+        assert_eq!(Speed::Fast.cycle(), Speed::Half);
+        assert_eq!(Speed::Half.short_label(), "0.5x");
+        assert_eq!(Speed::Normal.short_label(), "1x");
+        assert_eq!(Speed::Double.short_label(), "2x");
+        assert_eq!(Speed::Fast.short_label(), "Fast");
+    }
+
+    #[test]
+    fn scrub_state_handles_click_drag_settle_release_and_cancel() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+
+        // Single click seeks immediately on press and does not duplicate on release.
+        let mut s = ScrubState::default();
+        assert!(!s.is_dragging());
+        assert_eq!(s.preview_tick(), None);
+        assert_eq!(s.settle_deadline(), None);
+        assert_eq!(s.on_press(500, t0), Some(500));
+        assert!(s.is_dragging());
+        assert_eq!(s.preview_tick(), Some(500));
+        assert_eq!(s.settle_deadline(), None);
+        assert_eq!(s.poll_settle(ms(300)), None);
+        assert_eq!(s.on_release(), None);
+        assert!(!s.is_dragging());
+        assert_eq!(s.preview_tick(), None);
+
+        // Fast drag previews without emitting seeks, commits once after 200 ms settle, then a
+        // release at the same tick emits nothing.
+        assert_eq!(s.on_press(200, ms(0)), Some(200));
+        s.on_drag(400, ms(16));
+        s.on_drag(650, ms(32));
+        s.on_drag(900, ms(48));
+        assert_eq!(s.preview_tick(), Some(900));
+        assert_eq!(s.settle_deadline(), Some(ms(48) + SCRUB_SETTLE));
+        assert_eq!(s.poll_settle(ms(247)), None);
+        assert_eq!(s.poll_settle(ms(248)), Some(900));
+        // Settled tick is committed once; further polls or release at 900 do not repeat it.
+        assert_eq!(s.settle_deadline(), None);
+        assert_eq!(s.poll_settle(ms(500)), None);
+        assert_eq!(s.on_release(), None);
+        assert!(!s.is_dragging());
+
+        // Dragging further after a settle and releasing before 200 ms commits the final tick on
+        // release.
+        assert_eq!(s.on_press(100, ms(1000)), Some(100));
+        s.on_drag(300, ms(1020));
+        assert_eq!(s.poll_settle(ms(1220)), Some(300));
+        s.on_drag(777, ms(1250));
+        assert_eq!(s.preview_tick(), Some(777));
+        assert_eq!(s.on_release(), Some(777));
+        assert!(!s.is_dragging());
+
+        // Cancel clears drag, preview, and settle deadline without emitting a seek.
+        assert_eq!(s.on_press(100, ms(2000)), Some(100));
+        s.on_drag(888, ms(2050));
+        assert!(s.is_dragging());
+        assert!(s.settle_deadline().is_some());
+        s.cancel();
+        assert!(!s.is_dragging());
+        assert_eq!(s.preview_tick(), None);
+        assert_eq!(s.settle_deadline(), None);
+        assert_eq!(s.poll_settle(ms(3000)), None);
+        assert_eq!(s.on_release(), None);
+    }
+
+    #[test]
+    fn bar_shows_pins_while_hovered_or_scrubbing_and_fades_after_timeout() {
+        let s = dummy_session(bench_replay("fox-fox-fd.slp"), None);
+        let mut v = Viewer::new(&s).expect("viewer");
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+
+        // Hidden by default while playing at normal speed.
+        assert!(!v.bar_shows(t0));
+
+        // Pointer movement wakes the bar for BAR_SHOWS (3 s), then it fades out.
+        v.show_bar_at(t0);
+        assert!(v.bar_shows(ms(2999)));
+        assert!(!v.bar_shows(ms(3000)));
+
+        // Hovering over the bar pins it open indefinitely, even past 3 s.
+        v.set_bar_hovered(true, ms(4000));
+        assert!(v.bar_shows(ms(4000)));
+        assert!(v.bar_shows(ms(60_000)));
+
+        // Moving off the bar starts a fresh 3 s fade timer.
+        v.set_bar_hovered(false, ms(60_000));
+        assert!(v.bar_shows(ms(62_999)));
+        assert!(!v.bar_shows(ms(63_000)));
+
+        // Dragging/scrubbing pins the bar open even if not hovering over the bar.
+        let _ = v.scrub.on_press(500, ms(70_000));
+        assert!(v.bar_shows(ms(120_000)));
+        v.cancel_scrub();
+        assert!(!v.bar_shows(ms(120_000)));
+    }
+
+    #[test]
+    fn canvas_click_guard_blocks_unfocused_and_focus_gaining_clicks() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+
+        let mut g = CanvasClickGuard::new(true);
+        // Setting disabled: never toggles.
+        assert!(!g.on_left_press(false, false, t0));
+        // Clicking on the visible bar: never toggles canvas pause.
+        assert!(!g.on_left_press(true, true, t0));
+        // Focused click outside bar (or bar hidden): toggles.
+        assert!(g.on_left_press(true, false, t0));
+        g.on_left_release();
+
+        // Focus lost -> focusing click where Focused(true) precedes MouseInput(Pressed) by 1 ms.
+        g.on_focus(false, ms(100));
+        assert!(!g.on_left_press(true, false, ms(120)));
+        g.on_focus(true, ms(200));
+        assert!(
+            !g.on_left_press(true, false, ms(201)),
+            "focus-gaining click must not toggle pause"
+        );
+        // Releasing the absorbed focusing click unlocks the next deliberate click immediately.
+        g.on_left_release();
+        assert!(g.on_left_press(true, false, ms(260)));
+        g.on_left_release();
+
+        // Alt+Tab in without a click: clicks after FOCUS_CLICK_GRACE toggle normally.
+        g.on_focus(false, ms(500));
+        g.on_focus(true, ms(600));
+        assert!(!g.on_left_press(true, false, ms(650)));
+        g.on_left_release();
+        g.on_focus(false, ms(700));
+        g.on_focus(true, ms(800));
+        assert!(g.on_left_press(true, false, ms(800) + FOCUS_CLICK_GRACE));
+    }
+
+    #[test]
+    fn stock_marker_summaries_and_interactive_bar_controls() {
+        let ko = StockMarker {
+            fraction: 0.5,
+            port: 0,
+            frame: 1200,
+            percent: 70.4,
+            kill_move_name: Some("Neutral Air"),
+            self_destruct: false,
+            elapsed_secs: 22,
+        };
+        assert_eq!(ko.summary(), "P1 Neutral Air \u{00b7} 70%");
+        let sd = StockMarker {
+            fraction: 0.75,
+            port: 1,
+            frame: 2400,
+            percent: 10.2,
+            kill_move_name: None,
+            self_destruct: true,
+            elapsed_secs: 42,
+        };
+        assert_eq!(sd.summary(), "P2 SD \u{00b7} 10%");
+        let generic = StockMarker {
+            kill_move_name: None,
+            self_destruct: false,
+            ..ko
+        };
+        assert_eq!(generic.summary(), "P1 KO \u{00b7} 70%");
+
+        // Tick <-> fraction helpers stay within bounds and round-trip endpoints.
+        assert_eq!(tick_at_fraction(1000, 0.0), 1);
+        assert_eq!(tick_at_fraction(1000, 1.0), 1000);
+        assert_eq!(tick_at_fraction(1, 0.5), 1);
+        assert!((fraction_of_tick(1, 1000) - 0.0).abs() < 1e-6);
+        assert!((fraction_of_tick(1000, 1000) - 1.0).abs() < 1e-6);
+
+        // Headless egui interaction check: clicking the seek track commits a seek immediately and
+        // dragging updates preview without firing per-pixel seeks until release.
+        let ctx = crate::ui::context();
+        let text = BarText {
+            status: "Paused".into(),
+            time: "0:05 (frame 177) / 0:20".into(),
+            progress: 0.25,
+            meter: None,
+            markers: vec![ko, sd],
+            position: Position {
+                tick: 300,
+                frame: 177,
+                offset: 124,
+                end: 1200,
+                first: -123,
+                last: 1076,
+            },
+            paused: true,
+            speed: Speed::Normal,
+            has_panel: true,
+        };
+        let mut scrub = ScrubState::default();
+        let t0 = Instant::now();
+        let make_input = |events: Vec<egui::Event>, secs: f64| {
+            let (mut inp, _) = crate::present::overlay_input(&ctx, 1920, 1080, 1.0);
+            inp.events = events;
+            inp.time = Some(secs);
+            inp
+        };
+        // Settle anchored Area layout over two warm-up frames.
+        let _ = bar_ui(&ctx, make_input(Vec::new(), 0.0), &text, &mut scrub, t0);
+        let (area, _, _) = bar_ui(&ctx, make_input(Vec::new(), 0.016), &text, &mut scrub, t0);
+
+        // Press near the midpoint of the seek track (top of the bar inside inner margin).
+        let track_y = area.top() + 8.0 + 9.0;
+        let mid_x = area.center().x;
+        let (_, ctrl, _) = bar_ui(
+            &ctx,
+            make_input(
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(mid_x, track_y)),
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(mid_x, track_y),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                0.032,
+            ),
+            &text,
+            &mut scrub,
+            t0 + Duration::from_millis(32),
+        );
+        let Some(Control::SeekTo(pressed_tick)) = ctrl else {
+            panic!("expected immediate SeekTo on track press, got {ctrl:?}");
+        };
+        assert!(
+            (550..=650).contains(&pressed_tick),
+            "pressed_tick={pressed_tick}"
+        );
+        assert!(scrub.is_dragging());
+
+        // Drag to 75% across the bar: preview updates smoothly without firing a seek.
+        let drag_x = area.left() + area.width() * 0.75;
+        let (_, ctrl, _) = bar_ui(
+            &ctx,
+            make_input(
+                vec![egui::Event::PointerMoved(egui::pos2(drag_x, track_y))],
+                0.048,
+            ),
+            &text,
+            &mut scrub,
+            t0 + Duration::from_millis(48),
+        );
+        assert_eq!(ctrl, None, "dragging must not emit per-pixel seeks");
+        let preview = scrub.preview_tick().expect("preview tick while dragging");
+        assert!(
+            preview > pressed_tick + 200,
+            "preview={preview} vs {pressed_tick}"
+        );
+
+        // Release commits the dragged tick once and clears drag state.
+        let (_, ctrl, _) = bar_ui(
+            &ctx,
+            make_input(
+                vec![egui::Event::PointerButton {
+                    pos: egui::pos2(drag_x, track_y),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                0.064,
+            ),
+            &text,
+            &mut scrub,
+            t0 + Duration::from_millis(64),
+        );
+        assert_eq!(ctrl, Some(Control::SeekTo(preview)));
+        assert!(!scrub.is_dragging());
+
+        // Clicking Play/Pause button (leftmost button on row 2) emits Control::PlayPause.
+        let btn_y = area.bottom() - 8.0 - 11.0;
+        let pp_x = area.left() + 12.0 + 14.0;
+        let (_, ctrl, _) = bar_ui(
+            &ctx,
+            make_input(
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(pp_x, btn_y)),
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(pp_x, btn_y),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(pp_x, btn_y),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                0.100,
+            ),
+            &text,
+            &mut scrub,
+            t0 + Duration::from_millis(100),
+        );
+        assert_eq!(ctrl, Some(Control::PlayPause));
     }
 }

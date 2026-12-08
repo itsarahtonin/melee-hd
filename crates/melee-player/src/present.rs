@@ -3163,12 +3163,72 @@ mod tests {
                 progress: 0.25,
                 meter: None,
                 markers: Vec::new(),
+                position: crate::viewer::Position {
+                    tick: 600,
+                    frame: 477,
+                    offset: 124,
+                    end: 7200,
+                    first: -123,
+                    last: 7076,
+                },
+                paused: true,
+                speed: crate::viewer::Speed::Normal,
+                has_panel: true,
             };
+            let mut bar_input = crate::viewer::BarInput::default();
+            let mut scrub = crate::viewer::ScrubState::default();
+            let now = Instant::now();
             // Warm up two frames at each scale so egui settles the anchored Area size.
-            let _ = crate::viewer::bar(&mut painter, &gpu, &bar_text, &view, w, h, 1.0);
-            let r1 = crate::viewer::bar(&mut painter, &gpu, &bar_text, &view, w, h, 1.0).0;
-            let _ = crate::viewer::bar(&mut painter, &gpu, &bar_text, &view, w, h, 2.0);
-            let r2 = crate::viewer::bar(&mut painter, &gpu, &bar_text, &view, w, h, 2.0).0;
+            let _ = crate::viewer::bar(
+                &mut painter,
+                &gpu,
+                &bar_text,
+                &mut bar_input,
+                &mut scrub,
+                now,
+                &view,
+                w,
+                h,
+                1.0,
+            );
+            let r1 = crate::viewer::bar(
+                &mut painter,
+                &gpu,
+                &bar_text,
+                &mut bar_input,
+                &mut scrub,
+                now,
+                &view,
+                w,
+                h,
+                1.0,
+            )
+            .rect;
+            let _ = crate::viewer::bar(
+                &mut painter,
+                &gpu,
+                &bar_text,
+                &mut bar_input,
+                &mut scrub,
+                now,
+                &view,
+                w,
+                h,
+                2.0,
+            );
+            let r2 = crate::viewer::bar(
+                &mut painter,
+                &gpu,
+                &bar_text,
+                &mut bar_input,
+                &mut scrub,
+                now,
+                &view,
+                w,
+                h,
+                2.0,
+            )
+            .rect;
             let h1 = r1.max_y - r1.min_y;
             let h2 = r2.max_y - r2.min_y;
             assert!(
