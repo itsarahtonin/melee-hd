@@ -692,6 +692,101 @@ impl Rules {
         Err(first.expect("a code list fits some version"))
     }
 
+    /// Permissive version of [`Rules::from_codes`] for interactive replay playback: extracts every
+    /// recognized Slippi ruleset toggle and player code, skips unrecognized/changed/conflicting
+    /// codes, and returns any non-fatal warnings so the player can warn the user instead of
+    /// refusing playback.
+    pub fn from_codes_permissive(codes: &[Code]) -> (Rules, Vec<CodeError>) {
+        if let Ok(rules) = Rules::from_codes(codes) {
+            return (rules, Vec::new());
+        }
+        let mut seen = [false; KNOWN.len()];
+        let mut seen_words: [Option<&[u32]>; KNOWN.len()] = [None; KNOWN.len()];
+        let mut sets = ALL;
+        let mut stadium_frozen = false;
+        let mut player = super::player_codes::Collect::new();
+        let mut warnings = Vec::new();
+        let push_warn = |warnings: &mut Vec<CodeError>, w: CodeError| {
+            if !warnings.contains(&w) {
+                warnings.push(w);
+            }
+        };
+        for c in codes {
+            if player.take(c) {
+                continue;
+            }
+            if !KNOWN.iter().any(|k| k.addr == c.addr && k.kind == c.kind) {
+                let w = if super::player_codes::known_site(c) {
+                    CodeError::Changed { addr: c.addr }
+                } else {
+                    CodeError::Unknown {
+                        kind: c.kind,
+                        addr: c.addr,
+                    }
+                };
+                push_warn(&mut warnings, w);
+                continue;
+            }
+            let Some((idx, k)) = KNOWN.iter().enumerate().find(|(_, k)| matches(k, c)) else {
+                push_warn(&mut warnings, CodeError::Changed { addr: c.addr });
+                continue;
+            };
+            if c.addr == STADIUM_FROZEN_CHECK {
+                match c.words.get(2).copied() {
+                    Some(0x0000_0000) => stadium_frozen = false,
+                    Some(0x0100_0000) => stadium_frozen = true,
+                    _ => {
+                        push_warn(&mut warnings, CodeError::Changed { addr: c.addr });
+                        continue;
+                    }
+                }
+            }
+            let body = code_body(c);
+            if let Some(prev) = seen_words[idx] {
+                if prev != body {
+                    push_warn(&mut warnings, CodeError::Changed { addr: c.addr });
+                }
+                continue;
+            }
+            if sets & k.sets == 0 {
+                push_warn(&mut warnings, CodeError::Mixed);
+                continue;
+            }
+            sets &= k.sets;
+            seen[idx] = true;
+            seen_words[idx] = Some(body);
+        }
+        let (player, player_warnings) = player.finish_permissive();
+        for w in player_warnings {
+            push_warn(&mut warnings, w);
+        }
+        // Only playback's own init codes were recognized (e.g. a Vanilla replay plus an unknown
+        // cosmetic/bot code): keep Vanilla rules without a spurious partial-determinism warning.
+        if seen
+            .iter()
+            .enumerate()
+            .filter(|&(_, &s)| s)
+            .all(|(idx, _)| PLAYBACK_INIT.contains(&KNOWN[idx].addr))
+        {
+            return (Rules::default().with_player(player), warnings);
+        }
+        let candidates: Vec<CodeSet> = CodeSet::ALL
+            .into_iter()
+            .filter(|s| sets & s.bit() != 0)
+            .collect();
+        for &set in &candidates {
+            if let Ok(rules) = Rules::from_rules(&seen, set, stadium_frozen) {
+                return (rules.with_player(player), warnings);
+            }
+        }
+        let set = candidates.first().copied().unwrap_or(CodeSet::V3_19);
+        let (rules, rule_warnings) = Rules::from_rules_permissive(&seen, set, stadium_frozen);
+        for w in rule_warnings {
+            push_warn(&mut warnings, w);
+        }
+        (rules.with_player(player), warnings)
+    }
+
     /// The rules `seen` (keyed by index into `KNOWN`) make in version `set`, each rule needing
     /// every distinct code of its own rather than just a matching count.
     fn from_rules(
@@ -755,6 +850,75 @@ impl Rules {
             (true, true) => return Err(CodeError::Mixed),
         };
         Ok(Rules::from_toggles(on, set))
+    }
+
+    /// Permissive version of [`Rules::from_rules`]: enables every complete rule, records warnings
+    /// for partial rules or mixed UCF versions, and always returns a valid [`Rules`].
+    fn from_rules_permissive(
+        seen: &[bool; KNOWN.len()],
+        set: CodeSet,
+        stadium_frozen: bool,
+    ) -> (Rules, Vec<CodeError>) {
+        let mut on = Toggles {
+            stadium_frozen,
+            ..Toggles::default()
+        };
+        let mut warnings = Vec::new();
+        let (mut ucf084, mut ucf08) = (false, false);
+        for (rule, name, flag) in [
+            (Rule::Ucf084, "UCF 0.84", &mut ucf084),
+            (Rule::Ucf08, "UCF 0.8", &mut ucf08),
+            (Rule::NeutralSpawn, "neutral spawns", &mut on.neutral_spawn),
+            (
+                Rule::PreventWobbling,
+                "wobbling prevention",
+                &mut on.prevent_wobbling,
+            ),
+            (
+                Rule::OffscreenLimits,
+                "off-screen damage limits",
+                &mut on.offscreen_limits,
+            ),
+            (
+                Rule::Determinism,
+                "the determinism fixes",
+                &mut on.determinism,
+            ),
+            (
+                Rule::FreezeGlitchFix,
+                "the freeze glitch fix",
+                &mut on.freeze_glitch_fix,
+            ),
+        ] {
+            let mut any_seen = false;
+            let mut all_present = true;
+            for (idx, k) in KNOWN.iter().enumerate() {
+                if k.rule == rule && k.sets & set.bit() != 0 {
+                    if seen[idx] {
+                        any_seen = true;
+                    } else {
+                        all_present = false;
+                    }
+                }
+            }
+            if any_seen {
+                if all_present {
+                    *flag = true;
+                } else {
+                    warnings.push(CodeError::Partial { rule: name });
+                }
+            }
+        }
+        on.ucf = match (ucf084, ucf08) {
+            (false, false) => Ucf::Off,
+            (true, false) => Ucf::V0_84,
+            (false, true) => Ucf::V0_8,
+            (true, true) => {
+                warnings.push(CodeError::Mixed);
+                Ucf::V0_84
+            }
+        };
+        (Rules::from_toggles(on, set), warnings)
     }
 }
 
@@ -1214,5 +1378,68 @@ mod tests {
         assert_eq!(r320.code_set(), CodeSet::V3_20);
         assert!(r320.stadium_frozen());
         assert!(r320.reset_stage_statics());
+    }
+
+    #[test]
+    fn permissive_code_parsing_keeps_recognized_rules_and_reports_unknown_codes() {
+        let ruleset_bytes: Vec<u8> = include_str!("slippi-ruleset-3.19.1.txt")
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let mut parts = line.split_whitespace();
+                let a = u32::from_str_radix(parts.next()?, 16).ok()?;
+                let b = u32::from_str_radix(parts.next()?, 16).ok()?;
+                Some([a, b])
+            })
+            .flatten()
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        let base: Vec<Code> = parse_codes(&ruleset_bytes)
+            .into_iter()
+            .filter(|c| KNOWN.iter().any(|k| k.addr == c.addr && k.kind == c.kind))
+            .collect();
+        let expected_rules = Rules::from_codes(&base).expect("baseline 3.19.1 rules");
+        let unknown = Code {
+            kind: 0xC2,
+            addr: 0x8012_3456,
+            first: 1,
+            words: vec![0x6000_0000, 0x0000_0000],
+        };
+        let mut codes = base.clone();
+        codes.push(unknown.clone());
+        assert_eq!(
+            Rules::from_codes(&codes),
+            Err(CodeError::Unknown {
+                kind: 0xC2,
+                addr: 0x8012_3456,
+            })
+        );
+        let (rules, warnings) = Rules::from_codes_permissive(&codes);
+        assert_eq!(rules, expected_rules);
+        assert_eq!(
+            warnings,
+            vec![CodeError::Unknown {
+                kind: 0xC2,
+                addr: 0x8012_3456,
+            }]
+        );
+
+        // Vanilla replay with only playback init codes plus an unknown code keeps Vanilla rules
+        // without reporting a spurious partial-determinism warning.
+        let vanilla_plus_unknown = vec![
+            base.into_iter()
+                .find(|c| c.addr == PLAYBACK_INIT[0])
+                .expect("playback init code"),
+            unknown,
+        ];
+        let (vanilla_rules, vanilla_warnings) = Rules::from_codes_permissive(&vanilla_plus_unknown);
+        assert_eq!(vanilla_rules, Rules::default());
+        assert_eq!(
+            vanilla_warnings,
+            vec![CodeError::Unknown {
+                kind: 0xC2,
+                addr: 0x8012_3456,
+            }]
+        );
     }
 }

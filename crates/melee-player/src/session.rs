@@ -76,6 +76,9 @@ pub(crate) struct Session {
     /// True when the disc's DOL or FST differs from retail NTSC 1.02 (modded ISO), so the player
     /// can show a non-blocking boot warning without refusing the image.
     pub(crate) modified_disc: bool,
+    /// Non-blocking warning shown when a replay contains unrecognized or unsupported Gecko codes
+    /// that were ignored during permissive playback.
+    pub(crate) replay_code_warning: Option<String>,
 }
 
 enum SessionRecTarget<'a> {
@@ -643,6 +646,7 @@ impl Session {
             cli: None,
             cli_read: None,
             modified_disc,
+            replay_code_warning: None,
         };
         if let Some(snd) = &mut session.sound {
             let power::Run::Console(s) = &mut session.run else {
@@ -788,12 +792,13 @@ impl Session {
         if cancelled() {
             return Err(StartError::Fatal("cancelled".into()));
         }
-        let (settings, replay) = match replay {
+        let (settings, replay, replay_code_warning) = match replay {
             Some((replay, path)) => {
                 melee_sim::gekko_fp::set_fp_mode(replay_fp(&replay));
-                let s = Settings::from_replay(&melee_slippi::start(&replay))
+                let (s, warnings) = Settings::from_replay_permissive(&melee_slippi::start(&replay))
                     .map_err(|e| StartError::Replay(format!("{path}: {e}")))?;
-                (s, Some(replay))
+                let warning = format_replay_code_warning(&path, &warnings);
+                (s, Some(replay), warning)
             }
             None => {
                 // A developer's match plays Vanilla's rules, in the console's floating point.
@@ -821,7 +826,7 @@ impl Session {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.subsec_nanos())
                 });
-                (s, None)
+                (s, None, None)
             }
         };
         // A developer's match plays Vanilla's rules, so it saves no replay ([`saves_replays`]).
@@ -849,6 +854,7 @@ impl Session {
             a.bench.is_none() && !a.mute && !a.defer_audio,
             cancel,
         )?;
+        s.replay_code_warning = replay_code_warning;
         s.set_aspect(a.aspect);
         Ok(s)
     }
@@ -946,6 +952,7 @@ impl Session {
             cli: None,
             cli_read: None,
             modified_disc,
+            replay_code_warning: None,
         })
     }
 
@@ -970,6 +977,7 @@ impl Session {
             cli: None,
             cli_read: None,
             modified_disc: self.modified_disc,
+            replay_code_warning: self.replay_code_warning.clone(),
         })
     }
 
@@ -1554,9 +1562,64 @@ pub(crate) fn bench_follow(
     session.set_aspect(args.aspect);
 }
 
+/// Logs detailed Gecko code warnings to stderr and returns the concise on-screen notice text
+/// shown at replay start when permissive code parsing skipped unrecognized codes.
+fn format_replay_code_warning(
+    path: &str,
+    warnings: &[melee_sim::game::slippi::CodeError],
+) -> Option<String> {
+    if warnings.is_empty() {
+        return None;
+    }
+    let details: Vec<String> = warnings.iter().map(ToString::to_string).collect();
+    eprintln!(
+        "warning: replay {path} has {} unrecognized or unsupported Gecko code(s) ({}); playback may differ from the original recording",
+        warnings.len(),
+        details.join(", "),
+    );
+    if warnings.len() == 1 {
+        Some(format!("Replay has {} — playback may differ", details[0]))
+    } else {
+        Some(format!(
+            "Replay has {} unrecognized Gecko codes (e.g. {}) — playback may differ",
+            warnings.len(),
+            details[0],
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_replay_code_warning_handles_empty_single_and_multiple() {
+        use melee_sim::game::slippi::CodeError;
+        assert_eq!(format_replay_code_warning("a.slp", &[]), None);
+        let one = format_replay_code_warning(
+            "a.slp",
+            &[CodeError::Unknown {
+                kind: 0xC2,
+                addr: 0x8012_3456,
+            }],
+        )
+        .expect("single warning");
+        assert!(one.contains("0x80123456"));
+        assert!(one.contains("playback may differ"));
+        let many = format_replay_code_warning(
+            "a.slp",
+            &[
+                CodeError::Unknown {
+                    kind: 0xC2,
+                    addr: 0x8012_3456,
+                },
+                CodeError::Changed { addr: 0x800D_4C1C },
+            ],
+        )
+        .expect("multiple warnings");
+        assert!(many.contains("2 unrecognized Gecko codes"));
+        assert!(many.contains("0x80123456"));
+    }
 
     /// `scale_for` applies explicit supersampling directly without reading global state, treats 0
     /// as 1x, and clamps to the aspect's maximum EFB scale.

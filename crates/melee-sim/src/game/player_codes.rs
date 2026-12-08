@@ -305,6 +305,16 @@ const KNOWN: &[Known] = &[
     inject(0x8030_39A4, 0x16, 0xCB7A_2F06_91D9_630D, Effect::Inert),
     // libmelee's `SendMenuFrame.asm` (EXI 0x3E menu-state telemetry for bots; inert in replay playback).
     inject(0x801A_4FA4, 0x77, 0xE75B_E4D4_5279_4C3E, Effect::Inert),
+    // slippi-ai / libmelee headless-bot EXI controller input injection (`CMD 0xD9` in
+    // `HSD_PadRenewMasterStatus`/`HSD_PadRenewRawStatus`) and VS-mode skip-render / mute-SFX
+    // codes (`gm_801A4D34`, `fn_800195FC`, `HSD_AudioSFXStartParam`); inert in replay playback.
+    inject(0x8037_7598, 0x3A, 0x17C8_E4E1_FB08_D67D, Effect::Inert),
+    inject(0x8037_7544, 0x02, 0xEB17_A259_A25D_7F5F, Effect::Inert),
+    write(0x8037_6A88, 0x881F_0001, Effect::Inert),
+    inject(0x801A_500C, 0x0F, 0xF8E2_C400_F780_58D7, Effect::Inert),
+    inject(0x801A_4DA8, 0x06, 0x835D_2FFA_31A7_83A8, Effect::Inert),
+    inject(0x8001_960C, 0x08, 0x6943_8BF4_1464_AA7F, Effect::Inert),
+    inject(0x8038_D00C, 0x06, 0x5A59_C53D_CA80_B205, Effect::Inert),
 ];
 
 /// Whether `c` is an empty `00 80000000 00000000` line, which playback doesn't apply.
@@ -419,6 +429,35 @@ impl Collect {
             }
         }
         Ok(self.codes)
+    }
+
+    /// Permissive version of [`Self::finish`]: drops any incomplete multi-code group and reports
+    /// a `CodeError::Partial` warning instead of refusing playback.
+    pub(crate) fn finish_permissive(mut self) -> (PlayerCodes, Vec<CodeError>) {
+        let mut warnings = Vec::new();
+        for k in KNOWN {
+            let Some(name) = k.effect.group() else {
+                continue;
+            };
+            let present = self.seen.iter().any(|&(_, _, e)| e == k.effect);
+            let this = self
+                .seen
+                .iter()
+                .any(|&(kind, addr, _)| kind == k.kind && addr == k.addr);
+            if present && !this {
+                match k.effect {
+                    Effect::IzumiSize => self.codes.izumi_reflection_size = false,
+                    Effect::IzumiCallbacks => self.codes.izumi_reflection_callbacks = false,
+                    Effect::StadiumWeights => self.codes.stadium_weights = false,
+                    _ => {}
+                }
+                let w = CodeError::Partial { rule: name };
+                if !warnings.contains(&w) {
+                    warnings.push(w);
+                }
+            }
+        }
+        (self.codes, warnings)
     }
 }
 

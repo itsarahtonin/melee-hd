@@ -3442,13 +3442,11 @@ impl App {
         self.drop_handoff();
         self.still = None;
         self.meter = None;
-        self.boot_note = session.modified_disc.then(|| {
-            (
-                "Modified disc image — gameplay or assets may differ from retail NTSC 1.02"
-                    .to_owned(),
-                Instant::now(),
-            )
-        });
+        self.boot_note = boot_notice(
+            session.modified_disc,
+            session.replay_code_warning.as_deref(),
+        )
+        .map(|text| (text, Instant::now()));
         self.session = Some(session);
         self.flush_pending_panel_sync();
         self.reconcile_session_after_load();
@@ -6501,6 +6499,18 @@ fn should_reflex_sleep(
         && now.saturating_duration_since(plan.start) <= REFLEX_LATE_TOLERANCE
 }
 
+/// Non-blocking boot warning text combining modified-disc and unrecognized-replay-code notices.
+fn boot_notice(modified_disc: bool, replay_code_warning: Option<&str>) -> Option<String> {
+    match (modified_disc, replay_code_warning) {
+        (true, Some(w)) => Some(format!("Modified disc image; {w}")),
+        (true, None) => Some(
+            "Modified disc image — gameplay or assets may differ from retail NTSC 1.02".to_owned(),
+        ),
+        (false, Some(w)) => Some(w.to_owned()),
+        (false, None) => None,
+    }
+}
+
 /// Host rumble motor targets sent to physical controllers: suppressed whenever the settings
 /// overlay is open or a replay is playing (matching Slippi Playback's silent-controller default).
 fn host_rumble(motors: [bool; 4], panel_open: bool, replay: bool) -> [bool; 4] {
@@ -6990,6 +7000,7 @@ fn run(
         .join()
         .unwrap_or_else(|p| std::panic::resume_unwind(p));
     let initial_modified_disc = session.as_ref().is_some_and(|s| s.modified_disc);
+    let initial_replay_code_warning = session.as_ref().and_then(|s| s.replay_code_warning.clone());
     let initial_replay = (interactive_replay && !initial_replay_failed).then(|| {
         args.replay.as_ref().map_or_else(String::new, |p| {
             p.file_name().map_or_else(
@@ -7104,13 +7115,11 @@ fn run(
         probe: args.probe_flash.then(probe::Flash::new),
         capture_next: None,
         capture_note: None,
-        boot_note: initial_modified_disc.then(|| {
-            (
-                "Modified disc image — gameplay or assets may differ from retail NTSC 1.02"
-                    .to_owned(),
-                Instant::now(),
-            )
-        }),
+        boot_note: boot_notice(
+            initial_modified_disc,
+            initial_replay_code_warning.as_deref(),
+        )
+        .map(|text| (text, Instant::now())),
         scan: None,
         mode: if has_front {
             args.high_refresh
@@ -7825,5 +7834,22 @@ mod unit_tests {
         assert_eq!(host_rumble(active, true, false), [false; 4]);
         assert_eq!(host_rumble(active, false, true), [false; 4]);
         assert_eq!(host_rumble(active, true, true), [false; 4]);
+    }
+
+    #[test]
+    fn boot_notice_combines_modified_disc_and_replay_code_warning() {
+        assert_eq!(boot_notice(false, None), None);
+        assert!(
+            boot_notice(true, None)
+                .unwrap()
+                .contains("Modified disc image")
+        );
+        assert_eq!(
+            boot_notice(false, Some("Replay warning")).as_deref(),
+            Some("Replay warning")
+        );
+        let both = boot_notice(true, Some("Replay warning")).unwrap();
+        assert!(both.contains("Modified disc image"));
+        assert!(both.contains("Replay warning"));
     }
 }

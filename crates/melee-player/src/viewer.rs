@@ -3044,6 +3044,7 @@ mod tests {
             cli,
             cli_read: None,
             modified_disc: false,
+            replay_code_warning: None,
         }
     }
 

@@ -302,6 +302,67 @@ impl Settings {
         Ok(s)
     }
 
+    /// Permissive version of [`Settings::from_replay`] for interactive player playback: still
+    /// refuses structural incompatibilities (`retail_kinds`: modded characters/stages, invalid
+    /// ports/teams/spawns, unsupported CPU kinds), while allowing unrecognized or modified Gecko
+    /// codes to play with warnings returned so the UI can notify the user.
+    pub fn from_replay_permissive(
+        r: &ReplayStart,
+    ) -> Result<(Settings, Vec<CodeError>), CodeError> {
+        let mut info = r.info.clone();
+        normalize_replay_info(&mut info, &r.nametags);
+        let codes = slippi::parse_codes(&r.codes);
+        let mut s = Settings::from_game_info(&info, r.seed);
+        retail_kinds(&s.start)?;
+        s.game_mode = GameMode::DebugVs.id();
+        let (rules, mut warnings) = Rules::from_codes_permissive(&codes);
+        s.rules = rules;
+        if s.rules.marth_trail()
+            && s.start
+                .players
+                .iter()
+                .any(|p| p.slot_type != PlayerKind::None && p.ckind == CharacterKind::Mars)
+        {
+            let w = CodeError::Unknown {
+                kind: 0xC2,
+                addr: 0x8013_6510,
+            };
+            if !warnings.contains(&w) {
+                warnings.push(w);
+            }
+        }
+        let ucf = ucf::Pads::from_codes(&codes).unwrap_or_default();
+        if ucf.0.iter().any(|p| p.index > 3) {
+            let w = CodeError::Changed {
+                addr: slippi::UCF_PAD_BUFFER,
+            };
+            if !warnings.contains(&w) {
+                warnings.push(w);
+            }
+            s.ucf = ucf::Pads::default();
+        } else {
+            s.ucf = ucf;
+        }
+        s.playback = true;
+        s.heap = Settings::playback_needs_model(&s.rules, &s.start)
+            .then(crate::hsd::heap::Layout::slippi_playback);
+        s.playback_heap = match playback::CodeListHeap::try_of(&r.codes) {
+            Some(h) => Some(h),
+            None => {
+                let w = CodeError::Changed { addr: 0 };
+                if !warnings.contains(&w) {
+                    warnings.push(w);
+                }
+                None
+            }
+        };
+        s.playback_response = r.response.clone();
+        if let Some(u) = r.unlocks {
+            s.unlocks = u;
+        }
+        Ok((s, warnings))
+    }
+
     /// A live match of the Slippi ruleset (design call 3 of `docs/slippi-ruleset.md`): built
     /// from the game start its recording will hold (`record::live_start`) exactly as
     /// [`Settings::from_replay`] builds a replay's, so it starts in the state playback gives
@@ -2190,5 +2251,48 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(observed, gekko_fp::FpMode::Slippi);
+    }
+
+    #[test]
+    fn from_replay_permissive_warns_on_unknown_code_but_refuses_modded_character() {
+        let mut g = crate::game::state::Game {
+            rules: crate::game::state::Rules::slippi_online(),
+            ..Default::default()
+        };
+        g.machine.routing.curr_mode = crate::game::gm::GameMode::Vs.id();
+        let start = Settings::vs(32, &[player(2, 0), player(14, 1)], 4, 8).start;
+        let (mut r, _) = crate::game::record::live_start(&g, &start);
+        // Insert an unknown C2 Gecko code before the trailing F0/FE/FF terminator.
+        let mut raw = Vec::with_capacity(r.codes.len() + 16);
+        raw.extend_from_slice(&0xC212_3456u32.to_be_bytes());
+        raw.extend_from_slice(&1u32.to_be_bytes());
+        raw.extend_from_slice(&0x6000_0000u32.to_be_bytes());
+        raw.extend_from_slice(&0u32.to_be_bytes());
+        raw.extend_from_slice(&r.codes);
+        r.codes = raw;
+
+        assert!(matches!(
+            Settings::from_replay(&r),
+            Err(super::CodeError::Unknown {
+                kind: 0xC2,
+                addr: 0x8012_3456
+            })
+        ));
+        let (played, warnings) = Settings::from_replay_permissive(&r).expect("permissive ok");
+        assert_eq!(played.rules, crate::game::state::Rules::slippi_online());
+        assert_eq!(
+            warnings,
+            vec![super::CodeError::Unknown {
+                kind: 0xC2,
+                addr: 0x8012_3456,
+            }]
+        );
+
+        // Structural incompatibilities (modded character kind) are still refused strictly.
+        r.info[0x60] = 49;
+        assert_eq!(
+            Settings::from_replay_permissive(&r).unwrap_err(),
+            super::CodeError::ModdedCharacter { slot: 0, kind: 49 }
+        );
     }
 }
