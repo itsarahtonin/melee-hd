@@ -477,13 +477,22 @@ fn read_from(mut f: impl Read + Seek) -> Result<Summary, String> {
     summarize(&head, &tail)
 }
 
-/// Whether a file's name is a replay's: `.slp` or `.slpz`, in any case.
+/// Active section inside the Match Stats card while a replay is playing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StatsTab {
+    #[default]
+    Overall,
+    Kills,
+    Openings,
+}
+
 /// The replay viewer's controls under "Playing NAME." ([`crate::viewer`]): Pause or Play (which
 /// closes the panel), Frame advance, Rewind (a frame back), the speed, and the seek bar with the
 /// time and the frame. What was pressed.
 fn viewer_controls(
     ui: &mut egui::Ui,
     v: &crate::front::ViewerView,
+    stats_tab: &mut StatsTab,
 ) -> Option<crate::viewer::Control> {
     use crate::viewer::{Control, Speed, time_text};
     let mut out = None;
@@ -544,7 +553,7 @@ fn viewer_controls(
         ui.label(time_text(&p.at_tick(tick)));
     });
     if let Some(stats) = &v.stats
-        && let Some(seek) = match_stats_card(ui, stats, &p)
+        && let Some(seek) = match_stats_card(ui, stats, &p, stats_tab)
     {
         out = Some(seek);
     }
@@ -612,12 +621,81 @@ fn match_rules_label(rules: melee_slippi::stats::MatchRules) -> String {
     }
 }
 
-/// Compact Tier 1 match summary and clickable stock-loss timeline shown inside the Replays tab
-/// while a replay is active. Clicking any stock loss seeks 3 seconds before that KO.
+const STATS_GOLD: egui::Color32 = egui::Color32::from_rgb(245, 200, 66);
+const DAMAGE_HIGH: egui::Color32 = egui::Color32::from_rgb(240, 110, 110);
+const DAMAGE_MED: egui::Color32 = egui::Color32::from_rgb(245, 190, 75);
+const DAMAGE_LOW: egui::Color32 = egui::Color32::from_rgb(130, 215, 140);
+
+#[derive(Clone, Copy)]
+enum Better {
+    Higher,
+    Lower,
+}
+
+fn format_frame_time(frame: i32, first_frame: i32) -> String {
+    let secs = (i64::from(frame) - i64::from(first_frame)).max(0) / 60;
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+fn player_header_label(ps: &melee_slippi::stats::PlayerStats) -> String {
+    use crate::text::Text;
+    let mut name = character(ps.character_kind);
+    if !ps.display_name.is_empty() {
+        name.push_str(&format!(" ({})", ps.display_name));
+    } else if let Some(lvl) = ps.cpu_level {
+        let cpu = Text::StatsCpuLevel.with(&[("level", &lvl)]);
+        name.push_str(&format!(" ({cpu})"));
+    }
+    name
+}
+
+fn render_player_badge(ui: &mut egui::Ui, ps: &melee_slippi::stats::PlayerStats) {
+    let color = crate::viewer::port_color(ps.port);
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(format!("P{}", ps.port + 1))
+                .color(color)
+                .strong(),
+        );
+        ui.strong(player_header_label(ps));
+    });
+}
+
+fn two_player_winners(a: Option<f64>, b: Option<f64>, better: Better) -> [bool; 2] {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            if (x - y).abs() <= 1e-6 {
+                [false, false]
+            } else {
+                match better {
+                    Better::Higher => [x > y, y > x],
+                    Better::Lower => [x < y, y < x],
+                }
+            }
+        }
+        (Some(_), None) => [true, false],
+        (None, Some(_)) => [false, true],
+        (None, None) => [false, false],
+    }
+}
+
+fn clickable_cell(ui: &mut egui::Ui, text: egui::RichText, hover: &str) -> egui::Response {
+    let resp = ui
+        .add(egui::Label::new(text).sense(egui::Sense::click()))
+        .on_hover_text(hover);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// Complete 3-section Match Stats card (`Overall`, `Kills`, `Openings & Conversions`) shown
+/// inside the Replays tab while a replay is active.
 fn match_stats_card(
     ui: &mut egui::Ui,
     stats: &melee_slippi::stats::MatchStats,
     pos: &crate::viewer::Position,
+    stats_tab: &mut StatsTab,
 ) -> Option<crate::viewer::Control> {
     use crate::text::Text;
     let mut seek = None;
@@ -634,110 +712,609 @@ fn match_stats_card(
                 ui.weak("·");
                 ui.weak(match_rules_label(stats.rules));
             });
-            if !stats.players.is_empty() {
-                ui.add_space(6.0);
-                egui::Grid::new("match-stats-players")
-                    .num_columns(7)
-                    .spacing([14.0, 4.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        for h in [
-                            Text::StatsColPlayer,
-                            Text::StatsColStocks,
-                            Text::StatsColDamage,
-                            Text::StatsColKdsd,
-                            Text::StatsColAvgKo,
-                            Text::StatsColLCancel,
-                            Text::StatsColIpm,
-                        ] {
-                            ui.strong(h.get());
-                        }
-                        ui.end_row();
-                        for ps in &stats.players {
-                            let color = crate::viewer::port_color(ps.port);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("P{}", ps.port + 1))
-                                        .color(color)
-                                        .strong(),
-                                );
-                                let mut name = character(ps.character_kind);
-                                if !ps.display_name.is_empty() {
-                                    name.push_str(&format!(" ({})", ps.display_name));
-                                } else if let Some(lvl) = ps.cpu_level {
-                                    let cpu = Text::StatsCpuLevel.with(&[("level", &lvl)]);
-                                    name.push_str(&format!(" ({cpu})"));
-                                }
-                                ui.label(name);
-                            });
-                            let stocks_text = if ps.end_stocks > 0 {
-                                format!("{} ({:.0}%)", ps.end_stocks, ps.end_percent)
-                            } else {
-                                "0".to_owned()
-                            };
-                            ui.label(stocks_text);
-                            ui.label(format!("{:.0}%", ps.damage_dealt));
-                            ui.label(format!(
-                                "{} / {} / {}",
-                                ps.kills, ps.deaths, ps.self_destructs
-                            ));
-                            ui.label(
-                                ps.avg_death_percent
-                                    .map_or_else(|| "—".to_owned(), |d| format!("{d:.0}%")),
-                            );
-                            let lc_total = ps.l_cancel_success + ps.l_cancel_fail;
-                            let lc_text = match ps.l_cancel_rate() {
-                                Some(rate) => {
-                                    format!("{rate:.0}% ({}/{lc_total})", ps.l_cancel_success)
-                                }
-                                None => "—".to_owned(),
-                            };
-                            ui.label(lc_text);
-                            ui.label(format!("{:.0}", ps.inputs_per_minute));
-                            ui.end_row();
-                        }
-                    });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (tab, label) in [
+                    (StatsTab::Overall, Text::StatsTabOverall),
+                    (StatsTab::Kills, Text::StatsTabKills),
+                    (StatsTab::Openings, Text::StatsTabOpenings),
+                ] {
+                    ui.selectable_value(stats_tab, tab, label.get());
+                }
+            });
+            ui.separator();
+            match *stats_tab {
+                StatsTab::Overall => stats_overall_view(ui, stats),
+                StatsTab::Kills => seek = stats_kills_view(ui, stats, pos),
+                StatsTab::Openings => seek = stats_openings_view(ui, stats, pos),
             }
-            if !stats.stock_losses.is_empty() {
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.weak(Text::StatsStocksJump.get());
-                    for loss in &stats.stock_losses {
-                        let elapsed =
-                            (i64::from(loss.frame) - i64::from(stats.first_frame)).max(0) / 60;
-                        let ts = format!("{}:{:02}", elapsed / 60, elapsed % 60);
-                        let tag = if loss.self_destruct {
-                            format!("{ts} P{} SD {:.0}%", loss.victim_port + 1, loss.percent)
-                        } else {
-                            format!("{ts} P{} {:.0}%", loss.victim_port + 1, loss.percent)
-                        };
-                        let color = crate::viewer::port_color(loss.victim_port);
-                        let btn = egui::Button::new(egui::RichText::new(tag).small())
-                            .stroke(egui::Stroke::new(1.0, color));
-                        let pct = format!("{:.0}", loss.percent);
-                        let victim = loss.victim_port + 1;
-                        let hover = match loss.killer_port {
-                            Some(k) => Text::StatsKoHover.with(&[
-                                ("victim", &victim),
-                                ("killer", &(k + 1)),
-                                ("percent", &pct),
-                                ("frame", &loss.frame),
-                            ]),
-                            None => Text::StatsSdHover.with(&[
-                                ("victim", &victim),
-                                ("percent", &pct),
-                                ("frame", &loss.frame),
-                            ]),
-                        };
-                        if ui.add(btn).on_hover_text(hover).clicked() {
-                            const LEAD_IN_FRAMES: i32 = 180;
-                            let target_frame = loss.frame.saturating_sub(LEAD_IN_FRAMES);
-                            seek = Some(crate::viewer::Control::SeekTo(
-                                pos.tick_of_frame(target_frame),
-                            ));
+        });
+    seek
+}
+
+fn stats_overall_view(ui: &mut egui::Ui, stats: &melee_slippi::stats::MatchStats) {
+    use crate::text::Text;
+    if stats.players.is_empty() {
+        return;
+    }
+    let is_singles = stats.players.len() == 2;
+    let cols = 1 + stats.players.len();
+
+    egui::Grid::new("match-stats-overall")
+        .num_columns(cols)
+        .spacing([18.0, 4.0])
+        .striped(true)
+        .show(ui, |ui| {
+            // Player column headers.
+            ui.label("");
+            for ps in &stats.players {
+                render_player_badge(ui, ps);
+            }
+            ui.end_row();
+
+            let group_header = |ui: &mut egui::Ui, title: Text| {
+                ui.strong(title.get());
+                for _ in &stats.players {
+                    ui.label("");
+                }
+                ui.end_row();
+            };
+
+            let stat_row = |ui: &mut egui::Ui,
+                            label: Text,
+                            values: &[String],
+                            scores: &[Option<f64>],
+                            better: Option<Better>| {
+                ui.label(label.get());
+                let winners = match (is_singles, better) {
+                    (true, Some(b)) => two_player_winners(scores[0], scores[1], b),
+                    _ => [false, false],
+                };
+                for (i, val) in values.iter().enumerate() {
+                    let is_win = i < 2 && winners[i];
+                    let rich = if is_win {
+                        egui::RichText::new(val).color(STATS_GOLD).strong()
+                    } else {
+                        egui::RichText::new(val)
+                    };
+                    ui.label(rich);
+                }
+                ui.end_row();
+            };
+
+            // Offense.
+            group_header(ui, Text::StatsGroupOffense);
+            let kills_s: Vec<String> = stats.players.iter().map(|p| p.kills.to_string()).collect();
+            let kills_v: Vec<Option<f64>> = stats
+                .players
+                .iter()
+                .map(|p| Some(f64::from(p.kills)))
+                .collect();
+            stat_row(
+                ui,
+                Text::StatsRowKills,
+                &kills_s,
+                &kills_v,
+                Some(Better::Higher),
+            );
+
+            let dmg_s: Vec<String> = stats
+                .players
+                .iter()
+                .map(|p| format!("{:.1}", p.damage_done))
+                .collect();
+            let dmg_v: Vec<Option<f64>> =
+                stats.players.iter().map(|p| Some(p.damage_done)).collect();
+            stat_row(
+                ui,
+                Text::StatsRowDamageDone,
+                &dmg_s,
+                &dmg_v,
+                Some(Better::Higher),
+            );
+
+            let ocr_s: Vec<String> = stats
+                .players
+                .iter()
+                .map(|p| {
+                    if !is_singles {
+                        return "—".to_owned();
+                    }
+                    let r = p.opening_conversion_rate;
+                    match r.percent() {
+                        Some(pct) => format!("{pct:.1}% ({}/{})", r.count, r.total),
+                        None => "—".to_owned(),
+                    }
+                })
+                .collect();
+            let ocr_v: Vec<Option<f64>> = stats
+                .players
+                .iter()
+                .map(|p| {
+                    is_singles
+                        .then(|| p.opening_conversion_rate.ratio())
+                        .flatten()
+                })
+                .collect();
+            stat_row(
+                ui,
+                Text::StatsRowConversionRate,
+                &ocr_s,
+                &ocr_v,
+                Some(Better::Higher),
+            );
+
+            let opk_s: Vec<String> = stats
+                .players
+                .iter()
+                .map(|p| {
+                    if !is_singles {
+                        return "—".to_owned();
+                    }
+                    p.openings_per_kill
+                        .map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"))
+                })
+                .collect();
+            let opk_v: Vec<Option<f64>> = stats
+                .players
+                .iter()
+                .map(|p| {
+                    if is_singles {
+                        p.openings_per_kill
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            stat_row(
+                ui,
+                Text::StatsRowOpeningsPerKill,
+                &opk_s,
+                &opk_v,
+                Some(Better::Lower),
+            );
+
+            let dpo_s: Vec<String> = stats
+                .players
+                .iter()
+                .map(|p| {
+                    if !is_singles {
+                        return "—".to_owned();
+                    }
+                    p.damage_per_opening
+                        .map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"))
+                })
+                .collect();
+            let dpo_v: Vec<Option<f64>> = stats
+                .players
+                .iter()
+                .map(|p| {
+                    if is_singles {
+                        p.damage_per_opening
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            stat_row(
+                ui,
+                Text::StatsRowDamagePerOpening,
+                &dpo_s,
+                &dpo_v,
+                Some(Better::Higher),
+            );
+
+            // Defense.
+            group_header(ui, Text::StatsGroupDefense);
+            let def_s: Vec<String> = stats
+                .players
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{} / {} / {}",
+                        p.actions.roll_count, p.actions.air_dodge_count, p.actions.spot_dodge_count
+                    )
+                })
+                .collect();
+            let none_v = vec![None; stats.players.len()];
+            stat_row(ui, Text::StatsRowDefenseActions, &def_s, &none_v, None);
+
+            // Neutral.
+            group_header(ui, Text::StatsGroupNeutral);
+            let format_opening_ratio = |r: melee_slippi::stats::CountRatio| -> String {
+                if !is_singles {
+                    return "—".to_owned();
+                }
+                let pct = r.percent().unwrap_or(0.0);
+                format!("{} ({pct:.0}%)", r.count)
+            };
+            let opening_score = |r: melee_slippi::stats::CountRatio| -> Option<f64> {
+                (is_singles && r.total > 0).then(|| f64::from(r.count))
+            };
+
+            let nw_s: Vec<String> = stats
+                .players
+                .iter()
+                .map(|p| format_opening_ratio(p.neutral_wins))
+                .collect();
+            let nw_v: Vec<Option<f64>> = stats
+                .players
+                .iter()
+                .map(|p| opening_score(p.neutral_wins))
+                .collect();
+            stat_row(
+                ui,
+                Text::StatsRowNeutralWins,
+                &nw_s,
+                &nw_v,
+                Some(Better::Higher),
+            );
+
+            let ch_s: Vec<String> = stats
+                .players
+                .iter()
+                .map(|p| format_opening_ratio(p.counter_hits))
+                .collect();
+            let ch_v: Vec<Option<f64>> = stats
+                .players
+                .iter()
+                .map(|p| opening_score(p.counter_hits))
+                .collect();
+            stat_row(
+                ui,
+                Text::StatsRowCounterHits,
+                &ch_s,
+                &ch_v,
+                Some(Better::Higher),
+            );
+
+            let bt_s: Vec<String> = stats
+                .players
+                .iter()
+                .map(|p| format_opening_ratio(p.beneficial_trades))
+                .collect();
+            let bt_v: Vec<Option<f64>> = stats
+                .players
+                .iter()
+                .map(|p| opening_score(p.beneficial_trades))
+                .collect();
+            stat_row(
+                ui,
+                Text::StatsRowBeneficialTrades,
+                &bt_s,
+                &bt_v,
+                Some(Better::Higher),
+            );
+
+            let na_s: Vec<String> = stats
+                .players
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{} / {} / {} / {}",
+                        p.actions.wavedash_count,
+                        p.actions.waveland_count,
+                        p.actions.dash_dance_count,
+                        p.actions.ledgegrab_count
+                    )
+                })
+                .collect();
+            stat_row(ui, Text::StatsRowNeutralActions, &na_s, &none_v, None);
+
+            // General.
+            group_header(ui, Text::StatsGroupGeneral);
+            let ipm_s: Vec<String> = stats
+                .players
+                .iter()
+                .map(|p| format!("{:.1}", p.inputs_per_minute))
+                .collect();
+            let ipm_v: Vec<Option<f64>> = stats
+                .players
+                .iter()
+                .map(|p| Some(p.inputs_per_minute))
+                .collect();
+            stat_row(ui, Text::StatsRowIpm, &ipm_s, &ipm_v, Some(Better::Higher));
+
+            let dipm_s: Vec<String> = stats
+                .players
+                .iter()
+                .map(|p| format!("{:.1}", p.digital_inputs_per_minute))
+                .collect();
+            let dipm_v: Vec<Option<f64>> = stats
+                .players
+                .iter()
+                .map(|p| Some(p.digital_inputs_per_minute))
+                .collect();
+            stat_row(
+                ui,
+                Text::StatsRowDigitalIpm,
+                &dipm_s,
+                &dipm_v,
+                Some(Better::Higher),
+            );
+
+            let lc_s: Vec<String> = stats
+                .players
+                .iter()
+                .map(|p| {
+                    let total = p.actions.l_cancel_success + p.actions.l_cancel_fail;
+                    match p.l_cancel_rate() {
+                        Some(rate) => {
+                            format!("{rate:.0}% ({}/{total})", p.actions.l_cancel_success)
+                        }
+                        None => "—".to_owned(),
+                    }
+                })
+                .collect();
+            let lc_v: Vec<Option<f64>> = stats.players.iter().map(|p| p.l_cancel_rate()).collect();
+            stat_row(
+                ui,
+                Text::StatsRowLCancel,
+                &lc_s,
+                &lc_v,
+                Some(Better::Higher),
+            );
+        });
+}
+
+fn stats_kills_view(
+    ui: &mut egui::Ui,
+    stats: &melee_slippi::stats::MatchStats,
+    pos: &crate::viewer::Position,
+) -> Option<crate::viewer::Control> {
+    let mut seek = None;
+    let side_by_side = stats.players.len() == 2 && ui.available_width() >= 660.0;
+    egui::ScrollArea::vertical()
+        .id_salt("match-stats-kills-scroll")
+        .max_height(300.0)
+        .show(ui, |ui| {
+            if side_by_side {
+                ui.columns(2, |cols| {
+                    for (idx, ps) in stats.players.iter().enumerate() {
+                        if let Some(c) = stats_kills_player_table(&mut cols[idx], stats, ps, pos) {
+                            seek = Some(c);
                         }
                     }
                 });
+            } else {
+                for (idx, ps) in stats.players.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(8.0);
+                    }
+                    if let Some(c) = stats_kills_player_table(ui, stats, ps, pos) {
+                        seek = Some(c);
+                    }
+                }
+            }
+        });
+    seek
+}
+
+fn stats_kills_player_table(
+    ui: &mut egui::Ui,
+    stats: &melee_slippi::stats::MatchStats,
+    ps: &melee_slippi::stats::PlayerStats,
+    pos: &crate::viewer::Position,
+) -> Option<crate::viewer::Control> {
+    use crate::text::Text;
+    const LEAD_IN_FRAMES: i32 = 180;
+    let is_singles = stats.players.len() == 2;
+    let mut seek = None;
+
+    render_player_badge(ui, ps);
+    let mut rows: Vec<&melee_slippi::stats::Stock> = stats
+        .stocks
+        .iter()
+        .filter(|s| {
+            s.end_frame.is_some()
+                && if is_singles {
+                    s.victim_port != ps.port
+                } else {
+                    s.killer_port == Some(ps.port)
+                }
+        })
+        .collect();
+    rows.sort_by_key(|s| s.end_frame.unwrap_or(i32::MAX));
+
+    if rows.is_empty() {
+        ui.weak(Text::StatsNoKills.get());
+        return None;
+    }
+
+    egui::Grid::new(("match-stats-kills-grid", ps.port))
+        .num_columns(5)
+        .spacing([10.0, 4.0])
+        .striped(true)
+        .show(ui, |ui| {
+            for h in [
+                Text::StatsColStart,
+                Text::StatsColEnd,
+                Text::StatsColKillMove,
+                Text::StatsColDirection,
+                Text::StatsColPercent,
+            ] {
+                ui.strong(h.get());
+            }
+            ui.end_row();
+
+            for s in rows {
+                let end_frame = s.end_frame.expect("ended stock");
+                let start_ts = format_frame_time(s.start_frame, stats.first_frame);
+                let end_ts = format_frame_time(end_frame, stats.first_frame);
+                let move_label = if s.self_destruct {
+                    Text::StatsSelfDestruct.get()
+                } else {
+                    s.kill_move_id
+                        .and_then(melee_slippi::stats::move_name)
+                        .unwrap_or("—")
+                };
+                let dir_label = s.kill_direction.map_or("—", |d| d.arrow());
+                let pct_label = format!("{:.0}%", s.end_percent.unwrap_or(s.current_percent));
+                let hover = Text::StatsKillSeekHover.with(&[("frame", &end_frame)]);
+
+                let mut clicked = false;
+                clicked |=
+                    clickable_cell(ui, egui::RichText::new(start_ts).monospace(), &hover).clicked();
+                clicked |=
+                    clickable_cell(ui, egui::RichText::new(end_ts).monospace(), &hover).clicked();
+                let move_rich = if s.self_destruct {
+                    egui::RichText::new(move_label).weak()
+                } else {
+                    egui::RichText::new(move_label)
+                };
+                clicked |= clickable_cell(ui, move_rich, &hover).clicked();
+                clicked |= clickable_cell(ui, egui::RichText::new(dir_label), &hover).clicked();
+                clicked |= clickable_cell(ui, egui::RichText::new(pct_label), &hover).clicked();
+                ui.end_row();
+
+                if clicked {
+                    let target = end_frame.saturating_sub(LEAD_IN_FRAMES);
+                    seek = Some(crate::viewer::Control::SeekTo(pos.tick_of_frame(target)));
+                }
+            }
+        });
+    seek
+}
+
+fn stats_openings_view(
+    ui: &mut egui::Ui,
+    stats: &melee_slippi::stats::MatchStats,
+    pos: &crate::viewer::Position,
+) -> Option<crate::viewer::Control> {
+    use crate::text::Text;
+    if stats.players.len() != 2 {
+        ui.weak(Text::StatsSinglesOnly.get());
+        return None;
+    }
+    let mut seek = None;
+    egui::ScrollArea::vertical()
+        .id_salt("match-stats-openings-scroll")
+        .max_height(320.0)
+        .show(ui, |ui| {
+            for (idx, ps) in stats.players.iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(10.0);
+                }
+                if let Some(c) = stats_openings_player_table(ui, stats, ps, pos) {
+                    seek = Some(c);
+                }
+            }
+        });
+    seek
+}
+
+fn stats_openings_player_table(
+    ui: &mut egui::Ui,
+    stats: &melee_slippi::stats::MatchStats,
+    ps: &melee_slippi::stats::PlayerStats,
+    pos: &crate::viewer::Position,
+) -> Option<crate::viewer::Control> {
+    use crate::text::Text;
+    use melee_slippi::stats::OpeningType;
+    const OPENING_LEAD_IN_FRAMES: i32 = 60;
+    let mut seek = None;
+
+    render_player_badge(ui, ps);
+    let convs: Vec<&melee_slippi::stats::Conversion> = stats
+        .conversions
+        .iter()
+        .filter(|c| c.attacker_port == ps.port)
+        .collect();
+
+    if convs.is_empty() {
+        ui.weak(Text::StatsNoOpenings.get());
+        return None;
+    }
+
+    egui::Grid::new(("match-stats-openings-grid", ps.port))
+        .num_columns(5)
+        .spacing([12.0, 4.0])
+        .striped(true)
+        .show(ui, |ui| {
+            for h in [
+                Text::StatsColStart,
+                Text::StatsColEnd,
+                Text::StatsColDamage,
+                Text::StatsColMoves,
+                Text::StatsColOpening,
+            ] {
+                ui.strong(h.get());
+            }
+            ui.end_row();
+
+            for c in convs {
+                let start_ts = format_frame_time(c.start_frame, stats.first_frame);
+                let end_ts = c.end_frame.map_or_else(
+                    || "—".to_owned(),
+                    |ef| format_frame_time(ef, stats.first_frame),
+                );
+                let dmg = c.damage();
+                let dmg_label = format!(
+                    "{dmg:.1}% ({:.0}%\u{2013}{:.0}%)",
+                    c.start_percent,
+                    c.final_percent()
+                );
+                let dmg_rich = if dmg >= 60.0 {
+                    egui::RichText::new(dmg_label).color(DAMAGE_HIGH).strong()
+                } else if dmg >= 30.0 {
+                    egui::RichText::new(dmg_label).color(DAMAGE_MED)
+                } else if dmg >= 15.0 {
+                    egui::RichText::new(dmg_label).color(DAMAGE_LOW)
+                } else {
+                    egui::RichText::new(dmg_label)
+                };
+                let moves_label = c.moves.len().to_string();
+                let opening_label = match c.opening_type {
+                    OpeningType::NeutralWin => Text::StatsOpeningNeutral.get(),
+                    OpeningType::CounterHit => Text::StatsOpeningCounterHit.get(),
+                    OpeningType::Trade => Text::StatsOpeningTrade.get(),
+                    OpeningType::Unknown => Text::StatsOpeningUnknown.get(),
+                };
+                let base_hover = Text::StatsOpeningSeekHover.with(&[("frame", &c.start_frame)]);
+                let moves_hover = if c.moves.is_empty() {
+                    base_hover.clone()
+                } else {
+                    let seq: Vec<&str> = c
+                        .moves
+                        .iter()
+                        .map(|m| melee_slippi::stats::move_name(m.move_id).unwrap_or("?"))
+                        .collect();
+                    format!("{}\n{base_hover}", seq.join(" \u{2192} "))
+                };
+
+                let mut clicked = false;
+                clicked |=
+                    clickable_cell(ui, egui::RichText::new(start_ts).monospace(), &base_hover)
+                        .clicked();
+                clicked |= clickable_cell(ui, egui::RichText::new(end_ts).monospace(), &base_hover)
+                    .clicked();
+                clicked |= clickable_cell(ui, dmg_rich, &base_hover).clicked();
+                clicked |=
+                    clickable_cell(ui, egui::RichText::new(moves_label), &moves_hover).clicked();
+                clicked |=
+                    clickable_cell(ui, egui::RichText::new(opening_label), &base_hover).clicked();
+                ui.end_row();
+
+                if clicked {
+                    let target = c.start_frame.saturating_sub(OPENING_LEAD_IN_FRAMES);
+                    seek = Some(crate::viewer::Control::SeekTo(pos.tick_of_frame(target)));
+                }
+
+                if c.did_kill {
+                    let rem = c.remaining_stocks_after_kill.unwrap_or(0);
+                    let victim_color = crate::viewer::port_color(c.victim_port);
+                    ui.label(egui::RichText::new("\u{25cf}").color(victim_color).small());
+                    ui.label("");
+                    ui.label(
+                        egui::RichText::new(Text::StatsStockRemaining.with(&[("n", &rem)]))
+                            .italics()
+                            .weak()
+                            .small(),
+                    );
+                    ui.label("");
+                    ui.label("");
+                    ui.end_row();
+                }
             }
         });
     seek
@@ -1297,6 +1874,8 @@ pub struct Recordings {
     store: Store,
     /// How many rows the background read was asked for, while it runs.
     queued: Option<usize>,
+    /// Active section (`Overall`, `Kills`, `Openings & Conversions`) in the Match Stats card.
+    stats_tab: StatsTab,
 }
 
 impl Default for Recordings {
@@ -1324,6 +1903,7 @@ impl Default for Recordings {
             view_built: None,
             store: Store::default(),
             queued: None,
+            stats_tab: StatsTab::default(),
         }
     }
 }
@@ -1811,7 +2391,7 @@ impl Recordings {
                 }
             });
             if let Some(v) = viewer
-                && let Some(c) = viewer_controls(ui, v)
+                && let Some(c) = viewer_controls(ui, v, &mut self.stats_tab)
             {
                 action = Some(Action::Viewer(c));
             }

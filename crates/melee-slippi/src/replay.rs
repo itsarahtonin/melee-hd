@@ -77,6 +77,9 @@ pub struct PlayerFrame {
     pub cstick_y: f32,
     pub trigger: f32,
     pub buttons: u32,
+    pub physical_buttons: u16,
+    pub physical_l_trigger: f32,
+    pub physical_r_trigger: f32,
     pub joystick_x_raw: u8,
     pub percent: f32,
     pub joystick_y_raw: u8,
@@ -84,14 +87,25 @@ pub struct PlayerFrame {
     pub cstick_y_raw: u8,
 }
 
-/// Compact post-frame leader snapshot captured during parsing so tier-1 match stats work
+/// Compact post-frame leader snapshot captured during parsing so full match stats work
 /// identically on [`Replay::parse`], [`Replay::parse_playback`], and [`LiveParser`] without
 /// retaining raw [`Event`] buffers.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PostFrame {
+    pub internal_char_id: u8,
+    pub action_state_id: u16,
+    pub position_x: f32,
+    pub position_y: f32,
+    pub facing: f32,
     pub percent: f32,
+    pub shield_size: f32,
+    pub last_attack_landed: u8,
+    pub current_combo_count: u8,
     pub last_hit_by: u8,
     pub stocks: u8,
+    pub action_state_counter: f32,
+    pub has_action_state_counter: bool,
+    pub airborne: u8,
     pub l_cancel: u8,
 }
 
@@ -122,6 +136,9 @@ impl PlayerFrame {
             && self.cstick_y.to_bits() == other.cstick_y.to_bits()
             && self.trigger.to_bits() == other.trigger.to_bits()
             && self.buttons == other.buttons
+            && self.physical_buttons == other.physical_buttons
+            && self.physical_l_trigger.to_bits() == other.physical_l_trigger.to_bits()
+            && self.physical_r_trigger.to_bits() == other.physical_r_trigger.to_bits()
             && self.joystick_x_raw == other.joystick_x_raw
             && self.percent.to_bits() == other.percent.to_bits()
             && self.joystick_y_raw == other.joystick_y_raw
@@ -1462,16 +1479,46 @@ impl Replay {
                 let slot = self.frame_mut(frame, limit)?;
                 slot.complete = true;
                 if !follower && raw_port < 4 && payload.len() >= 33 {
-                    let percent =
-                        f32::from_be_bytes([payload[21], payload[22], payload[23], payload[24]]);
-                    slot.post[port] = Some(PostFrame {
-                        percent: if percent.is_finite() && percent >= 0.0 {
-                            percent
+                    let f32_at = |i: usize| {
+                        let v = f32::from_be_bytes([
+                            payload[i],
+                            payload[i + 1],
+                            payload[i + 2],
+                            payload[i + 3],
+                        ]);
+                        if v.is_finite() { v } else { 0.0 }
+                    };
+                    let percent = f32_at(21);
+                    let (action_state_counter, has_action_state_counter) = if payload.len() >= 37 {
+                        let v = f32::from_be_bytes([
+                            payload[33],
+                            payload[34],
+                            payload[35],
+                            payload[36],
+                        ]);
+                        if v.is_finite() {
+                            (v, true)
                         } else {
-                            0.0
-                        },
+                            (0.0, false)
+                        }
+                    } else {
+                        (0.0, false)
+                    };
+                    slot.post[port] = Some(PostFrame {
+                        internal_char_id: payload[6],
+                        action_state_id: u16::from_be_bytes([payload[7], payload[8]]),
+                        position_x: f32_at(9),
+                        position_y: f32_at(13),
+                        facing: f32_at(17),
+                        percent: if percent >= 0.0 { percent } else { 0.0 },
+                        shield_size: f32_at(25),
+                        last_attack_landed: payload[29],
+                        current_combo_count: payload[30],
                         last_hit_by: payload[31],
                         stocks: payload[32],
+                        action_state_counter,
+                        has_action_state_counter,
+                        airborne: payload.get(46).copied().unwrap_or(0),
                         l_cancel: payload.get(50).copied().unwrap_or(0),
                     });
                 }
@@ -1597,9 +1644,9 @@ fn pre_frame(r: &mut Reader) -> PlayerFrame {
         buttons: r.u32(),
         ..PlayerFrame::default()
     };
-    let _physical_buttons = r.u16();
-    let _l = r.f32();
-    let _r = r.f32();
+    p.physical_buttons = r.u16();
+    p.physical_l_trigger = r.f32();
+    p.physical_r_trigger = r.f32();
     p.joystick_x_raw = r.u8();
     p.percent = r.f32_or(f32::from_bits(0xFFFF_FFFF));
     p.joystick_y_raw = r.u8();
