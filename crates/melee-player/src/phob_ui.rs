@@ -184,7 +184,6 @@ struct CalView {
     stick: WhichStick,
     measuring: bool,
     undo_ok: bool,
-    notch: Option<usize>,
 }
 
 /// Active rename session in the UI.
@@ -1569,12 +1568,62 @@ impl PhobPanel {
         self.show_profile_settings(ui, &name, "offline", None);
     }
 
-    /// Two-pane live PhobGCC workspace for adapter port `port` (0..4).
-    pub fn show(&mut self, ui: &mut egui::Ui, port: usize, adapter: Option<&Adapter>) {
+    /// Draws only the live Stick / Snapback / Triggers diagnostics card for adapter `port`
+    /// (`0..4`), keeping the stick view synced when calibration is active.
+    pub fn show_diagnostics(&mut self, ui: &mut egui::Ui, port: usize, adapter: &Adapter) {
+        self.take_all_calibrations(Some(adapter));
+        let cal_notch = adapter
+            .phob(port, |p| p.calibration().map(|c| (c.stick, c.notch())))
+            .flatten();
+        let on = self.ports[port].on;
+        let plugged = adapter.plugged(port);
+        if !plugged {
+            self.diag[port].last_capture = None;
+        }
+        let diag = &mut self.diag[port];
+        refresh_diag_samples(adapter, port, &mut diag.sample_seq, &mut diag.sample_buf);
+        let sample_seq = diag.sample_seq;
+        let samples = std::mem::take(&mut self.diag[port].sample_buf);
+        if let Some((stick, _)) = cal_notch {
+            self.diag[port].view = View::StickMap;
+            self.diag[port].stick = match stick {
+                WhichStick::A => DiagStick::Control,
+                WhichStick::C => DiagStick::CStick,
+            };
+        }
+        let target_notch = cal_notch.map(|(_, notch)| notch);
+        show_right_pane(
+            ui,
+            port,
+            &mut self.diag[port],
+            &samples,
+            sample_seq,
+            target_notch,
+            true,
+            plugged,
+            on,
+        );
+        self.diag[port].sample_buf = samples;
+        ui.ctx().request_repaint();
+    }
+
+    /// Draws the Software PhobGCC configuration drawer (mode switcher, profile toolbar,
+    /// calibration wizard, and filter/notch/trigger settings) for adapter `port` (`0..4`).
+    pub fn show_software_phob(
+        &mut self,
+        ui: &mut egui::Ui,
+        port: usize,
+        adapter: Option<&Adapter>,
+    ) {
         if !ui.ctx().egui_is_using_pointer() {
             self.release_drag_saves();
         }
         self.take_all_calibrations(adapter);
+
+        if let Some(err) = self.save_error {
+            ui.colored_label(ui.visuals().error_fg_color, err.get());
+            ui.add_space(4.0);
+        }
 
         let on = self.ports[port].on;
         let cal_info = adapter.and_then(|a| {
@@ -1586,7 +1635,6 @@ impl PhobPanel {
                         stick: c.stick,
                         measuring: c.measuring(),
                         undo_ok: c.undo_ok,
-                        notch: c.notch(),
                     }),
                     p.profile().a.is_some(),
                     p.profile().c.is_some(),
@@ -1602,23 +1650,7 @@ impl PhobPanel {
                 .map_or((false, false), |p| (p.a.is_some(), p.c.is_some())),
         };
 
-        // Clearly visible banner whenever the live stick workspace is shown: analog stick
-        // navigation is suppressed in `PadNav` so wiggling the stick tests it cleanly without
-        // moving menu focus, while D-pad and mouse remain active.
-        if adapter.is_some() {
-            egui::Frame::group(ui.style())
-                .fill(ui.visuals().selection.bg_fill.gamma_multiply(0.25))
-                .stroke(egui::Stroke::new(1.0, ui.visuals().selection.stroke.color))
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .corner_radius(4.0)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.strong(Text::PhobStickNavHint.get());
-                });
-            ui.add_space(6.0);
-        }
-
-        // Header row 1: Mode switcher (Pass-through vs Software PhobGCC).
+        // Mode switcher (Pass-through vs Software PhobGCC).
         ui.horizontal_wrapped(|ui| {
             let r_raw = ui.selectable_label(!on, Text::PhobModePassthrough.get());
             if with_help(ui, r_raw, Text::PhobModePassthroughHelp.get()).clicked() {
@@ -1637,7 +1669,6 @@ impl PhobPanel {
         });
 
         let on = self.ports[port].on;
-        // Header row 2 (when Software PhobGCC is active): Profile toolbar + Calibrate + badge.
         if on {
             self.ensure_port_profile(port);
             ui.add_space(4.0);
@@ -1645,85 +1676,8 @@ impl PhobPanel {
             self.show_rename_or_delete_bar(ui, Some(port), adapter);
         }
 
-        ui.add_space(8.0);
-
-        let plugged = adapter.is_some_and(|a| a.plugged(port));
-        if !plugged {
-            self.diag[port].last_capture = None;
-        }
-
-        // Refresh diagnostic samples into the port's reusable buffer only when new reports arrive.
-        let diag = &mut self.diag[port];
-        match adapter {
-            Some(a) => refresh_diag_samples(a, port, &mut diag.sample_seq, &mut diag.sample_buf),
-            None => {
-                diag.sample_buf.clear();
-                diag.sample_seq = 0;
-            }
-        }
-        let sample_seq = diag.sample_seq;
-        // Take the reusable buffer out temporarily while passing `&mut self.diag[port]`, then put
-        // it back so its heap allocation is retained across every draw with zero copies when idle.
-        let samples = std::mem::take(&mut self.diag[port].sample_buf);
-
-        // Keep the diagnostic stick synced to whichever stick is actively calibrating.
-        if let Some(cal) = calibrating {
-            self.diag[port].view = View::StickMap;
-            self.diag[port].stick = match cal.stick {
-                WhichStick::A => DiagStick::Control,
-                WhichStick::C => DiagStick::CStick,
-            };
-        }
-
-        let target_notch = calibrating.map(|cal| cal.notch);
-        let avail_w = ui.available_width();
-
-        if avail_w >= 640.0 {
-            let right_w = 310.0;
-            let left_w = (avail_w - right_w - 16.0).max(300.0);
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(left_w);
-                    ui.set_max_width(left_w);
-                    self.show_left_pane(ui, port, adapter, calibrating, a_cal, c_cal);
-                });
-                ui.add_space(12.0);
-                ui.vertical(|ui| {
-                    ui.set_width(right_w);
-                    ui.set_max_width(right_w);
-                    show_right_pane(
-                        ui,
-                        port,
-                        &mut self.diag[port],
-                        &samples,
-                        sample_seq,
-                        target_notch,
-                        adapter.is_some(),
-                        plugged,
-                        on,
-                    );
-                });
-            });
-        } else {
-            self.show_left_pane(ui, port, adapter, calibrating, a_cal, c_cal);
-            ui.add_space(10.0);
-            show_right_pane(
-                ui,
-                port,
-                &mut self.diag[port],
-                &samples,
-                sample_seq,
-                target_notch,
-                adapter.is_some(),
-                plugged,
-                on,
-            );
-        }
-        self.diag[port].sample_buf = samples;
-
-        if adapter.is_some() {
-            ui.ctx().request_repaint();
-        }
+        ui.add_space(6.0);
+        self.show_left_pane(ui, port, adapter, calibrating, a_cal, c_cal);
     }
 
     fn show_profile_toolbar(
@@ -2526,194 +2480,274 @@ fn show_stick_view(
     });
     ui.add_space(4.0);
 
-    let size = ui.available_width().clamp(200.0, 276.0);
-    let (r, painter) = ui.allocate_painter(egui::vec2(size, size), egui::Sense::hover());
-    let rect = r.rect;
-    let v = ui.visuals();
-    let (bg, line, weak, strong) = (
-        v.extreme_bg_color,
-        v.widgets.noninteractive.bg_stroke.color,
-        v.weak_text_color(),
-        v.strong_text_color(),
-    );
-    painter.rect_filled(rect, 6.0, bg);
+    let avail_w = ui.available_width();
+    let side_by_side = avail_w >= 380.0;
+    let size = if side_by_side {
+        184.0
+    } else {
+        avail_w.clamp(180.0, 240.0)
+    };
 
-    let c = rect.center();
-    let scale = size / 2.0 / 105.0;
-    let at = |x: f32, y: f32| egui::pos2(c.x + x * scale, c.y - y * scale);
-
-    // Optional Melee gameplay zones overlay.
-    if state.melee_zones {
-        // Deadzone fill (±23).
-        let dz = egui::Rect::from_two_pos(at(-DEADZONE, DEADZONE), at(DEADZONE, -DEADZONE));
-        painter.rect_filled(
-            dz,
-            0.0,
-            egui::Color32::from_rgba_unmultiplied(150, 150, 160, 24),
+    let paint_gate = |ui: &mut egui::Ui| -> (i32, i32, i32, i32) {
+        let (r, painter) = ui.allocate_painter(egui::vec2(size, size), egui::Sense::hover());
+        let rect = r.rect;
+        let v = ui.visuals();
+        let (bg, line, weak, strong) = (
+            v.extreme_bg_color,
+            v.widgets.noninteractive.bg_stroke.color,
+            v.weak_text_color(),
+            v.strong_text_color(),
         );
-        // Walk bands (23..64) and dash bands (64..80) along X.
-        let walk_fill = egui::Color32::from_rgba_unmultiplied(72, 130, 240, 22);
-        let dash_fill = egui::Color32::from_rgba_unmultiplied(64, 210, 200, 32);
-        for sign in [-1.0f32, 1.0] {
-            let w_rect = egui::Rect::from_two_pos(
-                at(sign * DEADZONE, 20.0),
-                at(sign * DASH_THRESHOLD, -20.0),
+        painter.rect_filled(rect, 6.0, bg);
+
+        let c = rect.center();
+        let scale = size / 2.0 / 105.0;
+        let at = |x: f32, y: f32| egui::pos2(c.x + x * scale, c.y - y * scale);
+
+        // Optional Melee gameplay zones overlay.
+        if state.melee_zones {
+            // Deadzone fill (±23).
+            let dz = egui::Rect::from_two_pos(at(-DEADZONE, DEADZONE), at(DEADZONE, -DEADZONE));
+            painter.rect_filled(
+                dz,
+                0.0,
+                egui::Color32::from_rgba_unmultiplied(150, 150, 160, 24),
             );
-            painter.rect_filled(w_rect, 0.0, walk_fill);
-            let d_rect =
-                egui::Rect::from_two_pos(at(sign * DASH_THRESHOLD, 20.0), at(sign * RIM, -20.0));
-            painter.rect_filled(d_rect, 0.0, dash_fill);
-        }
-        // Shield-drop diagonal bands (around y = -53..-56 near lower diagonals).
-        let sd_fill = egui::Color32::from_rgba_unmultiplied(245, 185, 55, 55);
-        for sign in [-1.0f32, 1.0] {
-            let sd_rect = egui::Rect::from_two_pos(at(sign * 46.0, -51.0), at(sign * 63.0, -61.0));
-            painter.rect_filled(sd_rect, 2.0, sd_fill);
-        }
-        // Up-B / wavedash cardinal-offset angle guides (±17° around cardinals).
-        let angle_stroke = egui::Stroke::new(
-            0.8,
-            egui::Color32::from_rgba_unmultiplied(180, 140, 240, 80),
-        );
-        for base_deg in [0.0f32, 90.0, 180.0, 270.0] {
-            for delta in [-17.0f32, 17.0] {
-                let rad = (base_deg + delta).to_radians();
-                painter.line_segment(
-                    [
-                        at(DEADZONE * rad.cos(), DEADZONE * rad.sin()),
-                        at(RIM * rad.cos(), RIM * rad.sin()),
-                    ],
-                    angle_stroke,
+            // Walk bands (23..64) and dash bands (64..80) along X.
+            let walk_fill = egui::Color32::from_rgba_unmultiplied(72, 130, 240, 22);
+            let dash_fill = egui::Color32::from_rgba_unmultiplied(64, 210, 200, 32);
+            for sign in [-1.0f32, 1.0] {
+                let w_rect = egui::Rect::from_two_pos(
+                    at(sign * DEADZONE, 20.0),
+                    at(sign * DASH_THRESHOLD, -20.0),
                 );
+                painter.rect_filled(w_rect, 0.0, walk_fill);
+                let d_rect = egui::Rect::from_two_pos(
+                    at(sign * DASH_THRESHOLD, 20.0),
+                    at(sign * RIM, -20.0),
+                );
+                painter.rect_filled(d_rect, 0.0, dash_fill);
+            }
+            // Shield-drop diagonal bands (around y = -53..-56 near lower diagonals).
+            let sd_fill = egui::Color32::from_rgba_unmultiplied(245, 185, 55, 55);
+            for sign in [-1.0f32, 1.0] {
+                let sd_rect =
+                    egui::Rect::from_two_pos(at(sign * 46.0, -51.0), at(sign * 63.0, -61.0));
+                painter.rect_filled(sd_rect, 2.0, sd_fill);
+            }
+            // Up-B / wavedash cardinal-offset angle guides (±17° around cardinals).
+            let angle_stroke = egui::Stroke::new(
+                0.8,
+                egui::Color32::from_rgba_unmultiplied(180, 140, 240, 80),
+            );
+            for base_deg in [0.0f32, 90.0, 180.0, 270.0] {
+                for delta in [-17.0f32, 17.0] {
+                    let rad = (base_deg + delta).to_radians();
+                    painter.line_segment(
+                        [
+                            at(DEADZONE * rad.cos(), DEADZONE * rad.sin()),
+                            at(RIM * rad.cos(), RIM * rad.sin()),
+                        ],
+                        angle_stroke,
+                    );
+                }
             }
         }
-    }
 
-    // Dashed 80 Melee rim circle.
-    draw_dashed_circle(
-        &painter,
-        c,
-        RIM * scale,
-        48,
-        egui::Stroke::new(1.0, weak.gamma_multiply(0.75)),
-    );
+        // Dashed 80 Melee rim circle.
+        draw_dashed_circle(
+            &painter,
+            c,
+            RIM * scale,
+            48,
+            egui::Stroke::new(1.0, weak.gamma_multiply(0.75)),
+        );
 
-    // Octagonal gate outline.
-    let gate_pts = [
-        at(RIM, 0.0),
-        at(DIAG_GATE, DIAG_GATE),
-        at(0.0, RIM),
-        at(-DIAG_GATE, DIAG_GATE),
-        at(-RIM, 0.0),
-        at(-DIAG_GATE, -DIAG_GATE),
-        at(0.0, -RIM),
-        at(DIAG_GATE, -DIAG_GATE),
-    ];
-    painter.add(egui::Shape::closed_line(
-        gate_pts.to_vec(),
-        egui::Stroke::new(1.2, line),
-    ));
+        // Octagonal gate outline.
+        let gate_pts = [
+            at(RIM, 0.0),
+            at(DIAG_GATE, DIAG_GATE),
+            at(0.0, RIM),
+            at(-DIAG_GATE, DIAG_GATE),
+            at(-RIM, 0.0),
+            at(-DIAG_GATE, -DIAG_GATE),
+            at(0.0, -RIM),
+            at(DIAG_GATE, -DIAG_GATE),
+        ];
+        painter.add(egui::Shape::closed_line(
+            gate_pts.to_vec(),
+            egui::Stroke::new(1.2, line),
+        ));
 
-    // ±23 deadzone square.
-    let dz_rect = egui::Rect::from_two_pos(at(-DEADZONE, DEADZONE), at(DEADZONE, -DEADZONE));
-    painter.rect_stroke(
-        dz_rect,
-        0.0,
-        egui::Stroke::new(1.0, line),
-        egui::StrokeKind::Middle,
-    );
+        // ±23 deadzone square.
+        let dz_rect = egui::Rect::from_two_pos(at(-DEADZONE, DEADZONE), at(DEADZONE, -DEADZONE));
+        painter.rect_stroke(
+            dz_rect,
+            0.0,
+            egui::Stroke::new(1.0, line),
+            egui::StrokeKind::Middle,
+        );
 
-    // 8 cardinal and diagonal guides.
-    for i in 0..8 {
-        let a = i as f32 * std::f32::consts::FRAC_PI_4;
-        let outer = if i % 2 == 1 {
-            (DIAG_GATE * a.cos().signum(), DIAG_GATE * a.sin().signum())
+        // 8 cardinal and diagonal guides.
+        for i in 0..8 {
+            let a = i as f32 * std::f32::consts::FRAC_PI_4;
+            let outer = if i % 2 == 1 {
+                (DIAG_GATE * a.cos().signum(), DIAG_GATE * a.sin().signum())
+            } else {
+                (RIM * a.cos(), RIM * a.sin())
+            };
+            painter.line_segment(
+                [
+                    at(DEADZONE * a.cos(), DEADZONE * a.sin()),
+                    at(outer.0, outer.1),
+                ],
+                egui::Stroke::new(0.6, weak.gamma_multiply(0.65)),
+            );
+        }
+
+        // Highlighted green calibration target circle.
+        if let Some(notch) = target_notch {
+            let (tx, ty) = calibration_target(notch);
+            let pos = at(tx, ty);
+            let green = egui::Color32::from_rgb(0x40, 0xE0, 0x70);
+            painter.circle_filled(pos, 8.5, green.gamma_multiply(0.25));
+            painter.circle_stroke(pos, 8.5, egui::Stroke::new(2.2, green));
+        }
+
+        // Sample trail (fade from faint to bright), plotted at Melee's clamped stick coordinates.
+        let trail_len = 120usize;
+        let start = samples.len().saturating_sub(trail_len);
+        let slice = &samples[start..];
+        let n = slice.len().max(1);
+        for (idx, s) in slice.iter().enumerate() {
+            let (ox, oy) = match state.stick {
+                DiagStick::Control => (s.a[0], s.a[1]),
+                DiagStick::CStick => (s.c[0], s.c[1]),
+            };
+            let (cx, cy) = melee_clamp(ox, oy);
+            let frac = (idx + 1) as f32 / n as f32;
+            let alpha = (frac * frac * 170.0) as u8;
+            let dot_col = egui::Color32::from_rgba_unmultiplied(
+                strong.r(),
+                strong.g(),
+                strong.b(),
+                alpha.max(20),
+            );
+            painter.circle_filled(at(cx as f32, cy as f32), 1.6, dot_col);
+        }
+
+        // Current raw (faint, clamped visually to canvas rim) and Melee-clamped output (bright) dots.
+        if let Some(s) = samples.last() {
+            let ((rx, ry), (ox, oy)) = match state.stick {
+                DiagStick::Control => ((s.a_unfiltered[0], s.a_unfiltered[1]), (s.a[0], s.a[1])),
+                DiagStick::CStick => ((s.c_unfiltered[0], s.c_unfiltered[1]), (s.c[0], s.c[1])),
+            };
+            let (cx, cy) = melee_clamp(ox, oy);
+            let raw_pos = at(rx.clamp(-100.0, 100.0), ry.clamp(-100.0, 100.0));
+            // Faint raw dot.
+            painter.circle_filled(raw_pos, 3.5, weak.gamma_multiply(0.65));
+            painter.circle_stroke(raw_pos, 3.5, egui::Stroke::new(1.0, weak));
+            // Bright Melee-clamped output dot.
+            painter.circle_filled(at(cx as f32, cy as f32), 4.5, strong);
+            (ox, oy, cx, cy)
         } else {
-            (RIM * a.cos(), RIM * a.sin())
-        };
-        painter.line_segment(
-            [
-                at(DEADZONE * a.cos(), DEADZONE * a.sin()),
-                at(outer.0, outer.1),
-            ],
-            egui::Stroke::new(0.6, weak.gamma_multiply(0.65)),
-        );
-    }
-
-    // Highlighted green calibration target circle.
-    if let Some(notch) = target_notch {
-        let (tx, ty) = calibration_target(notch);
-        let pos = at(tx, ty);
-        let green = egui::Color32::from_rgb(0x40, 0xE0, 0x70);
-        painter.circle_filled(pos, 8.5, green.gamma_multiply(0.25));
-        painter.circle_stroke(pos, 8.5, egui::Stroke::new(2.2, green));
-    }
-
-    // Sample trail (fade from faint to bright), plotted at Melee's clamped stick coordinates.
-    let trail_len = 120usize;
-    let start = samples.len().saturating_sub(trail_len);
-    let slice = &samples[start..];
-    let n = slice.len().max(1);
-    for (idx, s) in slice.iter().enumerate() {
-        let (ox, oy) = match state.stick {
-            DiagStick::Control => (s.a[0], s.a[1]),
-            DiagStick::CStick => (s.c[0], s.c[1]),
-        };
-        let (cx, cy) = melee_clamp(ox, oy);
-        let frac = (idx + 1) as f32 / n as f32;
-        let alpha = (frac * frac * 170.0) as u8;
-        let dot_col = egui::Color32::from_rgba_unmultiplied(
-            strong.r(),
-            strong.g(),
-            strong.b(),
-            alpha.max(20),
-        );
-        painter.circle_filled(at(cx as f32, cy as f32), 1.6, dot_col);
-    }
-
-    // Current raw (faint, clamped visually to canvas rim) and Melee-clamped output (bright) dots.
-    let (ox_i, oy_i, cx_i, cy_i) = if let Some(s) = samples.last() {
-        let ((rx, ry), (ox, oy)) = match state.stick {
-            DiagStick::Control => ((s.a_unfiltered[0], s.a_unfiltered[1]), (s.a[0], s.a[1])),
-            DiagStick::CStick => ((s.c_unfiltered[0], s.c_unfiltered[1]), (s.c[0], s.c[1])),
-        };
-        let (cx, cy) = melee_clamp(ox, oy);
-        let raw_pos = at(rx.clamp(-100.0, 100.0), ry.clamp(-100.0, 100.0));
-        // Faint raw dot.
-        painter.circle_filled(raw_pos, 3.5, weak.gamma_multiply(0.65));
-        painter.circle_stroke(raw_pos, 3.5, egui::Stroke::new(1.0, weak));
-        // Bright Melee-clamped output dot.
-        painter.circle_filled(at(cx as f32, cy as f32), 4.5, strong);
-        (ox, oy, cx, cy)
-    } else {
-        (0, 0, 0, 0)
+            (0, 0, 0, 0)
+        }
     };
 
-    ui.add_space(6.0);
-    let mx = cx_i as f32 / RIM;
-    let my = cy_i as f32 / RIM;
-    let mag = (mx * mx + my * my).sqrt();
-    let deg = if cx_i == 0 && cy_i == 0 {
-        0.0
-    } else {
-        let d = (cy_i as f32).atan2(cx_i as f32).to_degrees();
-        if d < 0.0 { d + 360.0 } else { d }
+    let paint_readouts = |ui: &mut egui::Ui, ox_i: i32, oy_i: i32, cx_i: i32, cy_i: i32| {
+        let mx = cx_i as f32 / RIM;
+        let my = cy_i as f32 / RIM;
+        let mag = (mx * mx + my * my).sqrt();
+        let deg = if cx_i == 0 && cy_i == 0 {
+            0.0
+        } else {
+            let d = (cy_i as f32).atan2(cx_i as f32).to_degrees();
+            if d < 0.0 { d + 360.0 } else { d }
+        };
+        ui.label(
+            egui::RichText::new(format!("Melee  ({mx:+.4}, {my:+.4})"))
+                .monospace()
+                .small(),
+        );
+        ui.label(
+            egui::RichText::new(format!("Output ({ox_i:+3}, {oy_i:+3})"))
+                .monospace()
+                .small()
+                .weak(),
+        );
+        ui.label(
+            egui::RichText::new(format!("Angle  {deg:5.1}\u{b0}   Mag {mag:.2}"))
+                .monospace()
+                .small()
+                .weak(),
+        );
+
+        // Compact live L / R analog trigger meters right alongside the stick readout.
+        let s = samples.last().copied().unwrap_or_default();
+        ui.add_space(8.0);
+        for (side, out, digital) in [
+            (Text::PhobL.get(), s.triggers[0], s.l),
+            (Text::PhobR.get(), s.triggers[1], s.r),
+        ] {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(egui::RichText::new(side).monospace().small().strong());
+                let bar_w = (ui.available_width() - 62.0).max(60.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(bar_w, 9.0), egui::Sense::hover());
+                let p = ui.painter();
+                let v = ui.visuals();
+                p.rect_filled(rect, 3.0, v.extreme_bg_color);
+                let frac = f32::from(out) / 255.0;
+                if frac > 0.0 {
+                    let mut fill = rect;
+                    fill.set_width((rect.width() * frac).max(2.0));
+                    let col = if digital {
+                        v.selection.bg_fill
+                    } else {
+                        v.strong_text_color()
+                    };
+                    p.rect_filled(fill, 3.0, col);
+                }
+                // Lightshield 43 tick mark.
+                let ls_x = rect.left() + rect.width() * (f32::from(LIGHTSHIELD_THRESHOLD) / 255.0);
+                p.line_segment(
+                    [
+                        egui::pos2(ls_x, rect.top()),
+                        egui::pos2(ls_x, rect.bottom()),
+                    ],
+                    egui::Stroke::new(1.0, egui::Color32::from_rgb(0xF0, 0xB8, 0x38)),
+                );
+                let val_txt = if digital {
+                    format!("{out:3} *")
+                } else {
+                    format!("{out:3}")
+                };
+                ui.label(egui::RichText::new(val_txt).monospace().small().weak());
+            });
+        }
+        if samples.is_empty() {
+            ui.add_space(6.0);
+            empty_diag_status(ui, has_adapter, plugged, phob_on);
+        }
     };
-    ui.label(
-        egui::RichText::new(format!(
-            "Output ({ox_i:+3}, {oy_i:+3})   Melee ({mx:+.4}, {my:+.4})"
-        ))
-        .monospace()
-        .small(),
-    );
-    ui.label(
-        egui::RichText::new(format!("Angle {deg:5.1}\u{b0}   Mag {mag:.2}"))
-            .monospace()
-            .small()
-            .weak(),
-    );
-    if samples.is_empty() {
-        empty_diag_status(ui, has_adapter, plugged, phob_on);
+
+    if side_by_side {
+        ui.horizontal_top(|ui| {
+            let (ox_i, oy_i, cx_i, cy_i) = paint_gate(ui);
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                let right_w = (avail_w - size - 18.0).max(150.0);
+                ui.set_width(right_w);
+                ui.set_max_width(right_w);
+                paint_readouts(ui, ox_i, oy_i, cx_i, cy_i);
+            });
+        });
+    } else {
+        let (ox_i, oy_i, cx_i, cy_i) = paint_gate(ui);
+        ui.add_space(6.0);
+        paint_readouts(ui, ox_i, oy_i, cx_i, cy_i);
     }
 }
 

@@ -1146,12 +1146,12 @@ mod tests {
             let mut h = Harness::new(tab);
             h.press(&[Nav::Down]);
             if tab == Tab::Controllers {
-                // Open the always-visible GameCube Adapter & PhobGCC workspace and create an
-                // offline profile from the controller so all PhobGCC sliders are laid out, then
-                // restart the walk from the first widget.
+                // Open the offline Software PhobGCC profile editor and create a profile from the
+                // controller so all PhobGCC sliders are laid out, then restart the walk from the
+                // first widget.
                 h.down_to(
                     accesskit::Role::Button,
-                    crate::text::Text::AdapterAndPhob.get(),
+                    crate::text::Text::OfflinePhobProfiles.get(),
                 );
                 h.press(&[Nav::Activate]);
                 h.down_to(

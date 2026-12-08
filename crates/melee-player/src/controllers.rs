@@ -211,11 +211,6 @@ pub fn rate_lines(rate: f64) -> (String, Option<&'static str>) {
 /// How long Rebind… waits for each input before skipping it.
 pub const WAIT: Duration = Duration::from_secs(5);
 
-/// A port's name: "Port 1" to "Port 4".
-pub fn port_name(p: u8) -> String {
-    Text::Port.with(&[("n", &(p + 1))])
-}
-
 /// Rebind…'s prompt for `t`.
 pub fn press(t: Target) -> String {
     Text::PressKeyOrButton.with(&[("target", &target_name(t))])
@@ -250,40 +245,24 @@ fn short_device_name(d: &DeviceInfo) -> String {
     }
 }
 
-/// A device's name, saying so while it's away.
-pub fn shown_name(d: &DeviceInfo) -> String {
-    if d.connected {
-        device_name(d)
-    } else {
-        Text::NotConnected.with(&[("name", &device_name(d))])
-    }
-}
-
-/// Which detail view is active in the master-detail Controllers tab.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Selection {
-    Port(u8),
-    Device(DeviceId),
-    Adapter,
-}
-
-impl Default for Selection {
-    fn default() -> Self {
-        Selection::Port(0)
-    }
-}
-
 /// The tab's own state.
 #[derive(Default)]
 pub struct Controllers {
     /// The devices, as the player last looked (`Inputs::look`).
     pub devices: Vec<DeviceInfo>,
-    /// The adapter, for the GameCube Adapter & PhobGCC workspace.
+    /// The adapter, for live GameCube stick/trigger diagnostics and Software PhobGCC.
     pub adapter: Option<Arc<Adapter>>,
     capture: Option<Capture>,
-    selection: Selection,
-    /// Which adapter port (0..4) is active inside the GameCube Adapter & PhobGCC workspace.
-    adapter_port: u8,
+    /// Which Melee ports (P1–P4) are expanded; multiple ports may be expanded simultaneously.
+    expanded_ports: [bool; 4],
+    /// Whether the initial auto-expand of the first assigned port has run.
+    initialized_expand: bool,
+    /// Which ports currently have the bindings table expanded.
+    bindings_open: [bool; 4],
+    /// Which GameCube adapter ports (0..4) have their Software PhobGCC drawer expanded.
+    phob_open: [bool; 4],
+    /// Whether the offline Software PhobGCC profile editor is expanded when no adapter is found.
+    offline_phob_open: bool,
 }
 
 /// Rebind… running.
@@ -328,14 +307,23 @@ impl Controllers {
         self.capture.as_ref().map(|c| &c.device)
     }
 
-    /// Whether the live GameCube Adapter & PhobGCC stick workspace is currently shown (matching
-    /// the condition under which `PhobPanel::show` displays the stick-navigation notice).
+    /// Whether live GameCube stick diagnostics are currently visible on an expanded port, so
+    /// analog stick movement tests the stick gate cleanly without moving menu focus (D-pad, face
+    /// buttons, and mouse still navigate).
     pub fn phob_stick_live(&self) -> bool {
-        self.selection == Selection::Adapter
-            && self
-                .adapter
-                .as_deref()
-                .is_some_and(|a| a.report_time().is_some())
+        let adapter_ready = self
+            .adapter
+            .as_deref()
+            .is_some_and(|a| a.report_time().is_some());
+        if !adapter_ready {
+            return false;
+        }
+        self.expanded_ports.iter().enumerate().any(|(i, &open)| {
+            open && self
+                .devices
+                .iter()
+                .any(|d| d.port == Some(i as u8) && matches!(d.id, DeviceId::Adapter(_)))
+        })
     }
 
     /// What the device being rebound holds now: an input it didn't hold at the last offer binds
@@ -386,33 +374,46 @@ impl Controllers {
 
     #[cfg(test)]
     pub(crate) fn select_adapter_for_test(&mut self) {
-        self.select(Selection::Adapter);
+        self.offline_phob_open = true;
     }
 
-    /// Whether the current selection displays `id`'s Device Inspector.
-    fn selection_shows_device(&self, id: &DeviceId) -> bool {
-        match &self.selection {
-            Selection::Port(p) => self
-                .devices
-                .iter()
-                .any(|d| d.id == *id && d.port == Some(*p)),
-            Selection::Device(sel) => sel == id,
-            Selection::Adapter => false,
+    #[cfg(test)]
+    pub(crate) fn expand_port_for_test(
+        &mut self,
+        port: usize,
+        bindings_open: bool,
+        phob_open: bool,
+    ) {
+        self.initialized_expand = true;
+        self.expanded_ports[port] = true;
+        self.bindings_open[port] = bindings_open;
+        if phob_open {
+            self.phob_open[port] = true;
         }
     }
 
-    /// Switches the active detail selection, cancelling any Rebind… capture whose device is no
-    /// longer shown.
-    fn select(&mut self, selection: Selection) {
-        if self.selection != selection {
-            self.selection = selection;
-            if self
-                .capture
-                .as_ref()
-                .is_some_and(|c| !self.selection_shows_device(&c.device))
-            {
-                self.stop();
-            }
+    /// Whether any expanded port currently displays `id`'s inspector.
+    fn device_is_visible(&self, id: &DeviceId) -> bool {
+        self.devices.iter().any(|d| {
+            d.id == *id
+                && d.port
+                    .is_some_and(|p| self.expanded_ports.get(usize::from(p)) == Some(&true))
+        })
+    }
+
+    /// Sets a port's expanded state, cancelling any `Rebind…` capture whose device is no longer
+    /// visible on an expanded port.
+    fn set_port_expanded(&mut self, port: usize, expanded: bool) {
+        self.expanded_ports[port] = expanded;
+        if !expanded {
+            self.bindings_open[port] = false;
+        }
+        if self
+            .capture
+            .as_ref()
+            .is_some_and(|c| !self.device_is_visible(&c.device))
+        {
+            self.stop();
         }
     }
 
@@ -451,116 +452,233 @@ impl Controllers {
         }
     }
 
-    /// Lays out the master-detail Controllers tab: 4 Port Cards, unassigned device pills +
-    /// always-visible `GameCube Adapter & PhobGCC` selector, and one active inspector below.
+    /// Lays out the uniform 540 pt Controllers tab: compact adapter status strip at top, then 4
+    /// vertically stacked collapsible port cards (`P1`–`P4`) with device-adaptive settings,
+    /// always-visible live GCN stick/trigger diagnostics, a prominent Bindings & Rebind bar, and
+    /// a tucked-away Software PhobGCC drawer.
     pub fn show(&mut self, ui: &mut egui::Ui, config: &mut Config, phob: &mut PhobPanel) {
         self.take(config);
         // The devices come and go while the tab shows; Rebind… waits on presses.
         let every = if self.capture.is_some() { 30 } else { 250 };
         ui.ctx().request_repaint_after(Duration::from_millis(every));
 
-        // If an unassigned selected device disappeared or got assigned, fall back cleanly.
-        if let Selection::Device(id) = &self.selection
-            && !self
-                .devices
-                .iter()
-                .any(|d| &d.id == id && d.connected && d.port.is_none())
-        {
-            self.select(Selection::Port(0));
+        // On first visit, auto-expand the first assigned port (typically Port 1) so its live
+        // diagnostics and controls are immediately visible without opening all 4 ports.
+        if !self.initialized_expand && !self.devices.is_empty() {
+            self.initialized_expand = true;
+            if let Some(first) = (0..4u8).find(|&p| self.devices.iter().any(|d| d.port == Some(p)))
+            {
+                self.expanded_ports[usize::from(first)] = true;
+            }
         }
 
         ui.add_space(6.0);
-        self.show_port_cards(ui, config);
+        self.show_adapter_bar(ui, phob);
         ui.add_space(8.0);
-        self.show_selector_strip(ui);
+
+        for p in 0..4u8 {
+            self.show_port_card(ui, config, phob, p);
+            ui.add_space(6.0);
+        }
+
         if self
             .capture
             .as_ref()
-            .is_some_and(|c| !self.selection_shows_device(&c.device))
+            .is_some_and(|c| !self.device_is_visible(&c.device))
         {
             self.stop();
         }
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        match self.selection.clone() {
-            Selection::Port(p) => self.show_port_inspector(ui, config, phob, p),
-            Selection::Device(id) => {
-                if let Some(d) = self.devices.iter().find(|d| d.id == id).cloned() {
-                    self.show_device_inspector(ui, config, phob, &d);
-                }
-            }
-            Selection::Adapter => self.show_adapter_workspace(ui, phob),
-        }
     }
 
-    /// Top row: 4 compact Port Cards (`P1`–`P4`) side by side.
-    fn show_port_cards(&mut self, ui: &mut egui::Ui, config: &mut Config) {
-        ui.columns(4, |cols| {
-            for (i, ui) in cols.iter_mut().enumerate() {
-                let p = i as u8;
-                let selected = self.selection == Selection::Port(p);
-                let assigned: Vec<&DeviceInfo> =
-                    self.devices.iter().filter(|d| d.port == Some(p)).collect();
-                let has_assigned = !assigned.is_empty();
-                let any_connected = assigned.iter().any(|d| d.connected);
-                let dot_color = if !has_assigned {
-                    ui.visuals().weak_text_color()
-                } else if any_connected {
-                    egui::Color32::from_rgb(0x40, 0xC8, 0x60)
-                } else {
-                    ui.visuals().warn_fg_color
-                };
-                let short = if !has_assigned {
-                    Text::ControllersNone.get().to_owned()
-                } else {
-                    assigned
-                        .iter()
-                        .map(|d| short_device_name(d))
-                        .collect::<Vec<_>>()
-                        .join(" + ")
-                };
+    /// Compact top GameCube Adapter status strip, with offline Software PhobGCC access when no
+    /// adapter is plugged in.
+    fn show_adapter_bar(&mut self, ui: &mut egui::Ui, phob: &mut PhobPanel) {
+        let stick_live = self.phob_stick_live();
+        let adapter_info = self
+            .adapter
+            .as_deref()
+            .filter(|a| a.report_time().is_some())
+            .map(|a| (a.rate(), (0..4).filter(|&p| a.plugged(p)).count()));
 
-                let stroke = if selected {
-                    egui::Stroke::new(1.5, ui.visuals().selection.stroke.color)
-                } else {
-                    ui.visuals().widgets.noninteractive.bg_stroke
-                };
-                let fill = if selected {
-                    ui.visuals().selection.bg_fill.gamma_multiply(0.25)
-                } else {
-                    ui.visuals().faint_bg_color
-                };
-                egui::Frame::group(ui.style())
-                    .fill(fill)
-                    .stroke(stroke)
-                    .inner_margin(8.0)
-                    .corner_radius(6.0)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        let card_help = Text::PortCardHelp.with(&[("n", &(p + 1))]);
-                        ui.horizontal(|ui| {
-                            draw_status_dot(ui, dot_color, has_assigned);
-                            let badge = Text::QuickPort.with(&[("n", &(p + 1))]);
-                            let r = ui.selectable_label(
-                                selected,
-                                egui::RichText::new(badge).strong().color(PORT_COLORS[i]),
-                            );
-                            if with_help(ui, r, &card_help).clicked() {
-                                self.select(Selection::Port(p));
+        egui::Frame::group(ui.style())
+            .fill(ui.visuals().faint_bg_color)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .corner_radius(6.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if let Some((rate, plugged_count)) = adapter_info {
+                    ui.horizontal(|ui| {
+                        draw_status_dot(ui, egui::Color32::from_rgb(0x40, 0xC8, 0x60), true);
+                        ui.strong(Text::AdapterLabel.get());
+                        if let Some(r) = rate {
+                            let hz = Text::AdapterRateHz.with(&[("n", &(r.round() as u32))]);
+                            let resp = ui.weak(hz);
+                            if let (_, Some(stock)) = rate_lines(r) {
+                                with_help(ui, resp, stock);
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if plugged_count > 0 {
+                                ui.weak(
+                                    egui::RichText::new(format!("{plugged_count} / 4")).small(),
+                                );
                             }
                         });
+                    });
+                    if let Some(r) = rate
+                        && let (_, Some(stock)) = rate_lines(r)
+                    {
+                        ui.add_space(2.0);
+                        ui.weak(egui::RichText::new(stock).small());
+                    }
+                    if stick_live {
+                        ui.add_space(2.0);
+                        ui.weak(egui::RichText::new(Text::PhobStickNavHint.get()).small());
+                    }
+                } else {
+                    ui.horizontal(|ui| {
+                        draw_status_dot(ui, ui.visuals().weak_text_color(), false);
+                        ui.weak(Text::AdapterNotDetected.get());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let btn_label = if self.offline_phob_open {
+                                Text::HideOfflinePhob.get()
+                            } else {
+                                Text::OfflinePhobProfiles.get()
+                            };
+                            if ui.button(btn_label).clicked() {
+                                self.offline_phob_open = !self.offline_phob_open;
+                            }
+                        });
+                    });
+                    if self.offline_phob_open {
+                        ui.add_space(6.0);
+                        ui.separator();
                         ui.add_space(4.0);
-                        ui.add(egui::Label::new(egui::RichText::new(&short).small()).truncate());
-                        ui.add_space(4.0);
+                        let hint = if cfg!(windows) {
+                            Text::AdapterSetupWindows
+                        } else if cfg!(target_os = "linux") {
+                            Text::AdapterSetupLinux
+                        } else {
+                            Text::AdapterSetupMacos
+                        };
+                        ui.weak(egui::RichText::new(hint.get()).small());
+                        ui.add_space(6.0);
+                        phob.show_offline(ui);
+                    }
+                }
+            });
+    }
 
-                        // Compact Change device dropdown right on the card.
-                        let assign_help = Text::PortAssignHelp.with(&[("n", &(p + 1))]);
+    /// One vertically stacked collapsible Port Card (`P1`–`P4`) with an inline device dropdown
+    /// and device-adaptive settings body.
+    fn show_port_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &mut Config,
+        phob: &mut PhobPanel,
+        p: u8,
+    ) {
+        let i = usize::from(p);
+        let assigned: Vec<DeviceInfo> = self
+            .devices
+            .iter()
+            .filter(|d| d.port == Some(p))
+            .cloned()
+            .collect();
+        let has_assigned = !assigned.is_empty();
+        let any_connected = assigned.iter().any(|d| d.connected);
+        let is_open = has_assigned && self.expanded_ports[i];
+
+        let dot_color = if !has_assigned {
+            ui.visuals().weak_text_color()
+        } else if any_connected {
+            egui::Color32::from_rgb(0x40, 0xC8, 0x60)
+        } else {
+            ui.visuals().warn_fg_color
+        };
+
+        let dropdown_label = if !has_assigned {
+            Text::ControllersNone.get().to_owned()
+        } else {
+            assigned
+                .iter()
+                .map(short_device_name)
+                .collect::<Vec<_>>()
+                .join(" + ")
+        };
+
+        // Compact muted subtitle shown on the collapsed header (e.g. active PhobGCC profile or
+        // Box layout) so the player can tell at a glance without expanding.
+        let subtitle: Option<String> = assigned.first().and_then(|d| match d.id {
+            DeviceId::Adapter(n) if phob.is_on(usize::from(n)) => {
+                Some(Text::PhobSummaryOn.with(&[("profile", &phob.profile_name(usize::from(n)))]))
+            }
+            _ if config.box_layout(&d.id).is_some() => Some(Text::LayoutBox.get().to_owned()),
+            _ => None,
+        });
+
+        let stroke = if is_open {
+            egui::Stroke::new(1.0, ui.visuals().selection.stroke.color.gamma_multiply(0.8))
+        } else {
+            ui.visuals().widgets.noninteractive.bg_stroke
+        };
+        let fill = if is_open {
+            ui.visuals().faint_bg_color
+        } else {
+            ui.visuals().faint_bg_color.gamma_multiply(0.7)
+        };
+
+        egui::Frame::group(ui.style())
+            .fill(fill)
+            .stroke(stroke)
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .corner_radius(6.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let card_help = Text::PortCardHelp.with(&[("n", &(p + 1))]);
+                let assign_help = Text::PortAssignHelp.with(&[("n", &(p + 1))]);
+
+                // Single-line header: [chevron] [dot] [P1] [optional subtitle] ... [Device dropdown]
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if has_assigned {
+                        let (tri_rect, tri_resp) =
+                            ui.allocate_exact_size(egui::vec2(14.0, 20.0), egui::Sense::click());
+                        draw_chevron(
+                            ui,
+                            tri_rect.center(),
+                            is_open,
+                            ui.visuals().weak_text_color(),
+                        );
+                        if with_help(ui, tri_resp, &card_help).clicked() {
+                            self.set_port_expanded(i, !is_open);
+                        }
+                    } else {
+                        ui.add_space(14.0);
+                    }
+
+                    draw_status_dot(ui, dot_color, has_assigned);
+
+                    let badge = Text::QuickPort.with(&[("n", &(p + 1))]);
+                    let badge_resp = ui.selectable_label(
+                        is_open,
+                        egui::RichText::new(badge).strong().color(PORT_COLORS[i]),
+                    );
+                    if has_assigned && with_help(ui, badge_resp, &card_help).clicked() {
+                        self.set_port_expanded(i, !is_open);
+                    }
+
+                    if let Some(sub) = &subtitle {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(sub).weak().small()).truncate(),
+                        );
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let mut pick: Option<Option<DeviceId>> = None;
                         let r = egui::ComboBox::from_id_salt(("port-card", p))
-                            .selected_text(Text::PortChange.get())
-                            .width(ui.available_width().max(80.0))
+                            .selected_text(&dropdown_label)
+                            .width(184.0)
                             .show_ui(ui, |ui| {
                                 if ui
                                     .selectable_label(!has_assigned, Text::ControllersNone.get())
@@ -580,167 +698,65 @@ impl Controllers {
                         with_help(ui, r.response, &assign_help);
                         if let Some(pick) = pick {
                             config.choose(&self.devices, p, pick.as_ref());
-                            if self
-                                .capture
-                                .as_ref()
-                                .is_some_and(|c| pick.as_ref() != Some(&c.device))
-                            {
-                                self.stop();
-                            }
-                            self.select(Selection::Port(p));
+                            let now_assigned = pick.is_some();
+                            self.set_port_expanded(i, now_assigned);
                         }
                     });
-            }
-        });
-    }
+                });
 
-    /// Secondary selector strip: unassigned connected device pills + always-visible
-    /// `GameCube Adapter & PhobGCC` button.
-    fn show_selector_strip(&mut self, ui: &mut egui::Ui) {
-        let adapter_detected = self
-            .adapter
-            .as_ref()
-            .is_some_and(|a| a.report_time().is_some());
-        let rate = self.adapter.as_ref().and_then(|a| a.rate());
-        let adapter_selected = self.selection == Selection::Adapter;
-
-        ui.horizontal_wrapped(|ui| {
-            // Always-visible GameCube Adapter & PhobGCC selector.
-            let dot_col = if adapter_detected {
-                egui::Color32::from_rgb(0x40, 0xC8, 0x60)
-            } else {
-                ui.visuals().weak_text_color()
-            };
-            draw_status_dot(ui, dot_col, adapter_detected);
-            let label = match rate {
-                Some(r) => format!(
-                    "{} ({})",
-                    Text::AdapterAndPhob.get(),
-                    Text::AdapterRateHz.with(&[("n", &(r.round() as u32))])
-                ),
-                None => Text::AdapterAndPhob.get().to_owned(),
-            };
-            let r = ui.selectable_label(adapter_selected, label);
-            if with_help(ui, r, Text::AdapterAndPhobHelp.get()).clicked() {
-                self.select(Selection::Adapter);
-            }
-
-            // Quick-select pills for any unassigned connected devices.
-            let unassigned: Vec<DeviceInfo> = self
-                .devices
-                .iter()
-                .filter(|d| d.connected && d.port.is_none())
-                .cloned()
-                .collect();
-            if !unassigned.is_empty() {
-                ui.separator();
-                ui.weak(egui::RichText::new(Text::UnassignedDevices.get()).small());
-                for d in unassigned {
-                    let is_sel = self.selection == Selection::Device(d.id.clone());
-                    if ui.selectable_label(is_sel, short_device_name(&d)).clicked() {
-                        self.select(Selection::Device(d.id));
+                if is_open {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    for (idx, d) in assigned.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                        }
+                        self.show_device_panel(ui, config, phob, d, i);
                     }
                 }
-            }
-        });
+            });
     }
 
-    fn show_port_inspector(
+    /// Device-adaptive settings body shown inside an expanded Port Card.
+    fn show_device_panel(
         &mut self,
         ui: &mut egui::Ui,
         config: &mut Config,
         phob: &mut PhobPanel,
-        p: u8,
-    ) {
-        let assigned: Vec<DeviceInfo> = self
-            .devices
-            .iter()
-            .filter(|d| d.port == Some(p))
-            .cloned()
-            .collect();
-        if assigned.is_empty() {
-            egui::Frame::group(ui.style())
-                .fill(ui.visuals().faint_bg_color)
-                .inner_margin(12.0)
-                .corner_radius(6.0)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.weak(Text::PortEmpty.with(&[("n", &(p + 1))]));
-                });
-            return;
-        }
-        for d in assigned {
-            self.show_device_inspector(ui, config, phob, &d);
-            ui.add_space(6.0);
-        }
-    }
-
-    /// Single active Device Inspector card for `d`.
-    fn show_device_inspector(
-        &mut self,
-        ui: &mut egui::Ui,
-        config: &mut Config,
-        phob: &PhobPanel,
         d: &DeviceInfo,
+        port_idx: usize,
     ) {
         let keys = config.box_layout(&d.id).cloned();
         let rebound = match &keys {
             Some(k) => *k != BoxKeys::default(),
             None => config.bindings.iter().any(|b| b.0 == d.id),
         };
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(shown_name(d));
-            if let Some(p) = d.port {
-                ui.weak(port_name(p));
-            }
-            ui.add_space(8.0);
-            let idle = self.capture.is_none();
-            if ui
-                .add_enabled(idle && d.connected, egui::Button::new(Text::Rebind.get()))
-                .clicked()
-            {
-                self.capture = Some(Capture::new(d.id.clone(), keys.is_some()));
-            }
-            if ui
-                .add_enabled(
-                    idle && rebound,
-                    egui::Button::new(Text::ResetToDefault.get()),
-                )
-                .clicked()
-            {
-                if keys.is_some() {
-                    config.set_box_layout(&d.id, Some(BoxKeys::default()));
-                } else {
-                    config.set_bindings(&d.id, config.default_bindings(&d.id));
-                }
-            }
-        });
 
-        // Quick jump to the GameCube Adapter & PhobGCC workspace for adapter ports.
+        // GameCube adapter port: always-visible live stick & trigger diagnostics when connected.
         if let DeviceId::Adapter(n) = d.id {
+            let adapter = self
+                .adapter
+                .as_deref()
+                .filter(|a| a.report_time().is_some());
+            if let Some(a) = adapter {
+                phob.show_diagnostics(ui, usize::from(n), a);
+            } else {
+                let hint = if cfg!(windows) {
+                    Text::AdapterSetupWindows
+                } else if cfg!(target_os = "linux") {
+                    Text::AdapterSetupLinux
+                } else {
+                    Text::AdapterSetupMacos
+                };
+                ui.weak(egui::RichText::new(hint.get()).small());
+            }
             ui.add_space(6.0);
-            egui::Frame::group(ui.style())
-                .fill(ui.visuals().faint_bg_color)
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .corner_radius(6.0)
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let summary = if phob.is_on(usize::from(n)) {
-                            Text::PhobSummaryOn
-                                .with(&[("profile", &phob.profile_name(usize::from(n)))])
-                        } else {
-                            Text::PhobSummaryOff.get().to_owned()
-                        };
-                        ui.label(summary);
-                        if ui.button(Text::OpenPhobWorkspace.get()).clicked() {
-                            self.adapter_port = n;
-                            self.select(Selection::Adapter);
-                        }
-                    });
-                });
         }
 
-        ui.add_space(6.0);
+        // Device-specific options (box USB controller, keyboard layout, exact mode).
         if d.id.is_box() {
             let mut on = config.reads_box(&d.id);
             let r = ui.add_enabled(
@@ -753,6 +769,7 @@ impl Controllers {
             if on {
                 ui.weak(Text::BoxFirmware.get());
             }
+            ui.add_space(4.0);
         }
         if d.id.can_have_box_layout() {
             let idle = self.capture.is_none();
@@ -783,9 +800,11 @@ impl Controllers {
                         });
                 });
             });
+            ui.add_space(4.0);
         }
         if keys.is_some() {
             melee_options(ui, config, &d.id);
+            ui.add_space(4.0);
         }
         if config.can_be_exact(&d.id) {
             let mut exact = config.is_exact(&d.id);
@@ -793,124 +812,239 @@ impl Controllers {
             if with_help(ui, r, Text::ExactLine.get()).changed() {
                 config.set_exact(&d.id, exact);
             }
+            ui.add_space(4.0);
         }
-        if let Some(c) = &self.capture
-            && c.device == d.id
-        {
-            let prompt = if c.boxed {
-                press_box(box_buttons()[c.at])
-            } else {
-                press(Target::ALL[c.at])
-            };
-            egui::Frame::group(ui.style())
-                .stroke(egui::Stroke::new(1.0, ui.visuals().selection.stroke.color))
-                .inner_margin(8.0)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(prompt);
-                    ui.weak(Text::RebindStep.with(&[("n", &(c.at + 1)), ("of", &c.len())]));
-                });
-        }
-        if let Some(keys) = &keys {
-            egui::CollapsingHeader::new(Text::BoxKeys.get())
-                .id_salt(("box-keys", d.id.key()))
-                .show(ui, |ui| {
-                    egui::Grid::new(("box-key-grid", d.id.key()))
-                        .num_columns(2)
-                        .spacing([16.0, 4.0])
-                        .show(ui, |ui| {
-                            for b in box_buttons() {
-                                ui.label(box_function(*b));
-                                ui.label(keys.get(*b).map_or_else(
-                                    || Text::ControllersNone.get().to_owned(),
-                                    key_name,
-                                ));
-                                ui.end_row();
-                            }
-                        });
-                });
-        } else {
-            let b = config.bindings(&d.id);
-            egui::CollapsingHeader::new(Text::Bindings.get())
-                .id_salt(("bindings", d.id.key()))
-                .show(ui, |ui| {
-                    egui::Grid::new(("binding-grid", d.id.key()))
-                        .num_columns(2)
-                        .spacing([16.0, 4.0])
-                        .show(ui, |ui| {
-                            for t in Target::ALL {
-                                ui.label(target_name(t));
-                                ui.label(b.get(t).map_or_else(
-                                    || Text::ControllersNone.get().to_owned(),
-                                    source_name,
-                                ));
-                                ui.end_row();
-                            }
-                        });
-                });
-        }
-    }
 
-    /// The GameCube Adapter & PhobGCC workspace (always reachable, with or without an adapter).
-    fn show_adapter_workspace(&mut self, ui: &mut egui::Ui, phob: &mut PhobPanel) {
-        let adapter = self
-            .adapter
-            .as_deref()
-            .filter(|a| a.report_time().is_some());
+        // Prominent framed Bindings & Rebind bar (shared across every device type).
+        self.show_bindings_section(ui, config, d, port_idx, keys.as_ref(), rebound);
 
-        let Some(adapter) = adapter else {
+        // Tucked-away Software PhobGCC drawer for GameCube adapter ports.
+        if let DeviceId::Adapter(n) = d.id {
+            let adapter_idx = usize::from(n);
+            let phob_open = self.phob_open[adapter_idx];
+            ui.add_space(6.0);
             egui::Frame::group(ui.style())
-                .fill(ui.visuals().faint_bg_color)
-                .inner_margin(12.0)
+                .fill(ui.visuals().extreme_bg_color.gamma_multiply(0.5))
+                .inner_margin(egui::Margin::symmetric(10, 7))
                 .corner_radius(6.0)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.strong(Text::AdapterNotDetected.get());
-                    ui.add_space(4.0);
-                    let hint = if cfg!(windows) {
-                        Text::AdapterSetupWindows
-                    } else if cfg!(target_os = "linux") {
-                        Text::AdapterSetupLinux
-                    } else {
-                        Text::AdapterSetupMacos
-                    };
-                    ui.weak(hint.get());
+                    ui.horizontal(|ui| {
+                        let summary = if phob.is_on(adapter_idx) {
+                            Text::PhobSummaryOn
+                                .with(&[("profile", &phob.profile_name(adapter_idx))])
+                        } else {
+                            Text::PhobSummaryOff.get().to_owned()
+                        };
+                        ui.strong(summary);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let btn_label = if phob_open {
+                                Text::ClosePhob.get()
+                            } else {
+                                Text::ConfigurePhob.get()
+                            };
+                            let r = ui.button(btn_label);
+                            if with_help(ui, r, Text::AdapterAndPhobHelp.get()).clicked() {
+                                self.phob_open[adapter_idx] = !phob_open;
+                            }
+                        });
+                    });
+                    if self.phob_open[adapter_idx] {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        let adapter = self
+                            .adapter
+                            .as_deref()
+                            .filter(|a| a.report_time().is_some());
+                        phob.show_software_phob(ui, adapter_idx, adapter);
+                    }
                 });
-            ui.add_space(8.0);
-            phob.show_offline(ui);
-            return;
-        };
-
-        // Connected adapter header: polling rate + Port 1–4 selector pills.
-        ui.horizontal_wrapped(|ui| {
-            for p in 0..4u8 {
-                let plugged = adapter.plugged(usize::from(p));
-                let dot_col = if plugged {
-                    egui::Color32::from_rgb(0x40, 0xC8, 0x60)
-                } else {
-                    ui.visuals().weak_text_color()
-                };
-                draw_status_dot(ui, dot_col, plugged);
-                ui.selectable_value(&mut self.adapter_port, p, port_name(p));
-                ui.add_space(4.0);
-            }
-            if let Some(rate) = adapter.rate() {
-                ui.separator();
-                let (line, stock) = rate_lines(rate);
-                let r = ui.label(line);
-                if let Some(stock) = stock {
-                    with_help(ui, r, stock);
-                }
-            }
-        });
-        if let Some(rate) = adapter.rate()
-            && let (_, Some(stock)) = rate_lines(rate)
-        {
-            ui.weak(egui::RichText::new(stock).small());
         }
-        ui.add_space(6.0);
-        phob.show(ui, usize::from(self.adapter_port), Some(adapter));
     }
+
+    /// Prominent framed Bindings bar with highlighted `Rebind…`, `Reset to default`, active
+    /// capture prompt, and a toggleable 2-pair full-width binding table.
+    fn show_bindings_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &mut Config,
+        d: &DeviceInfo,
+        port_idx: usize,
+        keys: Option<&BoxKeys>,
+        rebound: bool,
+    ) {
+        let idle = self.capture.is_none();
+        let title = if keys.is_some() {
+            Text::BoxKeys.get()
+        } else {
+            Text::Bindings.get()
+        };
+        let open = self.bindings_open[port_idx];
+
+        egui::Frame::group(ui.style())
+            .fill(ui.visuals().extreme_bg_color.gamma_multiply(0.5))
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .corner_radius(6.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.strong(title);
+                    ui.add_space(4.0);
+                    let rebind_enabled = idle && d.connected;
+                    let mut rebind_btn = egui::Button::new(
+                        egui::RichText::new(Text::Rebind.get()).color(if rebind_enabled {
+                            egui::Color32::WHITE
+                        } else {
+                            ui.visuals().weak_text_color()
+                        }),
+                    );
+                    if rebind_enabled {
+                        rebind_btn = rebind_btn.fill(ui.visuals().selection.bg_fill);
+                    }
+                    if ui.add_enabled(rebind_enabled, rebind_btn).clicked() {
+                        self.capture = Some(Capture::new(d.id.clone(), keys.is_some()));
+                    }
+                    if ui
+                        .add_enabled(
+                            idle && rebound,
+                            egui::Button::new(Text::ResetToDefault.get()),
+                        )
+                        .clicked()
+                    {
+                        if keys.is_some() {
+                            config.set_box_layout(&d.id, Some(BoxKeys::default()));
+                        } else {
+                            config.set_bindings(&d.id, config.default_bindings(&d.id));
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let toggle_label = if open {
+                            Text::HideBindings.get()
+                        } else {
+                            Text::ViewBindings.get()
+                        };
+                        if ui.button(toggle_label).clicked() {
+                            self.bindings_open[port_idx] = !open;
+                        }
+                    });
+                });
+
+                if let Some(c) = &self.capture
+                    && c.device == d.id
+                {
+                    let prompt = if c.boxed {
+                        press_box(box_buttons()[c.at])
+                    } else {
+                        press(Target::ALL[c.at])
+                    };
+                    ui.add_space(6.0);
+                    egui::Frame::group(ui.style())
+                        .stroke(egui::Stroke::new(1.0, ui.visuals().selection.stroke.color))
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(prompt);
+                            ui.weak(Text::RebindStep.with(&[("n", &(c.at + 1)), ("of", &c.len())]));
+                        });
+                }
+
+                if self.bindings_open[port_idx] {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    let pairs: Vec<(String, String)> = if let Some(keys) = keys {
+                        box_buttons()
+                            .iter()
+                            .map(|&b| {
+                                (
+                                    box_function(b).to_owned(),
+                                    keys.get(b).map_or_else(
+                                        || Text::ControllersNone.get().to_owned(),
+                                        key_name,
+                                    ),
+                                )
+                            })
+                            .collect()
+                    } else {
+                        let b = config.bindings(&d.id);
+                        Target::ALL
+                            .iter()
+                            .map(|&t| {
+                                (
+                                    target_name(t).to_owned(),
+                                    b.get(t).map_or_else(
+                                        || Text::ControllersNone.get().to_owned(),
+                                        source_name,
+                                    ),
+                                )
+                            })
+                            .collect()
+                    };
+                    let half = pairs.len().div_ceil(2);
+                    let avail = ui.available_width();
+                    let col_w = ((avail - 16.0) / 2.0).max(160.0);
+                    let id_salt = if keys.is_some() {
+                        ("box-key-grid", d.id.key())
+                    } else {
+                        ("binding-grid", d.id.key())
+                    };
+                    egui::Grid::new(id_salt)
+                        .num_columns(2)
+                        .spacing([16.0, 3.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for row in 0..half {
+                                for pair in [pairs.get(row), pairs.get(row + half)] {
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(col_w, 0.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_width(col_w);
+                                            if let Some((label, bound)) = pair {
+                                                ui.weak(egui::RichText::new(label).small());
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(bound).small(),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    },
+                                                );
+                                            }
+                                        },
+                                    );
+                                }
+                                ui.end_row();
+                            }
+                        });
+                }
+            });
+    }
+}
+
+/// Draws a crisp vector chevron (`▸` collapsed, `▾` expanded) without relying on font glyphs.
+fn draw_chevron(ui: &mut egui::Ui, center: egui::Pos2, open: bool, color: egui::Color32) {
+    let pts = if open {
+        vec![
+            center + egui::vec2(-4.0, -2.5),
+            center + egui::vec2(4.0, -2.5),
+            center + egui::vec2(0.0, 3.0),
+        ]
+    } else {
+        vec![
+            center + egui::vec2(-2.5, -4.0),
+            center + egui::vec2(-2.5, 4.0),
+            center + egui::vec2(3.0, 0.0),
+        ]
+    };
+    ui.painter()
+        .add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
 }
 
 /// Draws a small filled or hollow status indicator dot.
@@ -1119,29 +1253,25 @@ mod tests {
         assert_eq!(config.bindings(&pad.id).get(Target::A), Some(&b));
     }
 
-    /// Changing selection away from the captured device cancels Rebind… capture.
+    /// Collapsing a port cancels Rebind… capture for its device, while expanding another port
+    /// simultaneously keeps capture active.
     #[test]
-    fn switching_selection_cancels_rebind_capture() {
+    fn collapsing_port_cancels_rebind_capture() {
         let mut c = Controllers {
             devices: vec![keyboard()],
             ..Controllers::default()
         };
-        c.selection = Selection::Port(0);
+        c.set_port_expanded(0, true);
         c.capture = Some(Capture::new(DeviceId::Keyboard, false));
         assert_eq!(c.capturing(), Some(&DeviceId::Keyboard));
 
-        // Staying on Port 0 keeps capture active.
-        c.select(Selection::Port(0));
+        // Expanding a second port keeps Port 1's capture active (multiple ports allowed).
+        c.set_port_expanded(1, true);
         assert_eq!(c.capturing(), Some(&DeviceId::Keyboard));
+        assert!(c.expanded_ports[0] && c.expanded_ports[1]);
 
-        // Switching to another port cancels capture.
-        c.select(Selection::Port(1));
-        assert!(c.capturing().is_none());
-
-        // Switching to Adapter workspace also cancels capture.
-        c.select(Selection::Port(0));
-        c.capture = Some(Capture::new(DeviceId::Keyboard, false));
-        c.select(Selection::Adapter);
+        // Collapsing Port 1 cancels its capture.
+        c.set_port_expanded(0, false);
         assert!(c.capturing().is_none());
     }
 }
