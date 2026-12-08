@@ -64,7 +64,7 @@ mod xfb;
 
 pub use efb::initial_clear_state;
 pub use gpu_time::GpuTimer;
-pub use pipeline::{Anisotropy, SharedPipelineCache};
+pub use pipeline::{Anisotropy, PipelineCacheLease, SharedPipelineCache};
 pub use tev::{ListsHeld, SharedSpecialized, TevMode, TevStats};
 pub use textures::{COPY_KEPT_FOR, TexturePrep};
 pub use thread::Threaded;

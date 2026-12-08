@@ -18,8 +18,8 @@ static SIZE: Mutex<(u32, u32)> = Mutex::new((1280, 960));
 static PRESENT: Mutex<Present> = Mutex::new(Present::Mailbox);
 /// NVIDIA Reflex low-latency mode for newly opened windows.
 static REFLEX: Mutex<crate::reflex::ReflexMode> = Mutex::new(crate::reflex::ReflexMode::Off);
-/// Active Reflex backend published by the latest window (0 = no window yet).
-static REFLEX_BACKEND: AtomicU8 = AtomicU8::new(0);
+/// Verified NVIDIA Reflex status published by the latest window (0 = no window yet).
+static REFLEX_STATUS: AtomicU8 = AtomicU8::new(0);
 /// The aspect ratio frames are shown at: the game's 73:60, wider in widescreen, or 4:3.
 static ASPECT: Mutex<f32> = Mutex::new(GAME_ASPECT);
 /// Windows let the flicker scan copy their images (`--flicker-scan`).
@@ -411,9 +411,9 @@ pub fn set_reflex(mode: crate::reflex::ReflexMode) {
     *REFLEX.lock().unwrap_or_else(|e| e.into_inner()) = mode;
 }
 
-/// Active NVIDIA Reflex backend reported by the player's window, or `None` before a window opens.
-pub fn reflex_backend() -> Option<crate::reflex::BackendKind> {
-    crate::reflex::BackendKind::from_code(REFLEX_BACKEND.load(Ordering::Relaxed))
+/// Verified NVIDIA Reflex status reported by the player's window.
+pub fn reflex_status() -> crate::reflex::ReflexStatus {
+    crate::reflex::ReflexStatus::from_code(REFLEX_STATUS.load(Ordering::Relaxed))
 }
 
 /// The aspect ratio to show frames at.
@@ -772,9 +772,11 @@ impl Gpu {
         self.maker().renderer(scale, samples, aspect)
     }
 
-    /// The device's shared driver pipeline cache, initialized lazily on first use.
-    pub(crate) fn pipeline_cache(&self) -> Option<wgpu::PipelineCache> {
-        self.pipeline_cache.acquire()
+    /// Scoped lease on the device's shared driver pipeline cache, initialized lazily on first use.
+    /// Hold the returned guard across pipeline creation so idle/shutdown release cannot drop the
+    /// cache mid-compile.
+    pub(crate) fn pipeline_cache(&self) -> melee_gpu::PipelineCacheLease {
+        self.pipeline_cache.lease()
     }
 
     /// Saves (if dirty) and releases the device's in-memory driver pipeline cache.
@@ -1449,13 +1451,23 @@ fn clamp_surface_size(gpu: &Gpu, width: u32, height: u32) -> (u32, u32) {
     (width.clamp(1, max_dim), height.clamp(1, max_dim))
 }
 
-/// Configures `surface` on `gpu` under the watchdog and a validation error scope, returning
-/// `false` if wgpu hit a transient `GpuWaitTimeout` while the GPU was busy compiling or drawing.
-fn configure_surface(
+/// Outcome of configuring a swapchain surface under a wgpu validation error scope.
+enum SurfaceConfigure {
+    Configured,
+    /// Transient `GpuWaitTimeout` while the GPU was busy compiling or drawing; retry on next redraw.
+    Timeout,
+    /// Hard validation error or device loss during surface configuration.
+    Failed(String),
+}
+
+/// Configures `surface` on `gpu` under the watchdog and a validation error scope, returning a
+/// structured outcome so initial window creation can fall back to DX12 on hard Vulkan surface
+/// configuration errors while runtime reconfigures still defer transient timeouts.
+fn try_configure_surface(
     gpu: &Gpu,
     surface: &wgpu::Surface<'_>,
     config: &wgpu::SurfaceConfiguration,
-) -> bool {
+) -> SurfaceConfigure {
     let _scope_lock = melee_gpu::preset::lock_error_scope();
     let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
     {
@@ -1463,19 +1475,60 @@ fn configure_surface(
         surface.configure(&gpu.device, config);
     }
     let Some(err) = pollster::block_on(scope.pop()) else {
-        return true;
+        if gpu.lost.lost() {
+            return SurfaceConfigure::Failed("device lost during surface configuration".to_owned());
+        }
+        return SurfaceConfigure::Configured;
     };
     if gpu.lost.lost() {
-        return true;
+        return SurfaceConfigure::Failed(format!(
+            "device lost during surface configuration: {err}"
+        ));
     }
     if matches!(
         &err,
         wgpu::Error::Validation { description, .. }
             if description.contains("Failed to wait for GPU to come idle")
     ) {
-        return false;
+        return SurfaceConfigure::Timeout;
     }
-    panic!("wgpu error: {err}\n");
+    SurfaceConfigure::Failed(err.to_string())
+}
+
+/// Configures `surface` on `gpu` under the watchdog and a validation error scope, returning
+/// `false` if wgpu hit a transient `GpuWaitTimeout` while the GPU was busy compiling or drawing.
+fn configure_surface(
+    gpu: &Gpu,
+    surface: &wgpu::Surface<'_>,
+    config: &wgpu::SurfaceConfiguration,
+) -> bool {
+    match try_configure_surface(gpu, surface, config) {
+        SurfaceConfigure::Configured => true,
+        SurfaceConfigure::Timeout => false,
+        SurfaceConfigure::Failed(_) if gpu.lost.lost() => true,
+        SurfaceConfigure::Failed(err) => panic!("wgpu error: {err}\n"),
+    }
+}
+
+/// Maps an initial `try_configure_surface` outcome into `Ok(configured)` (true if configured now,
+/// false if a transient `GpuWaitTimeout` should retry on the next redraw) or `Err` so automatic
+/// Windows Vulkan selection can drop the surface and fall back to DX12.
+fn initial_configure_result(outcome: SurfaceConfigure, adapter_desc: &str) -> Result<bool, String> {
+    match outcome {
+        SurfaceConfigure::Configured => Ok(true),
+        SurfaceConfigure::Timeout => Ok(false),
+        SurfaceConfigure::Failed(err) => Err(format!(
+            "{adapter_desc}: failed to configure window surface ({err})"
+        )),
+    }
+}
+
+struct InitialSurface {
+    surface: wgpu::Surface<'static>,
+    caps: wgpu::SurfaceCapabilities,
+    config: wgpu::SurfaceConfiguration,
+    configured: bool,
+    copyable: bool,
 }
 
 impl Shown {
@@ -1489,59 +1542,23 @@ impl Shown {
         Shown::with_window(gpu, window)
     }
 
-    fn try_create_surface_and_format(
+    /// Creates a swapchain surface, selects a supported format, and runs the initial
+    /// `surface.configure` on `gpu`. Drops the surface before returning `Err` if any step fails so
+    /// a DX12 fallback never sees an in-use HWND.
+    fn try_open_and_configure_surface(
         gpu: &Gpu,
         window: Arc<Window>,
-    ) -> Result<
-        (
-            wgpu::Surface<'static>,
-            wgpu::SurfaceCapabilities,
-            wgpu::TextureFormat,
-        ),
-        String,
-    > {
-        let surface = gpu.instance.create_surface(window).map_err(|e| {
-            format!(
-                "{}: failed to create window surface ({e})",
-                describe(&gpu.adapter)
-            )
-        })?;
+        requested_present: Present,
+    ) -> Result<InitialSurface, String> {
+        let adapter_desc = describe(&gpu.adapter);
+        let surface = gpu
+            .instance
+            .create_surface(window.clone())
+            .map_err(|e| format!("{adapter_desc}: failed to create window surface ({e})"))?;
         let caps = surface.get_capabilities(&gpu.adapter);
-        let format = pick_surface_format(&caps.formats, &describe(&gpu.adapter))?;
-        Ok((surface, caps, format))
-    }
-
-    /// The window `window` (opened before the GPU was up, [`crate::early`]), drawn on `gpu`
-    /// from now. If Windows automatic backend selection chose Vulkan and the surface fails to
-    /// initialize or reports zero supported formats, switches `gpu` to DX12 and retries.
-    pub fn with_window(gpu: &mut Gpu, window: Arc<Window>) -> Shown {
-        let (((surface, caps, format), fallback_gpu), fell_back) = open_with_dx12_fallback(
-            gpu.can_fallback_dx12,
-            || Shown::try_create_surface_and_format(gpu, window.clone()).map(|s| (s, None)),
-            || {
-                eprintln!("gpu: Vulkan window surface unavailable; falling back to DX12");
-                let dx_gpu = Gpu::try_open_dx12()?;
-                let surface_ready = Shown::try_create_surface_and_format(&dx_gpu, window.clone())?;
-                Ok((surface_ready, Some(dx_gpu)))
-            },
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        if let Some(dx_gpu) = fallback_gpu {
-            *gpu = dx_gpu;
-        }
-        if fell_back {
-            OPENGL.store(false, Ordering::Relaxed);
-            if let Some(line) = take_adapter(
-                &gpu.adapter.get_info(),
-                &mut SOFTWARE.lock().unwrap_or_else(|e| e.into_inner()),
-                &mut START_NOTICE.lock().unwrap_or_else(|e| e.into_inner()),
-            ) {
-                eprintln!("{line}");
-            }
-        }
+        let format = pick_surface_format(&caps.formats, &adapter_desc)?;
         let size = window.inner_size();
         let (width, height) = clamp_surface_size(gpu, size.width, size.height);
-        let requested_present = *PRESENT.lock().unwrap_or_else(|e| e.into_inner());
         let present_mode = requested_present.mode(&caps.present_modes);
         let copyable =
             SCANNED.load(Ordering::Relaxed) && caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
@@ -1565,7 +1582,63 @@ impl Shown {
             view_formats: vec![],
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        let configured = configure_surface(gpu, &surface, &config);
+        let configured =
+            initial_configure_result(try_configure_surface(gpu, &surface, &config), &adapter_desc)?;
+        Ok(InitialSurface {
+            surface,
+            caps,
+            config,
+            configured,
+            copyable,
+        })
+    }
+
+    /// The window `window` (opened before the GPU was up, [`crate::early`]), drawn on `gpu`
+    /// from now. If Windows automatic backend selection chose Vulkan and surface creation, format
+    /// selection, or initial `surface.configure` fails, switches `gpu` to DX12 and retries before
+    /// any device-owned renderers are created.
+    pub fn with_window(gpu: &mut Gpu, window: Arc<Window>) -> Shown {
+        let requested_present = *PRESENT.lock().unwrap_or_else(|e| e.into_inner());
+        let ((initial, fallback_gpu), fell_back) = open_with_dx12_fallback(
+            gpu.can_fallback_dx12,
+            || {
+                Shown::try_open_and_configure_surface(gpu, window.clone(), requested_present)
+                    .map(|s| (s, None))
+            },
+            || {
+                eprintln!("gpu: Vulkan window surface unavailable; falling back to DX12");
+                let dx_gpu = Gpu::try_open_dx12()?;
+                let surface_ready = Shown::try_open_and_configure_surface(
+                    &dx_gpu,
+                    window.clone(),
+                    requested_present,
+                )?;
+                Ok((surface_ready, Some(dx_gpu)))
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        if let Some(dx_gpu) = fallback_gpu {
+            *gpu = dx_gpu;
+        }
+        if fell_back {
+            OPENGL.store(false, Ordering::Relaxed);
+            if let Some(line) = take_adapter(
+                &gpu.adapter.get_info(),
+                &mut SOFTWARE.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut START_NOTICE.lock().unwrap_or_else(|e| e.into_inner()),
+            ) {
+                eprintln!("{line}");
+            }
+        }
+        let InitialSurface {
+            surface,
+            caps,
+            config,
+            configured,
+            copyable,
+        } = initial;
+        let format = config.format;
+        let present_mode = config.present_mode;
         let blit = Blit::new(gpu, format);
         eprintln!(
             "window: {}x{}, {present_mode:?}, {}",
@@ -1583,8 +1656,10 @@ impl Shown {
             gpu.vulkan_low_latency2,
             requested_reflex,
         );
-        REFLEX_BACKEND.store(reflex.backend().code(), Ordering::Relaxed);
-        if let Some(label) = reflex.backend().label() {
+        REFLEX_STATUS.store(reflex.status().code(), Ordering::Relaxed);
+        if let crate::reflex::ReflexStatus::Active(kind) = reflex.status()
+            && let Some(label) = kind.label()
+        {
             eprintln!("NVIDIA Reflex: {label} ({requested_reflex})");
         }
         Shown {
@@ -1717,6 +1792,7 @@ impl Shown {
         }
         self.reflex
             .configure(self.requested_reflex, self.surface.as_ref(), true);
+        REFLEX_STATUS.store(self.reflex.status().code(), Ordering::Relaxed);
     }
 
     fn record_surface_retry(&mut self, why: &str) {
@@ -1798,6 +1874,7 @@ impl Shown {
         if configured {
             self.reflex
                 .configure(self.requested_reflex, self.surface.as_ref(), true);
+            REFLEX_STATUS.store(self.reflex.status().code(), Ordering::Relaxed);
         }
         self.reconfigure_needed = !configured;
         self.timeout_retries = 0;
@@ -1899,6 +1976,7 @@ impl Shown {
     pub fn set_reflex(&mut self, mode: crate::reflex::ReflexMode) {
         self.requested_reflex = mode;
         self.reflex.configure(mode, self.surface.as_ref(), false);
+        REFLEX_STATUS.store(self.reflex.status().code(), Ordering::Relaxed);
     }
 
     /// Runs the NVIDIA Reflex pre-simulation sleep (`vkLatencySleepNV` / `NvAPI_D3D_Sleep`).
@@ -3418,6 +3496,138 @@ mod tests {
         assert_eq!(
             pick_surface_format(&[wgpu::TextureFormat::Rgba8UnormSrgb], "RTX, Vulkan"),
             Ok(wgpu::TextureFormat::Rgba8UnormSrgb)
+        );
+    }
+
+    #[test]
+    fn initial_surface_fallback_covers_empty_formats_and_configure_failure_without_mixing_devices()
+    {
+        use std::cell::RefCell;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum MockBackend {
+            Vulkan,
+            Dx12,
+        }
+
+        // Simulate `Shown::with_window` + deferred `App::init_device_state`: surface open, format
+        // pick, and initial `surface.configure` run inside `open_with_dx12_fallback`, and
+        // device-owned renderers are only constructed AFTER the final GPU is chosen.
+        let run_startup = |can_fallback: bool,
+                           vk_formats: &[wgpu::TextureFormat],
+                           vk_configure: SurfaceConfigure|
+         -> Result<
+            (MockBackend, MockBackend, bool, Vec<&'static str>),
+            String,
+        > {
+            let log: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+            let mut active_gpu = MockBackend::Vulkan;
+
+            let ((surface_backend, configured, replacement), fell_back) = open_with_dx12_fallback(
+                can_fallback,
+                || {
+                    log.borrow_mut().push("vk-create-surface");
+                    let _fmt = pick_surface_format(vk_formats, "Mock, Vulkan")?;
+                    log.borrow_mut().push("vk-configure");
+                    let configured = initial_configure_result(vk_configure, "Mock, Vulkan")?;
+                    Ok::<_, String>((MockBackend::Vulkan, configured, None))
+                },
+                || {
+                    log.borrow_mut().push("dx12-open-gpu");
+                    log.borrow_mut().push("dx12-create-surface");
+                    let _fmt =
+                        pick_surface_format(&[wgpu::TextureFormat::Bgra8Unorm], "Mock, Dx12")?;
+                    log.borrow_mut().push("dx12-configure");
+                    let configured =
+                        initial_configure_result(SurfaceConfigure::Configured, "Mock, Dx12")?;
+                    Ok((MockBackend::Dx12, configured, Some(MockBackend::Dx12)))
+                },
+            )?;
+            if let Some(dx_gpu) = replacement {
+                active_gpu = dx_gpu;
+            }
+            // Deferred renderer creation sees only the finalized `active_gpu`.
+            log.borrow_mut().push("build-renderers");
+            let renderer_backend = active_gpu;
+            assert_eq!(
+                surface_backend, renderer_backend,
+                "renderer must never be created on a different backend than the swapchain"
+            );
+            Ok((
+                surface_backend,
+                renderer_backend,
+                fell_back && configured,
+                log.into_inner(),
+            ))
+        };
+
+        // 1. Empty Vulkan surface formats triggers DX12 fallback before any renderer is built.
+        let (surf, rend, fell_back, events) =
+            run_startup(true, &[], SurfaceConfigure::Configured).expect("DX12 fallback");
+        assert_eq!(
+            (surf, rend, fell_back),
+            (MockBackend::Dx12, MockBackend::Dx12, true)
+        );
+        assert_eq!(
+            events,
+            vec![
+                "vk-create-surface",
+                "dx12-open-gpu",
+                "dx12-create-surface",
+                "dx12-configure",
+                "build-renderers",
+            ]
+        );
+
+        // 2. Hard initial `configure_surface` failure on Vulkan triggers DX12 fallback before any
+        //    renderer is built.
+        let (surf, rend, fell_back, events) = run_startup(
+            true,
+            &[wgpu::TextureFormat::Bgra8Unorm],
+            SurfaceConfigure::Failed("VK_ERROR_SURFACE_LOST_KHR".to_owned()),
+        )
+        .expect("DX12 fallback on configure failure");
+        assert_eq!(
+            (surf, rend, fell_back),
+            (MockBackend::Dx12, MockBackend::Dx12, true)
+        );
+        assert_eq!(
+            events,
+            vec![
+                "vk-create-surface",
+                "vk-configure",
+                "dx12-open-gpu",
+                "dx12-create-surface",
+                "dx12-configure",
+                "build-renderers",
+            ]
+        );
+
+        // 3. Transient `GpuWaitTimeout` stays on Vulkan (marks `reconfigure_needed`, no fallback).
+        let (surf, rend, fell_back, events) = run_startup(
+            true,
+            &[wgpu::TextureFormat::Bgra8Unorm],
+            SurfaceConfigure::Timeout,
+        )
+        .expect("Vulkan timeout retries later");
+        assert_eq!(
+            (surf, rend, fell_back),
+            (MockBackend::Vulkan, MockBackend::Vulkan, false)
+        );
+        assert_eq!(
+            events,
+            vec!["vk-create-surface", "vk-configure", "build-renderers"]
+        );
+
+        // 4. Explicit `WGPU_BACKEND` (`can_fallback = false`) stays strict on both failures.
+        assert!(run_startup(false, &[], SurfaceConfigure::Configured).is_err());
+        assert!(
+            run_startup(
+                false,
+                &[wgpu::TextureFormat::Bgra8Unorm],
+                SurfaceConfigure::Failed("VK_ERROR_INCOMPATIBLE_DRIVER".to_owned()),
+            )
+            .is_err()
         );
     }
 }

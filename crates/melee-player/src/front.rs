@@ -725,12 +725,55 @@ pub fn disc_speed_key(d: DiscSpeed) -> &'static str {
     }
 }
 
+/// Effective disc speed that the next Melee power-on will use: once the player explicitly selects
+/// a Disc speed in Settings (`disc_speed_edited`), their Settings choice wins; until then, an
+/// explicit launch-time `--disc-speed` CLI override (`cli_disc_speed`) takes precedence.
+pub const fn next_boot_disc_speed(
+    saved: DiscSpeed,
+    cli_disc_speed: Option<DiscSpeed>,
+    disc_speed_edited: bool,
+) -> DiscSpeed {
+    if disc_speed_edited {
+        saved
+    } else {
+        match cli_disc_speed {
+            Some(cli) => cli,
+            None => saved,
+        }
+    }
+}
+
 /// [`disc_speed_key`]'s disc speed (accepts `console` as an alias for `drive`).
 pub fn parse_disc_speed(v: &str) -> Option<DiscSpeed> {
     match v {
         "fast" => Some(DiscSpeed::Fast),
         "drive" | "console" => Some(DiscSpeed::Drive),
         _ => None,
+    }
+}
+
+/// Builds the localized Settings tooltip for NVIDIA Reflex, showing `Active ({backend})` ONLY
+/// when the driver actually accepted low-latency sleep mode (`ReflexStatus::Active`).
+pub(crate) fn reflex_help_text(status: crate::reflex::ReflexStatus, mode: ReflexMode) -> String {
+    match (status, mode) {
+        (crate::reflex::ReflexStatus::Active(kind), m) if m.enabled() => match kind.label() {
+            Some(backend) => format!(
+                "{} {}",
+                Text::ReflexHelp.get(),
+                Text::ReflexActive.with(&[("backend", &backend)])
+            ),
+            None => format!(
+                "{} {}",
+                Text::ReflexHelp.get(),
+                Text::ReflexUnavailable.get()
+            ),
+        },
+        (crate::reflex::ReflexStatus::Unavailable, _) => format!(
+            "{} {}",
+            Text::ReflexHelp.get(),
+            Text::ReflexUnavailable.get()
+        ),
+        _ => Text::ReflexHelp.get().to_owned(),
     }
 }
 
@@ -1632,6 +1675,9 @@ pub struct Panel {
     pub running_card: bool,
     /// The disc speed Melee runs now (the setting's takes effect at the next start).
     pub running_disc_speed: DiscSpeed,
+    /// Explicit `--disc-speed` CLI override from launch, active for restarts until the player
+    /// explicitly selects a Disc speed in Settings (`disc_speed_edited`).
+    pub cli_disc_speed: Option<DiscSpeed>,
     /// True once the player has explicitly edited Disc speed in this session's Settings panel,
     /// so restarting Melee applies the panel's choice instead of a launch-time `--disc-speed`.
     pub disc_speed_edited: bool,
@@ -1698,6 +1744,7 @@ impl Panel {
             running,
             running_card,
             running_disc_speed,
+            cli_disc_speed: None,
             disc_speed_edited: false,
             tab: Tab::Display,
             quick: Default::default(),
@@ -1751,13 +1798,22 @@ impl Panel {
         self.confirm.take()
     }
 
+    /// Effective disc speed that Restart Melee will boot with next, matching `power_on_args`.
+    pub const fn next_boot_disc_speed(&self) -> DiscSpeed {
+        next_boot_disc_speed(
+            self.settings.disc_speed,
+            self.cli_disc_speed,
+            self.disc_speed_edited,
+        )
+    }
+
     /// Whether any console-boot Game setting (Ruleset, Memory card, or Disc speed) differs from
     /// the currently running Melee session and requires restarting Melee to take effect.
     pub fn game_needs_restart(&self) -> bool {
         let next_card = self.settings.ruleset == Ruleset::Vanilla || self.settings.slippi_save;
         self.settings.ruleset != self.running
             || next_card != self.running_card
-            || self.settings.disc_speed != self.running_disc_speed
+            || self.next_boot_disc_speed() != self.running_disc_speed
     }
 
     /// Reads what `dir` holds, for the panel's save line.
@@ -2834,23 +2890,34 @@ impl Panel {
                         ui.end_row();
                     }
 
-                    let prev_disc = s.disc_speed;
-                    let chosen_disc = &mut s.disc_speed;
+                    let shown_disc = next_boot_disc_speed(
+                        s.disc_speed,
+                        self.cli_disc_speed,
+                        self.disc_speed_edited,
+                    );
+                    let mut chosen_disc = shown_disc;
+                    let mut picked_disc = false;
                     let disc_help = format!(
                         "{} {}",
-                        disc_speed(*chosen_disc).2.get(),
+                        disc_speed(shown_disc).2.get(),
                         Text::RulesetHelp.get()
                     );
                     label_help(ui, Text::DiscSpeed.get(), &disc_help);
                     let r = egui::ComboBox::from_id_salt("disc-speed")
-                        .selected_text(disc_speed(*chosen_disc).1.get())
+                        .selected_text(disc_speed(shown_disc).1.get())
                         .width(260.0)
                         .show_ui(ui, |ui| {
                             for (d, name, _) in DISC_SPEEDS {
-                                ui.selectable_value(chosen_disc, d, name.get());
+                                if ui
+                                    .selectable_value(&mut chosen_disc, d, name.get())
+                                    .clicked()
+                                {
+                                    picked_disc = true;
+                                }
                             }
                         });
-                    if s.disc_speed != prev_disc {
+                    if picked_disc || chosen_disc != shown_disc {
+                        s.disc_speed = chosen_disc;
                         self.disc_speed_edited = true;
                     }
                     with_help(ui, r.response, &disc_help);
@@ -3033,26 +3100,7 @@ impl Panel {
                 with_help(ui, r.response, Text::PresentHelp.get());
                 ui.end_row();
 
-                let reflex_help = match (crate::present::reflex_backend(), s.reflex) {
-                    (Some(kind), mode) if mode.enabled() => match kind.label() {
-                        Some(backend) => format!(
-                            "{} {}",
-                            Text::ReflexHelp.get(),
-                            Text::ReflexActive.with(&[("backend", &backend)])
-                        ),
-                        None => format!(
-                            "{} {}",
-                            Text::ReflexHelp.get(),
-                            Text::ReflexUnavailable.get()
-                        ),
-                    },
-                    (Some(crate::reflex::BackendKind::Unsupported), _) => format!(
-                        "{} {}",
-                        Text::ReflexHelp.get(),
-                        Text::ReflexUnavailable.get()
-                    ),
-                    _ => Text::ReflexHelp.get().to_owned(),
-                };
+                let reflex_help = reflex_help_text(crate::present::reflex_status(), s.reflex);
                 label_help(ui, Text::Reflex.get(), &reflex_help);
                 let reflex = &mut s.reflex;
                 let r = egui::ComboBox::from_id_salt("reflex")
@@ -4265,6 +4313,30 @@ mod tests {
         assert!(!panel.game_needs_restart());
 
         panel.settings.ruleset = Ruleset::Vanilla;
+        assert!(panel.game_needs_restart());
+    }
+
+    #[test]
+    fn disc_speed_restart_notice_tracks_effective_next_boot_speed_with_cli_override() {
+        let mut panel = Panel::new(
+            Settings {
+                disc_speed: DiscSpeed::Drive,
+                ..Settings::default()
+            },
+            String::new(),
+        );
+        panel.cli_disc_speed = Some(DiscSpeed::FastFlat);
+        panel.running_disc_speed = DiscSpeed::FastFlat;
+
+        // Before editing in Settings, Restart Melee still boots `FastFlat` (CLI override),
+        // so saved `Drive` must NOT trigger a misleading restart notice.
+        assert_eq!(panel.next_boot_disc_speed(), DiscSpeed::FastFlat);
+        assert!(!panel.game_needs_restart());
+
+        // Explicitly picking `Drive` (even though it was already saved) sets `disc_speed_edited`,
+        // flips effective next-boot speed to `Drive`, and shows the restart notice.
+        panel.disc_speed_edited = true;
+        assert_eq!(panel.next_boot_disc_speed(), DiscSpeed::Drive);
         assert!(panel.game_needs_restart());
     }
 

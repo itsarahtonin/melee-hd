@@ -88,6 +88,32 @@ fn font_wakeup_deadline(
     earliest
 }
 
+/// Synchronizes lazy CJK font definitions after an egui frame without losing a background font
+/// load that completes right between `fonts::sync` and `fonts::loading`.
+///
+/// Because `fonts::State::finish_async` bumps `changes` (Release) before clearing `loading_mask`
+/// (Release), sampling `loading()` before `sync()` and re-syncing once if `loading()` clears
+/// right after an unchanged sync guarantees that any finished load either sets `changed = true`
+/// immediately or reports `still_loading = true` so a bounded repaint wakeup is scheduled.
+fn sync_fonts_after_frame(
+    mut sync: impl FnMut() -> bool,
+    mut loading: impl FnMut() -> bool,
+) -> (bool, bool) {
+    let was_loading = loading();
+    let mut changed = sync();
+    let still_loading = if !changed && was_loading {
+        if loading() {
+            true
+        } else {
+            changed = sync();
+            false
+        }
+    } else {
+        loading()
+    };
+    (changed, still_loading)
+}
+
 /// Combines egui's `repaint_delay` with any pending lazy-font wakeup deadline into
 /// `(request_immediate_redraw, next_repaint_at)`.
 fn next_repaint_at(
@@ -303,12 +329,16 @@ impl Painter {
                 let keep_mask = active.map_or(0u8, crate::fonts::Script::bit) | held_mask;
                 crate::fonts::retain_mask(keep_mask);
             }
-            if crate::fonts::sync(&self.ctx, &mut self.fonts) {
+            let (changed, still_loading) = sync_fonts_after_frame(
+                || crate::fonts::sync(&self.ctx, &mut self.fonts),
+                crate::fonts::loading,
+            );
+            if changed {
                 self.fonts_dirty = true;
             }
             self.font_wakeup_at = font_wakeup_deadline(
                 now,
-                crate::fonts::loading(),
+                still_loading,
                 active,
                 text_mask,
                 &self.text_font_hold,
@@ -339,10 +369,14 @@ impl Painter {
             if text_mask != 0 {
                 crate::fonts::want_async_mask(text_mask);
             }
-            if crate::fonts::sync(&self.ctx, &mut self.fonts) {
+            let (changed, still_loading) = sync_fonts_after_frame(
+                || crate::fonts::sync(&self.ctx, &mut self.fonts),
+                crate::fonts::loading,
+            );
+            if changed {
                 self.fonts_dirty = true;
             }
-            self.font_wakeup_at = crate::fonts::loading().then(|| Instant::now() + FONT_LOAD_POLL);
+            self.font_wakeup_at = still_loading.then(|| Instant::now() + FONT_LOAD_POLL);
         } else {
             self.font_wakeup_at = None;
         }
@@ -360,8 +394,8 @@ impl Painter {
     ) -> wgpu::SubmissionIndex {
         let (device, queue) = (&gpu.device, &gpu.queue);
         // Fonts wanted since (a language chosen, the Language list opened) from the next frame.
-        if self.system_fonts {
-            crate::fonts::sync(&self.ctx, &mut self.fonts);
+        if self.system_fonts && crate::fonts::sync(&self.ctx, &mut self.fonts) {
+            self.fonts_dirty = true;
         }
         let jobs = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         let mut deltas = std::mem::take(&mut self.pending_deltas);
@@ -620,6 +654,13 @@ impl Window {
         let mut out = self.painter.run_wait(input);
         let platform = std::mem::take(&mut out.platform_output);
         self.state.handle_platform_output(&shown.window, platform);
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map_or(Duration::MAX, |v| v.repaint_delay);
+        let (immediate, repaint_at) =
+            next_repaint_at(Instant::now(), delay, self.painter.font_wakeup_at);
+        self.repaint_at = repaint_at;
         let painter = &mut self.painter;
         painter.clear = true;
         let mut out = Some(out);
@@ -632,6 +673,9 @@ impl Window {
             painter.defer_deltas(out.textures_delta);
         }
         painter.clear = false;
+        if immediate || std::mem::take(&mut self.painter.fonts_dirty) {
+            shown.window.request_redraw();
+        }
     }
 
     /// Discards any queued controller navigation keys when closing the panel.
@@ -722,6 +766,9 @@ impl Window {
         }
         if let Some(unpainted) = pending {
             painter.defer_deltas(unpainted.textures_delta);
+        }
+        if std::mem::take(&mut self.painter.fonts_dirty) {
+            shown.window.request_redraw();
         }
         action
     }
@@ -1240,6 +1287,47 @@ mod tests {
         assert!(!h.panel.settings.fast_renderer);
     }
 
+    #[test]
+    fn disc_speed_combo_with_cli_override_marks_saved_option_click_as_edit() {
+        use melee_sim::audio::clock::DiscSpeed;
+
+        let mut h = Harness::new(Tab::AudioGame);
+        h.panel.settings.disc_speed = DiscSpeed::Drive;
+        h.panel.cli_disc_speed = Some(DiscSpeed::FastFlat);
+        h.panel.running_disc_speed = DiscSpeed::FastFlat;
+        h.panel.disc_speed_edited = false;
+        h.frame();
+
+        // Effective next-boot speed is `FastFlat` (matching running), so no misleading restart
+        // notice appears before editing and saved `Drive` stays untouched.
+        assert!(!h.panel.game_needs_restart());
+        assert_eq!(h.panel.next_boot_disc_speed(), DiscSpeed::FastFlat);
+        assert_eq!(h.panel.settings.disc_speed, DiscSpeed::Drive);
+
+        // Open the Disc speed ComboBox (displaying effective `FastFlat` as `Fast`) and explicitly
+        // select the already-saved `Drive` option: must mark `disc_speed_edited = true` and show
+        // the restart notice.
+        h.press(&[Nav::Down]);
+        h.down_to(
+            accesskit::Role::ComboBox,
+            crate::text::Text::DiscSpeedFast.get(),
+        );
+        h.press(&[Nav::Activate]);
+        assert!(egui::Popup::is_any_open(&h.ctx));
+        h.down_to(
+            accesskit::Role::Button,
+            crate::text::Text::DiscSpeedConsole.get(),
+        );
+        h.press(&[Nav::Activate]);
+        assert!(
+            h.panel.disc_speed_edited,
+            "clicking the already-saved Drive option under a CLI override must mark edited"
+        );
+        assert_eq!(h.panel.settings.disc_speed, DiscSpeed::Drive);
+        assert_eq!(h.panel.next_boot_disc_speed(), DiscSpeed::Drive);
+        assert!(h.panel.game_needs_restart());
+    }
+
     /// Left and right step a slider, and its number's box, which keeps the focus while up and
     /// down still leave it.
     #[test]
@@ -1362,5 +1450,86 @@ mod tests {
             next_repaint_at(now, Duration::ZERO, loading_wakeup),
             (true, loading_wakeup)
         );
+    }
+
+    #[test]
+    fn cjk_font_completion_race_between_sync_and_loading_never_drops_wakeup() {
+        use std::cell::Cell;
+
+        // Interleaving 1 (the exact race): font load is in flight during the initial `loading()`
+        // and first `sync()`, then finishes right between the first `sync()` and the second
+        // `loading()` check (`finish_async` bumps revision before clearing `loading`).
+        // `sync_fonts_after_frame` MUST catch the newly available revision immediately via the
+        // follow-up `sync()` so an idle paused panel never stays on missing glyphs.
+        let rev = Cell::new(1u32);
+        let seen = Cell::new(1u32);
+        let in_flight = Cell::new(true);
+        let sync_calls = Cell::new(0u32);
+        let (changed, still_loading) = sync_fonts_after_frame(
+            || {
+                let n = sync_calls.get() + 1;
+                sync_calls.set(n);
+                let cur = rev.get();
+                let updated = seen.get() != cur;
+                seen.set(cur);
+                if n == 1 {
+                    // Simulate background font worker completing right after the first `sync()`
+                    // observed the old revision: bumps revision, then clears `loading`.
+                    rev.set(2);
+                    in_flight.set(false);
+                }
+                updated
+            },
+            || in_flight.get(),
+        );
+        assert!(
+            changed,
+            "completed font revision must be applied immediately"
+        );
+        assert!(!still_loading);
+        assert_eq!(seen.get(), 2);
+        assert_eq!(sync_calls.get(), 2);
+
+        // Interleaving 2: worker completes BEFORE `sync_fonts_after_frame` starts (loading is
+        // already false, revision already bumped). First `sync()` catches it immediately.
+        let rev = Cell::new(2u32);
+        let seen = Cell::new(1u32);
+        let (changed, still_loading) = sync_fonts_after_frame(
+            || {
+                let cur = rev.get();
+                let updated = seen.get() != cur;
+                seen.set(cur);
+                updated
+            },
+            || false,
+        );
+        assert!(changed);
+        assert!(!still_loading);
+        assert_eq!(seen.get(), 2);
+
+        // Interleaving 3: worker is still loading after the check -> `still_loading` stays true so
+        // `font_wakeup_deadline` schedules the bounded 50 ms poll.
+        let (changed, still_loading) = sync_fonts_after_frame(|| false, || true);
+        assert!(!changed);
+        assert!(still_loading);
+
+        // Interleaving 4: worker finished with no system font found on disk (revision unchanged,
+        // loading cleared) -> cleanly stops polling without spurious redraws.
+        let in_flight = Cell::new(true);
+        let sync_calls = Cell::new(0u32);
+        let (changed, still_loading) = sync_fonts_after_frame(
+            || {
+                let n = sync_calls.get() + 1;
+                sync_calls.set(n);
+                if n == 1 {
+                    in_flight.set(false);
+                }
+                false
+            },
+            || in_flight.get(),
+        );
+        assert!(!changed);
+        assert!(!still_loading);
+        assert_eq!(sync_calls.get(), 2);
     }
 }

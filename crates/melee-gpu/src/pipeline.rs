@@ -710,6 +710,18 @@ struct PipelineCacheInner<C> {
     policy: CachePolicy<C>,
 }
 
+/// Scoped lease on a [`SharedPipelineCache`], keeping the underlying `wgpu::PipelineCache`
+/// resident and preventing idle or shutdown release until all pipeline compilations using it
+/// complete and this guard is dropped.
+pub struct PipelineCacheLease(CacheLease<wgpu::PipelineCache>);
+
+impl PipelineCacheLease {
+    /// Borrows the underlying `wgpu::PipelineCache` while this lease is held.
+    pub fn as_ref(&self) -> Option<&wgpu::PipelineCache> {
+        self.0.as_ref()
+    }
+}
+
 /// Active lease on a [`SharedPipelineCache`], preventing idle release while a pipeline is being
 /// created.
 pub(crate) struct CacheLease<C = wgpu::PipelineCache> {
@@ -1009,8 +1021,22 @@ impl<C: CacheBlob> PipelineCacheInner<C> {
             }
             let (old, retry) = {
                 let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if s.lease_gen != snap_gen && attempt < 2 {
-                    (None, true)
+                if s.active_leases > 0 {
+                    // A compile lease is still active: keep the cache resident, dirty, and
+                    // pending release so newly compiled entries are never discarded mid-compile.
+                    s.dirty = true;
+                    s.release_pending = true;
+                    (None, false)
+                } else if s.lease_gen != snap_gen {
+                    if attempt < 2 {
+                        (None, true)
+                    } else {
+                        // Leases kept advancing through the final retry: retain the cache dirty
+                        // and pending release rather than dropping newly compiled entries.
+                        s.dirty = true;
+                        s.release_pending = true;
+                        (None, false)
+                    }
                 } else {
                     s.dirty = false;
                     s.release_pending = false;
@@ -1021,9 +1047,11 @@ impl<C: CacheBlob> PipelineCacheInner<C> {
             if retry {
                 continue;
             }
-            drop(old);
-            drop(_io);
-            tev::trim_heap();
+            if let Some(old) = old {
+                drop(old);
+                drop(_io);
+                tev::trim_heap();
+            }
             return;
         }
     }
@@ -1074,23 +1102,17 @@ impl SharedPipelineCache {
         self.0.preload();
     }
 
-    /// Acquires a temporary clone of the driver pipeline cache (loading lazily if managed).
-    /// Callers should drop the returned handle promptly after creating their pipeline(s) so
-    /// [`Self::release_if_idle`] can free the underlying `VkPipelineCache`.
-    pub fn acquire(&self) -> Option<wgpu::PipelineCache> {
-        let lease = self.lease();
-        lease.cache.clone()
-    }
-
-    /// Acquires an active lease for compiling pipelines, loading lazily in managed mode.
-    pub(crate) fn lease(&self) -> CacheLease {
-        self.0.lease()
+    /// Acquires a scoped active lease for compiling pipelines (loading lazily in managed mode).
+    /// Keep the returned [`PipelineCacheLease`] alive across pipeline creation so
+    /// [`Self::release_if_idle`] and [`Self::flush_and_release`] never drop the cache mid-compile.
+    pub fn lease(&self) -> PipelineCacheLease {
+        PipelineCacheLease(self.0.lease())
     }
 
     /// Non-blocking lease for the render thread: reuses an already-loaded cache if present without
     /// ever touching disk or blocking behind a background load/save.
-    pub(crate) fn lease_loaded(&self) -> CacheLease {
-        self.0.lease_loaded()
+    pub(crate) fn lease_loaded(&self) -> PipelineCacheLease {
+        PipelineCacheLease(self.0.lease_loaded())
     }
 
     /// Serialized bytes of the currently resident cache, if any.
@@ -1170,13 +1192,13 @@ impl Renderer {
             .unwrap_or_else(|| SharedPipelineCache::from_static(self.cache.clone()))
     }
 
-    pub(crate) fn pipeline_cache_lease_loaded(&self) -> CacheLease {
+    pub(crate) fn pipeline_cache_lease_loaded(&self) -> PipelineCacheLease {
         match &self.managed_cache {
             Some(c) => c.lease_loaded(),
-            None => CacheLease {
+            None => PipelineCacheLease(CacheLease {
                 inner: None,
                 cache: self.cache.clone(),
-            },
+            }),
         }
     }
 
@@ -1621,5 +1643,110 @@ mod tests {
         let blobs = saved_blobs.lock().unwrap();
         assert_eq!(blobs[0], b"v1");
         assert_eq!(blobs[1], b"v2-compiled-mid-save");
+    }
+
+    #[test]
+    fn held_lease_blocks_idle_release_and_flush_never_drops_active_or_advancing_cache() {
+        use std::sync::OnceLock;
+        use std::sync::atomic::AtomicUsize;
+
+        // Part A: a held `lease()` prevents `release_if_idle()` from dropping the cache until
+        // the lease drops, and `flush_and_release()` also refuses to drop while a lease is held.
+        let saved: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let saved_cb = Arc::clone(&saved);
+        let cache = PipelineCacheInner::managed(
+            true,
+            |data| {
+                Some(FakeCache(Arc::new(Mutex::new(
+                    data.unwrap_or(b"init").to_vec(),
+                ))))
+            },
+            || Some(b"init".to_vec()),
+            move |bytes| {
+                saved_cb.lock().unwrap().push(bytes.to_vec());
+            },
+        );
+        {
+            let lease = cache.lease();
+            assert!(lease.as_ref().is_some());
+            assert!(
+                !cache.release_if_idle(),
+                "held lease must block release_if_idle"
+            );
+            assert!(cache.is_loaded());
+
+            // Simulate blit/post compile finishing after an intervening flush attempt.
+            cache.flush_and_release();
+            assert!(
+                cache.is_loaded(),
+                "flush_and_release must not drop the cache while a lease is active"
+            );
+            {
+                let s = cache.state.lock().unwrap();
+                assert!(s.dirty);
+                assert!(s.release_pending);
+            }
+            *lease.as_ref().unwrap().0.lock().unwrap() = b"with-blit-pipeline".to_vec();
+        }
+        // Once the lease drops, `release_if_pending` saves the updated blob and drops the cache.
+        assert!(cache.release_if_pending());
+        assert!(!cache.is_loaded());
+        assert_eq!(
+            saved.lock().unwrap().last().map(Vec::as_slice),
+            Some(&b"with-blit-pipeline"[..])
+        );
+
+        // Part B: if `lease_gen` keeps advancing through all 3 retry attempts inside
+        // `flush_and_release`, the cache must remain resident and dirty rather than discarding
+        // newly compiled pipeline data.
+        let saved2: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let save_calls = Arc::new(AtomicUsize::new(0));
+        let self_ref: Arc<OnceLock<Arc<PipelineCacheInner<FakeCache>>>> = Arc::new(OnceLock::new());
+        let saved2_cb = Arc::clone(&saved2);
+        let save_calls_cb = Arc::clone(&save_calls);
+        let self_ref_cb = Arc::clone(&self_ref);
+        let cache2 = PipelineCacheInner::managed(
+            true,
+            |data| {
+                Some(FakeCache(Arc::new(Mutex::new(
+                    data.unwrap_or(b"r0").to_vec(),
+                ))))
+            },
+            || Some(b"r0".to_vec()),
+            move |bytes| {
+                let n = save_calls_cb.fetch_add(1, Ordering::SeqCst);
+                saved2_cb.lock().unwrap().push(bytes.to_vec());
+                if n < 3 {
+                    // Advance `lease_gen` on every one of the 3 flush attempts.
+                    let inner = self_ref_cb.get().expect("cache handle");
+                    let l = inner.lease_loaded();
+                    *l.as_ref().unwrap().0.lock().unwrap() = format!("r{}", n + 1).into_bytes();
+                }
+            },
+        );
+        self_ref.set(Arc::clone(&cache2)).ok().expect("set handle");
+        {
+            let _initial = cache2.lease();
+        }
+
+        cache2.flush_and_release();
+        assert_eq!(save_calls.load(Ordering::SeqCst), 3);
+        assert!(
+            cache2.is_loaded(),
+            "flush_and_release must retain the cache when lease_gen advanced on the final retry"
+        );
+        {
+            let s = cache2.state.lock().unwrap();
+            assert!(s.dirty);
+            assert!(s.release_pending);
+        }
+
+        // Once leases quiesce, a subsequent flush saves the final `r3` blob and releases cleanly.
+        cache2.flush_and_release();
+        assert!(!cache2.is_loaded());
+        assert_eq!(
+            saved2.lock().unwrap().last().map(Vec::as_slice),
+            Some(&b"r3"[..])
+        );
     }
 }

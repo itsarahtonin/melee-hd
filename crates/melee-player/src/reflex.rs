@@ -94,31 +94,52 @@ pub enum BackendKind {
 }
 
 impl BackendKind {
-    /// Stable wire code for atomic status publishing (`present::reflex_backend`).
-    pub const fn code(self) -> u8 {
-        match self {
-            BackendKind::Unsupported => 1,
-            BackendKind::VulkanLowLatency2 => 2,
-            BackendKind::Dx12NvApi => 3,
-        }
-    }
-
-    /// Decodes a wire code from [`BackendKind::code`]; `0` means no window has initialized yet.
-    pub const fn from_code(code: u8) -> Option<BackendKind> {
-        match code {
-            1 => Some(BackendKind::Unsupported),
-            2 => Some(BackendKind::VulkanLowLatency2),
-            3 => Some(BackendKind::Dx12NvApi),
-            _ => None,
-        }
-    }
-
     /// Backend name shown inside `Text::ReflexActive` (`Active ({backend}).`).
     pub const fn label(self) -> Option<&'static str> {
         match self {
             BackendKind::VulkanLowLatency2 => Some("Vulkan"),
             BackendKind::Dx12NvApi => Some("DirectX 12"),
             BackendKind::Unsupported => None,
+        }
+    }
+}
+
+/// Verified NVIDIA Reflex runtime status published atomically for the Settings tooltip
+/// (`present::reflex_status`). Reports [`ReflexStatus::Active`] ONLY after the driver accepts
+/// enabling low-latency sleep mode (`set_sleep_mode` returns success).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReflexStatus {
+    /// No window has initialized yet.
+    Uninitialized,
+    /// Reflex is unsupported on this GPU/backend, or the driver rejected enabling sleep mode.
+    Unavailable,
+    /// Supported NVIDIA GPU/backend, currently off (driver init deferred or cleanly disabled).
+    Ready,
+    /// Reflex sleep mode was accepted by the driver on this backend.
+    Active(BackendKind),
+}
+
+impl ReflexStatus {
+    /// Stable wire code for atomic status publishing (`present::reflex_status`).
+    pub const fn code(self) -> u8 {
+        match self {
+            ReflexStatus::Uninitialized => 0,
+            ReflexStatus::Unavailable => 1,
+            ReflexStatus::Ready => 2,
+            ReflexStatus::Active(BackendKind::VulkanLowLatency2) => 3,
+            ReflexStatus::Active(BackendKind::Dx12NvApi) => 4,
+            ReflexStatus::Active(BackendKind::Unsupported) => 1,
+        }
+    }
+
+    /// Decodes a wire code from [`ReflexStatus::code`].
+    pub const fn from_code(code: u8) -> ReflexStatus {
+        match code {
+            1 => ReflexStatus::Unavailable,
+            2 => ReflexStatus::Ready,
+            3 => ReflexStatus::Active(BackendKind::VulkanLowLatency2),
+            4 => ReflexStatus::Active(BackendKind::Dx12NvApi),
+            _ => ReflexStatus::Uninitialized,
         }
     }
 }
@@ -559,9 +580,54 @@ mod dx12_nvapi {
     }
 }
 
+#[cfg(test)]
+struct MockBackend {
+    accept_sleep_mode: bool,
+    configured_mode: Option<ReflexMode>,
+    sleep_calls: usize,
+}
+
+#[cfg(test)]
+impl MockBackend {
+    fn configure(&mut self, mode: ReflexMode, _force: bool, _minimum_interval_us: u32) -> bool {
+        if !mode.enabled() {
+            self.configured_mode = Some(mode);
+            return true;
+        }
+        if self.accept_sleep_mode {
+            self.configured_mode = Some(mode);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sleep(&mut self, mode: ReflexMode) -> bool {
+        if !mode.enabled() || self.configured_mode != Some(mode) {
+            return false;
+        }
+        self.sleep_calls += 1;
+        true
+    }
+}
+
 enum Backend {
+    /// Windows DX12 NVIDIA device whose `nvapi64.dll` load and `NvAPI_Initialize` are deferred
+    /// until `ReflexMode` is first enabled (`On` or `Boost`).
+    #[cfg(windows)]
+    PendingDx12(wgpu::Device),
     #[cfg(windows)]
     Dx12(dx12_nvapi::Dx12NvApi),
+    #[cfg(test)]
+    PendingMock {
+        kind: BackendKind,
+        init: Option<Box<dyn FnOnce() -> Option<MockBackend>>>,
+    },
+    #[cfg(test)]
+    Mock {
+        kind: BackendKind,
+        mock: MockBackend,
+    },
     Unsupported,
 }
 
@@ -569,15 +635,19 @@ enum Backend {
 pub struct Reflex {
     backend: Backend,
     mode: ReflexMode,
+    /// True only when the backend accepted the currently requested enabled mode (`On` or `Boost`).
+    configured_active: bool,
     next_frame_id: u64,
 }
 
 impl Reflex {
-    /// Initializes Reflex for `adapter` / `device`, applying `initial_mode` when supported.
+    /// Creates a Reflex controller for `adapter` / `device`.
     ///
-    /// Gracefully returns a zero-cost no-op controller on Vulkan (disabled for v0.4.0 pending
-    /// upstream `wgpu-hal` swapchain latency opt-in and present IDs), non-NVIDIA GPUs, macOS,
-    /// OpenGL, missing `nvapi64.dll`, or unsupported drivers.
+    /// When `initial_mode` is [`ReflexMode::Off`], `nvapi64.dll` loading and `NvAPI_Initialize`
+    /// are deferred until the first time Reflex is switched to `On` or `Boost`. Gracefully
+    /// returns a zero-cost no-op controller on Vulkan (disabled for v0.4.0 pending upstream
+    /// `wgpu-hal` swapchain latency opt-in and present IDs), non-NVIDIA GPUs, macOS, OpenGL,
+    /// missing `nvapi64.dll`, or unsupported drivers.
     pub fn new(
         adapter: &wgpu::Adapter,
         device: &wgpu::Device,
@@ -586,13 +656,14 @@ impl Reflex {
         initial_mode: ReflexMode,
     ) -> Reflex {
         let info = adapter.get_info();
-        let backend = Self::open_backend(&info, device, vulkan_low_latency2_enabled);
+        let backend = Self::prepare_backend(&info, device, vulkan_low_latency2_enabled);
         let mut reflex = Reflex {
             backend,
             mode: initial_mode,
+            configured_active: false,
             next_frame_id: 0,
         };
-        if reflex.supported() {
+        if initial_mode.enabled() {
             reflex.configure(initial_mode, surface, true);
         }
         reflex
@@ -604,12 +675,34 @@ impl Reflex {
         Reflex {
             backend: Backend::Unsupported,
             mode: initial_mode,
+            configured_active: false,
             next_frame_id: 0,
         }
     }
 
+    #[cfg(test)]
+    fn with_lazy_mock(
+        kind: BackendKind,
+        init: impl FnOnce() -> Option<MockBackend> + 'static,
+        initial_mode: ReflexMode,
+    ) -> Reflex {
+        let mut reflex = Reflex {
+            backend: Backend::PendingMock {
+                kind,
+                init: Some(Box::new(init)),
+            },
+            mode: initial_mode,
+            configured_active: false,
+            next_frame_id: 0,
+        };
+        if initial_mode.enabled() {
+            reflex.configure(initial_mode, None, true);
+        }
+        reflex
+    }
+
     #[allow(unused_variables)]
-    fn open_backend(
+    fn prepare_backend(
         info: &wgpu::AdapterInfo,
         device: &wgpu::Device,
         vulkan_low_latency2_enabled: bool,
@@ -617,26 +710,76 @@ impl Reflex {
         // Vulkan `VK_NV_low_latency2` is disabled for v0.4.0 because `wgpu-hal` neither chains
         // `VkSwapchainLatencyCreateInfoNV` at swapchain creation nor passes `VkPresentIdKHR`.
         #[cfg(windows)]
-        if info.backend == wgpu::Backend::Dx12
-            && info.vendor == NVIDIA_VENDOR_ID
-            && let Some(dx) = dx12_nvapi::Dx12NvApi::new(device)
-        {
-            return Backend::Dx12(dx);
+        if info.backend == wgpu::Backend::Dx12 && info.vendor == NVIDIA_VENDOR_ID {
+            // Verify `device` is actually a DX12 HAL device without touching `nvapi64.dll`.
+            // SAFETY: read-only check that `device` wraps a DX12 HAL device.
+            let is_dx12 = unsafe { device.as_hal::<wgpu::hal::api::Dx12>().is_some() };
+            if is_dx12 {
+                return Backend::PendingDx12(device.clone());
+            }
         }
 
         Backend::Unsupported
     }
 
-    /// Which Reflex backend is active on this window.
+    /// Completes deferred NVAPI initialization on first enable (`On` or `Boost`).
+    fn ensure_initialized(&mut self) {
+        match std::mem::replace(&mut self.backend, Backend::Unsupported) {
+            #[cfg(windows)]
+            Backend::PendingDx12(device) => {
+                self.backend = match dx12_nvapi::Dx12NvApi::new(&device) {
+                    Some(dx) => Backend::Dx12(dx),
+                    None => Backend::Unsupported,
+                };
+            }
+            #[cfg(test)]
+            Backend::PendingMock { kind, mut init } => {
+                self.backend = match init.take().and_then(|f| f()) {
+                    Some(mock) => Backend::Mock { kind, mock },
+                    None => Backend::Unsupported,
+                };
+            }
+            other => {
+                self.backend = other;
+            }
+        }
+    }
+
+    /// Which Reflex backend this window supports (or [`BackendKind::Unsupported`]).
     pub fn backend(&self) -> BackendKind {
         match &self.backend {
             #[cfg(windows)]
-            Backend::Dx12(_) => BackendKind::Dx12NvApi,
+            Backend::PendingDx12(_) | Backend::Dx12(_) => BackendKind::Dx12NvApi,
+            #[cfg(test)]
+            Backend::PendingMock { kind, .. } | Backend::Mock { kind, .. } => *kind,
             Backend::Unsupported => BackendKind::Unsupported,
         }
     }
 
+    /// Verified status for Settings and diagnostics: reports [`ReflexStatus::Active`] ONLY after
+    /// the driver accepts enabling sleep mode (`set_sleep_mode` returned success).
+    pub fn status(&self) -> ReflexStatus {
+        if matches!(self.backend, Backend::Unsupported) {
+            return ReflexStatus::Unavailable;
+        }
+        if !self.mode.enabled() {
+            return ReflexStatus::Ready;
+        }
+        if self.configured_active {
+            ReflexStatus::Active(self.backend())
+        } else {
+            ReflexStatus::Unavailable
+        }
+    }
+
+    /// Whether Reflex sleep mode is currently active (requested enabled AND accepted by driver).
+    #[cfg(test)]
+    pub fn active(&self) -> bool {
+        self.mode.enabled() && self.configured_active
+    }
+
     /// Whether Reflex is backed by a supported NVIDIA driver on this window.
+    #[cfg(test)]
     pub fn supported(&self) -> bool {
         !matches!(self.backend, Backend::Unsupported)
     }
@@ -667,23 +810,56 @@ impl Reflex {
         minimum_interval_us: u32,
     ) -> bool {
         self.mode = mode;
-        match &mut self.backend {
+        if !mode.enabled() {
+            self.configured_active = false;
+            return match &mut self.backend {
+                #[cfg(windows)]
+                Backend::PendingDx12(_) => false,
+                #[cfg(windows)]
+                Backend::Dx12(dx) => dx.configure(mode, swapchain_changed, minimum_interval_us),
+                #[cfg(test)]
+                Backend::PendingMock { .. } => false,
+                #[cfg(test)]
+                Backend::Mock { mock, .. } => {
+                    mock.configure(mode, swapchain_changed, minimum_interval_us)
+                }
+                Backend::Unsupported => false,
+            };
+        }
+        self.ensure_initialized();
+        let ok = match &mut self.backend {
             #[cfg(windows)]
             Backend::Dx12(dx) => dx.configure(mode, swapchain_changed, minimum_interval_us),
+            #[cfg(test)]
+            Backend::Mock { mock, .. } => {
+                mock.configure(mode, swapchain_changed, minimum_interval_us)
+            }
+            #[cfg(windows)]
+            Backend::PendingDx12(_) => false,
+            #[cfg(test)]
+            Backend::PendingMock { .. } => false,
             Backend::Unsupported => false,
-        }
+        };
+        self.configured_active = ok;
+        ok
     }
 
-    /// Calls `NvAPI_D3D_Sleep` right before tick/input sampling. No-op when `mode == Off` or
-    /// unsupported.
+    /// Calls `NvAPI_D3D_Sleep` right before tick/input sampling. No-op when `mode == Off`,
+    /// unsupported, or not successfully configured.
     #[allow(unused_variables)]
     pub fn sleep(&mut self, surface: Option<&wgpu::Surface<'static>>) -> bool {
-        if !self.mode.enabled() {
+        if !self.mode.enabled() || !self.configured_active {
             return false;
         }
         match &mut self.backend {
             #[cfg(windows)]
             Backend::Dx12(dx) => dx.sleep(self.mode),
+            #[cfg(test)]
+            Backend::Mock { mock, .. } => mock.sleep(self.mode),
+            #[cfg(windows)]
+            Backend::PendingDx12(_) => false,
+            #[cfg(test)]
+            Backend::PendingMock { .. } => false,
             Backend::Unsupported => false,
         }
     }
@@ -695,15 +871,21 @@ impl Reflex {
     }
 
     /// Emits a Reflex latency marker for `frame_id`. No-op when `mode == Off`, `frame_id == 0`,
-    /// or unsupported.
+    /// unsupported, or not successfully configured.
     #[allow(unused_variables)]
     pub fn marker(&self, surface: Option<&wgpu::Surface<'static>>, frame_id: u64, marker: Marker) {
-        if !self.mode.enabled() || frame_id == 0 {
+        if !self.mode.enabled() || !self.configured_active || frame_id == 0 {
             return;
         }
         match &self.backend {
             #[cfg(windows)]
             Backend::Dx12(dx) => dx.marker(self.mode, frame_id, marker),
+            #[cfg(test)]
+            Backend::Mock { .. } => {}
+            #[cfg(windows)]
+            Backend::PendingDx12(_) => {}
+            #[cfg(test)]
+            Backend::PendingMock { .. } => {}
             Backend::Unsupported => {}
         }
     }
@@ -855,18 +1037,130 @@ mod tests {
     }
 
     #[test]
-    fn backend_kind_round_trip() {
-        assert_eq!(BackendKind::from_code(0), None);
-        for kind in [
-            BackendKind::Unsupported,
-            BackendKind::VulkanLowLatency2,
-            BackendKind::Dx12NvApi,
+    fn reflex_status_and_backend_labels_round_trip() {
+        for status in [
+            ReflexStatus::Uninitialized,
+            ReflexStatus::Unavailable,
+            ReflexStatus::Ready,
+            ReflexStatus::Active(BackendKind::VulkanLowLatency2),
+            ReflexStatus::Active(BackendKind::Dx12NvApi),
         ] {
-            assert_eq!(BackendKind::from_code(kind.code()), Some(kind));
+            assert_eq!(ReflexStatus::from_code(status.code()), status);
         }
+        assert_eq!(
+            ReflexStatus::from_code(ReflexStatus::Active(BackendKind::Unsupported).code()),
+            ReflexStatus::Unavailable
+        );
         assert_eq!(BackendKind::VulkanLowLatency2.label(), Some("Vulkan"));
         assert_eq!(BackendKind::Dx12NvApi.label(), Some("DirectX 12"));
         assert_eq!(BackendKind::Unsupported.label(), None);
+    }
+
+    #[test]
+    fn deferred_init_skips_backend_until_first_enable() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let init_cb = Arc::clone(&init_calls);
+        let mut reflex = Reflex::with_lazy_mock(
+            BackendKind::Dx12NvApi,
+            move || {
+                init_cb.fetch_add(1, Ordering::SeqCst);
+                Some(MockBackend {
+                    accept_sleep_mode: true,
+                    configured_mode: None,
+                    sleep_calls: 0,
+                })
+            },
+            ReflexMode::Off,
+        );
+
+        // Starting Off must NEVER initialize the NVAPI backend.
+        assert_eq!(init_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(reflex.status(), ReflexStatus::Ready);
+        assert!(!reflex.active());
+        assert!(!reflex.sleep(None));
+
+        // Reconfiguring Off (e.g. swapchain resize while Off) still must not initialize NVAPI.
+        reflex.configure(ReflexMode::Off, None, true);
+        assert_eq!(init_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(reflex.status(), ReflexStatus::Ready);
+
+        // Switching to On initializes the backend once and transitions to Active.
+        reflex.configure(ReflexMode::On, None, false);
+        assert_eq!(init_calls.load(Ordering::SeqCst), 1);
+        assert!(reflex.active());
+        assert_eq!(
+            reflex.status(),
+            ReflexStatus::Active(BackendKind::Dx12NvApi)
+        );
+        assert!(reflex.sleep(None));
+
+        // Switching to Boost reuses the initialized backend without re-initializing.
+        reflex.configure(ReflexMode::Boost, None, false);
+        assert_eq!(init_calls.load(Ordering::SeqCst), 1);
+        assert!(reflex.active());
+        assert_eq!(
+            reflex.status(),
+            ReflexStatus::Active(BackendKind::Dx12NvApi)
+        );
+
+        // Switching back to Off disables active status cleanly.
+        reflex.configure(ReflexMode::Off, None, false);
+        assert!(!reflex.active());
+        assert_eq!(reflex.status(), ReflexStatus::Ready);
+        assert!(!reflex.sleep(None));
+    }
+
+    #[test]
+    fn rejected_set_sleep_mode_and_failed_init_report_inactive_not_active() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Case 1: driver loads NVAPI, but `NvAPI_D3D_SetSleepMode` rejects enabling sleep mode.
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let init_cb = Arc::clone(&init_calls);
+        let mut reflex = Reflex::with_lazy_mock(
+            BackendKind::Dx12NvApi,
+            move || {
+                init_cb.fetch_add(1, Ordering::SeqCst);
+                Some(MockBackend {
+                    accept_sleep_mode: false,
+                    configured_mode: None,
+                    sleep_calls: 0,
+                })
+            },
+            ReflexMode::Off,
+        );
+        assert_eq!(init_calls.load(Ordering::SeqCst), 0);
+
+        reflex.configure(ReflexMode::On, None, false);
+        assert_eq!(init_calls.load(Ordering::SeqCst), 1);
+        assert!(!reflex.active());
+        assert_eq!(
+            reflex.status(),
+            ReflexStatus::Unavailable,
+            "rejected set_sleep_mode must report Unavailable, not Active"
+        );
+        assert!(!reflex.sleep(None));
+        let help = crate::front::reflex_help_text(reflex.status(), ReflexMode::On);
+        assert!(
+            help.contains(Text::ReflexUnavailable.get()),
+            "Settings tooltip must show unavailable on rejected set_sleep_mode: {help}"
+        );
+        assert!(
+            !help.contains("DirectX 12"),
+            "Settings tooltip must not claim Active when set_sleep_mode was rejected: {help}"
+        );
+
+        // Case 2: deferred init fails (e.g. missing `nvapi64.dll` or `NvAPI_Initialize != OK`).
+        let mut missing = Reflex::with_lazy_mock(BackendKind::Dx12NvApi, || None, ReflexMode::Off);
+        assert_eq!(missing.status(), ReflexStatus::Ready);
+        missing.configure(ReflexMode::Boost, None, false);
+        assert!(!missing.supported());
+        assert!(!missing.active());
+        assert_eq!(missing.status(), ReflexStatus::Unavailable);
     }
 
     #[cfg(windows)]

@@ -38,6 +38,14 @@ const VULKAN_ICD_OVERRIDE_VARS: [&str; 5] = [
     "VK_LOADER_DRIVERS_DISABLE",
 ];
 
+/// Opt-in environment variable enabling single-threaded `VK_LOADER_DRIVERS_DISABLE` filtering on
+/// Linux to skip absent Mesa/LLVM ICDs at startup. Off by default so the native Khronos Vulkan
+/// loader always discovers ICDs across its full search path (`XDG_DATA_DIRS`, Flatpak/Nix, custom
+/// prefixes) and layers/ICDs that spawn threads in `vkCreateInstance` can never trap a stale
+/// filter in the process environment.
+#[cfg(any(target_os = "linux", test))]
+const VULKAN_FILTER_OPT_IN_ENV: &str = "MELEE_VULKAN_FILTER_ICDS";
+
 /// Standard Linux Vulkan ICD manifest directories searched by the Khronos Vulkan loader.
 #[cfg(target_os = "linux")]
 const LINUX_VULKAN_ICD_DIRS: [&str; 3] = [
@@ -297,8 +305,52 @@ fn probe_hardware_vulkan_with<I, A>(
     }
 }
 
-/// Whether Lavapipe should be suppressed during hardware Vulkan discovery: no explicit Vulkan ICD
-/// env override is set and at least one hardware Vulkan ICD JSON exists in `dirs`.
+/// Whether `MELEE_VULKAN_FILTER_ICDS` explicitly opted into single-threaded ICD env filtering.
+#[cfg(any(target_os = "linux", test))]
+fn vulkan_filter_opt_in(val: Option<&str>) -> bool {
+    matches!(
+        val.map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON")
+    )
+}
+
+/// Startup Vulkan ICD discovery plan on Linux.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LinuxVulkanProbePlan {
+    /// Leave `VK_LOADER_DRIVERS_DISABLE` untouched so the native Khronos Vulkan loader searches
+    /// all configured paths (`VK_ICD_FILENAMES`, `XDG_DATA_DIRS`, `/etc/vulkan/icd.d`,
+    /// Flatpak/Nix, custom prefixes), filtering software/CPU adapters in Rust.
+    UnfilteredNative,
+    /// Opt-in single-threaded `VK_LOADER_DRIVERS_DISABLE` filter applied only when a surviving
+    /// hardware ICD manifest was positively confirmed in the standard directories.
+    Filtered(String),
+}
+
+/// Decides whether Linux startup should run an opt-in filtered probe or leave native Khronos
+/// Vulkan discovery unfiltered. A negative scan of the standard local manifest directories NEVER
+/// implies `NoHardwareGpu`; it always returns [`LinuxVulkanProbePlan::UnfilteredNative`].
+#[cfg(any(target_os = "linux", test))]
+fn plan_linux_vulkan_probe(
+    opt_in: bool,
+    env_set: impl Fn(&str) -> bool,
+    dirs: &[&std::path::Path],
+    is_64bit: bool,
+    pci_display_vendors: &[u16],
+    is_aarch64: bool,
+) -> LinuxVulkanProbePlan {
+    if !opt_in || !should_suppress_lavapipe(env_set, dirs, is_64bit) {
+        return LinuxVulkanProbePlan::UnfilteredNative;
+    }
+    let filter = vulkan_disable_filter(pci_display_vendors, is_aarch64);
+    if !has_matching_hardware_icd_in(dirs, is_64bit, &filter) {
+        return LinuxVulkanProbePlan::UnfilteredNative;
+    }
+    LinuxVulkanProbePlan::Filtered(filter)
+}
+
+/// Whether Lavapipe should be suppressed during opt-in hardware Vulkan discovery: no explicit
+/// Vulkan ICD env override is set and at least one hardware Vulkan ICD JSON exists in `dirs`.
 #[cfg(any(target_os = "linux", test))]
 fn should_suppress_lavapipe(
     env_set: impl Fn(&str) -> bool,
@@ -339,16 +391,17 @@ pub fn clean_child_env(cmd: &mut std::process::Command) {
     let _ = cmd;
 }
 
-/// On Linux, probes hardware Vulkan strictly single-threaded at process startup before any worker
-/// thread exists, temporarily setting `VK_LOADER_DRIVERS_DISABLE` to skip Lavapipe and absent PCI
-/// vendor ICDs (e.g. `radeon_icd` / `asahi_icd` on an NVIDIA desktop) so the Vulkan loader never
-/// permanently maps 40+ MiB of `libLLVM.so`.
+/// On Linux, when explicitly opted in via `MELEE_VULKAN_FILTER_ICDS=1`, probes hardware Vulkan
+/// strictly single-threaded at process startup before any worker thread exists, temporarily
+/// setting `VK_LOADER_DRIVERS_DISABLE` to skip Lavapipe and absent PCI vendor ICDs (e.g.
+/// `radeon_icd` / `asahi_icd` on an NVIDIA desktop) when a surviving hardware ICD manifest is
+/// positively confirmed in standard system directories.
 ///
-/// The verified `(Instance, Adapter)` (or `NoHardwareGpu` note) is stashed for [`choose`] to
-/// consume without duplicate instance creation, and `VK_LOADER_DRIVERS_DISABLE` is removed before
-/// returning whenever the process is still single-threaded (never mutated once another thread
-/// exists). If a mixed platform+PCI GPU setup misses on the PCI filter, a second Lavapipe-only
-/// pass catches it; if neither finds a hardware Vulkan GPU, [`choose`] tries GL before Lavapipe.
+/// By default (`MELEE_VULKAN_FILTER_ICDS` unset), this is a no-op so the native Khronos Vulkan
+/// loader discovers ICDs unfiltered across all search paths (`XDG_DATA_DIRS`, Flatpak/Nix,
+/// custom prefixes), Vulkan layers/ICDs that spawn threads in `vkCreateInstance` can never trap a
+/// stale filter in the process environment, and [`choose`] filters `DeviceType::Cpu` / software
+/// adapters in Rust.
 pub fn prefer_hardware_vulkan() {
     #[cfg(target_os = "linux")]
     {
@@ -361,23 +414,24 @@ pub fn prefer_hardware_vulkan() {
         {
             return;
         }
+        let opt_in = vulkan_filter_opt_in(std::env::var(VULKAN_FILTER_OPT_IN_ENV).ok().as_deref());
         let dirs: [&std::path::Path; 3] = LINUX_VULKAN_ICD_DIRS.map(std::path::Path::new);
         let is_64bit = cfg!(target_pointer_width = "64");
-        if !should_suppress_lavapipe(|var| std::env::var_os(var).is_some(), &dirs, is_64bit) {
+        let vendors = pci_display_vendors_in(std::path::Path::new("/sys/bus/pci/devices"));
+        let LinuxVulkanProbePlan::Filtered(filter) = plan_linux_vulkan_probe(
+            opt_in,
+            |var| std::env::var_os(var).is_some(),
+            &dirs,
+            is_64bit,
+            &vendors,
+            cfg!(target_arch = "aarch64"),
+        ) else {
+            // Never mark `NoHardwareGpu` on a default or negative local manifest scan: leave
+            // `STASHED_VULKAN` as `Unprobed` so `choose()` runs native unfiltered Vulkan discovery.
             return;
-        }
+        };
         let mut stashed = STASHED_VULKAN.lock().unwrap_or_else(|e| e.into_inner());
         if !matches!(*stashed, StashedVulkan::Unprobed) {
-            return;
-        }
-        let vendors = pci_display_vendors_in(std::path::Path::new("/sys/bus/pci/devices"));
-        let filter = vulkan_disable_filter(&vendors, cfg!(target_arch = "aarch64"));
-        // If PCI display vendors are known and zero installed hardware ICD manifests survive
-        // `filter` (e.g. a headless/VM system with a non-Vulkan PCI VGA device and stock Mesa
-        // packages), skip mutating `VK_LOADER_DRIVERS_DISABLE` altogether so OpenGL / Lavapipe
-        // fallback is never obstructed.
-        if !vendors.is_empty() && !has_matching_hardware_icd_in(&dirs, is_64bit, &filter) {
-            *stashed = StashedVulkan::NoHardwareGpu;
             return;
         }
 
@@ -418,7 +472,7 @@ pub fn prefer_hardware_vulkan() {
             VULKAN_FILTER_LEFT_SET.store(true, Ordering::Release);
             if outcome.found.is_none() {
                 eprintln!(
-                    "gpu: no hardware Vulkan adapter found under VK_LOADER_DRIVERS_DISABLE={left}, and the driver spawned threads before it could be cleared safely; trying OpenGL first (set VK_LOADER_DRIVERS_DISABLE=\"\" to disable filtering)"
+                    "gpu: no hardware Vulkan adapter found under opt-in {VULKAN_FILTER_OPT_IN_ENV} (VK_LOADER_DRIVERS_DISABLE={left}), and a driver or layer spawned threads before it could be cleared safely; unset {VULKAN_FILTER_OPT_IN_ENV} for unfiltered Vulkan discovery"
                 );
             }
         }
@@ -1519,5 +1573,103 @@ mod tests {
             *seen_filters.borrow(),
             vec![pci_filter, LAVAPIPE_ONLY_FILTER.to_owned()]
         );
+    }
+
+    #[test]
+    fn linux_vulkan_probe_defaults_to_unfiltered_native_and_never_short_circuits_missing_local_manifests()
+     {
+        assert!(!vulkan_filter_opt_in(None));
+        assert!(!vulkan_filter_opt_in(Some("0")));
+        assert!(!vulkan_filter_opt_in(Some("false")));
+        assert!(vulkan_filter_opt_in(Some("1")));
+        assert!(vulkan_filter_opt_in(Some("true")));
+        assert!(vulkan_filter_opt_in(Some("on")));
+
+        let root = std::env::temp_dir().join(format!(
+            "melee-gpu-plan-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let empty = root.join("empty");
+        let populated = root.join("populated");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&populated).unwrap();
+        std::fs::write(populated.join("lvp_icd.x86_64.json"), "{}").unwrap();
+        std::fs::write(populated.join("nvidia_icd.json"), "{}").unwrap();
+
+        // Default (`opt_in = false`): ALWAYS leaves native Khronos Vulkan discovery unfiltered
+        // even when a local NVIDIA manifest is present, so `VK_LOADER_DRIVERS_DISABLE` is never
+        // mutated or leaked into retries.
+        assert_eq!(
+            plan_linux_vulkan_probe(
+                false,
+                |_| false,
+                &[populated.as_path()],
+                true,
+                &[PCI_VENDOR_NVIDIA],
+                false,
+            ),
+            LinuxVulkanProbePlan::UnfilteredNative
+        );
+
+        // Zero local manifest matches (Flatpak/Nix/XDG_DATA_DIRS/custom prefix): MUST return
+        // `UnfilteredNative` (never `NoHardwareGpu`), even when opted in!
+        assert_eq!(
+            plan_linux_vulkan_probe(
+                true,
+                |_| false,
+                &[empty.as_path()],
+                true,
+                &[PCI_VENDOR_NVIDIA],
+                false,
+            ),
+            LinuxVulkanProbePlan::UnfilteredNative
+        );
+        // Unknown PCI display vendor with zero surviving local manifests ALSO returns
+        // `UnfilteredNative` rather than short-circuiting to OpenGL.
+        assert_eq!(
+            plan_linux_vulkan_probe(
+                true,
+                |_| false,
+                &[populated.as_path()],
+                true,
+                &[0x1234],
+                false,
+            ),
+            LinuxVulkanProbePlan::UnfilteredNative
+        );
+
+        // Opt-in with a positively confirmed surviving hardware manifest enables filtering.
+        assert_eq!(
+            plan_linux_vulkan_probe(
+                true,
+                |_| false,
+                &[populated.as_path()],
+                true,
+                &[PCI_VENDOR_NVIDIA],
+                false,
+            ),
+            LinuxVulkanProbePlan::Filtered(vulkan_disable_filter(&[PCI_VENDOR_NVIDIA], false))
+        );
+
+        // Any explicit Vulkan loader env override forces `UnfilteredNative` even when opted in.
+        for var in VULKAN_ICD_OVERRIDE_VARS {
+            assert_eq!(
+                plan_linux_vulkan_probe(
+                    true,
+                    |name| name == var,
+                    &[populated.as_path()],
+                    true,
+                    &[PCI_VENDOR_NVIDIA],
+                    false,
+                ),
+                LinuxVulkanProbePlan::UnfilteredNative
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

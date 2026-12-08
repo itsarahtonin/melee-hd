@@ -538,6 +538,11 @@ impl VblankShared {
         }
     }
 
+    /// Publishes a new vblank snapshot.
+    ///
+    /// Single-writer seqlock protocol: ONLY the background [`vblank_worker`] thread may call this.
+    /// Stopping/resetting threads invalidate readers via `stop` and `target_gen` without ever
+    /// writing to `seq` or the snapshot fields.
     fn publish(&self, generation: u64, est: Option<VblankEstimate>) {
         let s = self.seq.load(Ordering::Relaxed);
         self.seq.store(s.wrapping_add(1), Ordering::Relaxed);
@@ -566,6 +571,9 @@ impl VblankShared {
     }
 
     fn read_grid(&self, now: Instant) -> Option<Grid> {
+        if self.stop.load(Ordering::Acquire) {
+            return None;
+        }
         let want_gen = self.target_gen.load(Ordering::Acquire);
         for _ in 0..8 {
             let s1 = self.seq.load(Ordering::Acquire);
@@ -583,7 +591,7 @@ impl VblankShared {
                 std::hint::spin_loop();
                 continue;
             }
-            if snap_gen != want_gen || period_ns == 0 {
+            if self.stop.load(Ordering::Acquire) || snap_gen != want_gen || period_ns == 0 {
                 return None;
             }
             let period = Duration::from_nanos(period_ns);
@@ -857,13 +865,17 @@ impl VblankClockInner {
     }
 
     fn stop(&mut self) {
+        // Invalidate readers immediately via atomic `stop` and `target_gen` without writing to
+        // the seqlock snapshot (strictly single-writer: owned exclusively by `vblank_worker`).
+        // Win32 `IDXGIOutput::WaitForVBlank()` has no OS cancellation primitive, so we wait up to
+        // `shutdown_timeout` and detach (capped by `MAX_WEDGED_VBLANK_WORKERS`) with timer-pacing
+        // fallback if a driver call is wedged.
+        self.shared.stop.store(true, Ordering::Release);
+        self.shared.target_gen.fetch_add(1, Ordering::AcqRel);
+        self.shared.notify_ctrl();
         let Some(handle) = self.thread.take() else {
             return;
         };
-        let generation = self.shared.target_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        self.shared.publish(generation, None);
-        self.shared.stop.store(true, Ordering::Release);
-        self.shared.notify_ctrl();
 
         let deadline = Instant::now() + self.shutdown_timeout;
         let mut state = self
@@ -1553,6 +1565,7 @@ mod tests {
         too_fast: bool,
         /// If true, `wait_vblank()` blocks on `unblock_cv` until `unblock` becomes true.
         block_wait: bool,
+        blocked: bool,
         unblock: bool,
         /// Track bind calls `(monitor, force_refresh)`.
         binds: Vec<(isize, bool)>,
@@ -1575,6 +1588,7 @@ mod tests {
                 fail_next: 0,
                 too_fast: false,
                 block_wait: false,
+                blocked: false,
                 unblock: false,
                 binds: Vec::new(),
                 unbinds: 0,
@@ -1632,9 +1646,11 @@ mod tests {
             let (step, delay, fail) = {
                 let mut st = self.inner.state.lock().unwrap();
                 if st.block_wait {
+                    st.blocked = true;
                     while !st.unblock {
                         st = self.cv.wait(st).unwrap();
                     }
+                    st.blocked = false;
                     return Err(());
                 }
                 if st.fail_next > 0 {
@@ -1943,6 +1959,62 @@ mod tests {
             "fresh vblank clock should recover once previous wedged worker exits"
         );
         clock3.stop();
+    }
+
+    #[test]
+    fn stop_invalidates_readers_without_mutating_snapshot_seqlock() {
+        let (src, ctrl) = MockSource::pair();
+        ctrl.state.lock().unwrap().monitors.insert(7, 166_667);
+        let mut clock = VblankClockInner::start(
+            7,
+            MockSourceWithCv {
+                inner: src,
+                cv: Arc::clone(&ctrl.cv),
+                wait_calls: Arc::clone(&ctrl.wait_calls),
+            },
+            Duration::from_millis(5),
+            Duration::from_millis(40),
+        );
+        // Wait for the worker to lock and publish a valid grid.
+        assert!(
+            wait_until(Duration::from_secs(2), || clock.grid_at(Instant::now())).is_some(),
+            "worker should publish an initial locked grid"
+        );
+
+        // Wedge the worker on its next `wait_vblank()` call so it cannot touch `seq` after we
+        // sample `seq_before`, then verify `stop()` invalidates readers without writing `seq`.
+        ctrl.state.lock().unwrap().block_wait = true;
+        assert!(
+            wait_until(Duration::from_secs(1), || {
+                ctrl.state.lock().unwrap().blocked.then_some(())
+            })
+            .is_some(),
+            "worker should enter blocked wait_vblank()"
+        );
+        let seq_before = clock.shared.seq.load(Ordering::Acquire);
+        assert_eq!(seq_before & 1, 0, "seqlock must be even while quiescent");
+        assert!(seq_before > 0);
+        assert!(clock.grid_at(Instant::now()).is_some());
+
+        clock.stop();
+
+        assert_eq!(
+            clock.grid_at(Instant::now()),
+            None,
+            "readers must observe fallback None immediately after stop()"
+        );
+        assert_eq!(
+            clock.shared.seq.load(Ordering::Acquire),
+            seq_before,
+            "stop() must never write to the single-writer snapshot seqlock"
+        );
+
+        // Release the blocked mock thread cleanly.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.unblock = true;
+            ctrl.cv.notify_all();
+        }
     }
 
     #[cfg(windows)]

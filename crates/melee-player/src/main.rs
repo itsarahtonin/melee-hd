@@ -488,6 +488,12 @@ struct App {
     /// and its lists held until it's taken up but for the ruleset's first few
     /// ([`pipelines::booting`]).
     next_renderer: Option<NextRenderer>,
+    /// Ruleset for a startup boot whose renderer creation is deferred until `resumed()` finalizes
+    /// `self.gpu` (including any automatic Windows Vulkan -> DX12 surface fallback).
+    pending_next_renderer: Option<Ruleset>,
+    /// GPU hang watchdog guarding blocking GPU calls; replaced if `resumed()` switches backends
+    /// and taken before `drop(app)` so final device teardown remains guarded.
+    watchdog: Option<melee_gpu::lost::Watchdog>,
     /// A command line's match waiting for its first frames' pipelines ([`First`]).
     first: Option<First>,
     /// A replay drawn ahead while it plays, for its pipelines ([`ahead`]).
@@ -3300,7 +3306,75 @@ impl App {
         self.session_rec = None;
         self.boot_started = Instant::now();
         self.booting = Some(BootJob::from_handle(boot(args, None)));
-        self.make_next_renderer(ruleset);
+        if self.shown.is_some() {
+            self.make_next_renderer(ruleset);
+        } else {
+            self.pending_next_renderer = Some(ruleset);
+        }
+    }
+
+    /// Creates all device-owned startup renderers and diagnostics once `Shown` has finalized
+    /// `self.gpu` (after any automatic Windows Vulkan -> DX12 surface fallback), guaranteeing zero
+    /// cross-device resources exist across a backend switch.
+    fn init_device_state(&mut self) {
+        if self.args.flicker_scan && self.scan.is_none() {
+            self.scan = Some(flicker::Scan::new(&self.gpu));
+        }
+        if let Some(ruleset) = self.pending_next_renderer.take() {
+            self.make_next_renderer(ruleset);
+        }
+        // The pipelines the last runs needed, made before the first tick. A replay or a match from
+        // the command line has no menus to make the saved specialized pipelines during, so it waits
+        // for them before its first frame, a few seconds at most (a cold driver cache can take a
+        // minute), and with none saved draws its first frames ahead for theirs ([`ahead`]); the
+        // rest are made while the match draws. The window shows the meter meanwhile, the match held
+        // until the wait is done ([`App::first`]). On GL nothing is drawn ahead or waited for: no
+        // pipeline may be made beside the drawing thread there (`melee_gpu::needs::serial`), and
+        // each is made at its draw on that thread.
+        if self.session.is_some() && melee_gpu::needs::serial(&self.gpu.device) {
+            let r = pipelines::renderer(&self.gpu, self.scale, self.msaa, self.aspect);
+            self.renderer = Some(gpu_for(r, self.one_thread, self.fast));
+        } else if let Some(session) = self.session.take() {
+            let r = pipelines::bare(&self.gpu, self.scale, self.msaa, self.aspect);
+            let mut other = self.gpu.renderer(1, self.msaa, self.aspect);
+            // Auxiliary draw-ahead frames are never presented; keep them out of the foreground
+            // GpuTimer FIFO.
+            other.set_timer(None);
+            let how = (self.one_thread, self.fast);
+            // A match's first frames (a replay's, or a match's from the command line), never a
+            // console's: a second power-on would record a session of its own. For windowed `-i
+            // comm.json`, point `ahead` at the replay the comm file loaded rather than warming the
+            // default match.
+            let mut ahead_args = self.args.clone();
+            if ahead_args.replay.is_none()
+                && let Some(p) = &session.cli
+            {
+                ahead_args.replay = Some(std::path::PathBuf::from(&p.comm.current.path));
+            }
+            // Skip draw-ahead seeding on growing live-mirror comm replays (matching the viewer's
+            // keyframe worker guard) so the foreground's first live refresh keeps
+            // `Arc::strong_count` at 1 instead of deep-cloning the replay's frame map via
+            // `Arc::make_mut`.
+            let growing_live = session
+                .cli
+                .as_ref()
+                .is_some_and(|p| session.replay.as_ref().is_some_and(|r| p.can_grow(r)));
+            let n = if session.is_match() && !growing_live {
+                ahead::ticks()
+            } else {
+                0
+            };
+            let seeded = (n > 0).then(|| session.clone_match_muted()).flatten();
+            let ahead = ahead::start(
+                r,
+                other,
+                &ahead_args,
+                seeded,
+                how,
+                (n, ahead::LOOKAHEAD, true),
+            );
+            self.first = Some(First { ahead, session });
+        }
     }
 
     /// Joins any retired cancelled boot jobs whose threads have finished.
@@ -3956,9 +4030,10 @@ impl App {
         f.panel.running_card = melee.and_then(Session::has_card).unwrap_or(
             f.panel.settings.ruleset == Ruleset::Vanilla || f.panel.settings.slippi_save,
         );
+        f.panel.cli_disc_speed = self.args.cli_disc_speed;
         f.panel.running_disc_speed = melee
             .and_then(Session::disc_speed)
-            .unwrap_or(f.panel.settings.disc_speed);
+            .unwrap_or_else(|| f.panel.next_boot_disc_speed());
         let t = &mut f.panel.latency_telemetry;
         t.refresh_hz = refresh_hz;
         t.vrr = self.vrr.answer();
@@ -5489,9 +5564,8 @@ impl ApplicationHandler for App {
                 None => present::Shown::new(&mut self.gpu, event_loop, self.args.fullscreen),
             };
             if self.gpu.adapter.get_info().backend != prev_backend {
-                if self.scan.is_some() {
-                    self.scan = Some(flicker::Scan::new(&self.gpu));
-                }
+                self.watchdog = None;
+                self.watchdog = present::start_watchdog(&self.gpu, present::saver().clone());
                 progress::mark(&format!(
                     "the GPU switched ({})",
                     present::describe(&self.gpu.adapter)
@@ -5502,6 +5576,9 @@ impl ApplicationHandler for App {
             let inner = shown.window.inner_size();
             self.window_size = sync_window_size(self.window_size, (inner.width, inner.height));
             self.follow_scale();
+            // Build all device-owned renderers/diagnostics only after `Shown` has finalized
+            // `self.gpu` so a Vulkan -> DX12 surface fallback never leaves stale-device resources.
+            self.init_device_state();
             if let Some(f) = &mut self.front {
                 f.window = Some(ui::Window::new(&self.gpu, &shown));
             } else if self.first.is_some() || self.booting.is_some() {
@@ -6423,11 +6500,11 @@ fn power_on_args(args: &Args, settings: Option<&front::Settings>, disc_speed_edi
         args.compress_replays = s.compress_replays;
         args.ruleset = s.ruleset;
         args.slippi_save = s.slippi_save;
-        args.disc_speed = if disc_speed_edited {
-            Some(s.disc_speed)
-        } else {
-            args.cli_disc_speed.or(Some(s.disc_speed))
-        };
+        args.disc_speed = Some(front::next_boot_disc_speed(
+            s.disc_speed,
+            args.cli_disc_speed,
+            disc_speed_edited,
+        ));
     }
     args
 }
@@ -6703,6 +6780,8 @@ fn run(
             .as_deref()
             .map_or_else(saves::dir, std::path::PathBuf::from);
         let mut panel = front::Panel::new_with_saves_dir(settings, args.disc.clone(), save_dir);
+        panel.cli_disc_speed = args.cli_disc_speed;
+        panel.running_disc_speed = panel.next_boot_disc_speed();
         if interactive_replay {
             panel.tab = front::Tab::Recordings;
             panel.standalone_replay = true;
@@ -6858,7 +6937,6 @@ fn run(
         "the GPU ready ({})",
         present::describe(&gpu.adapter)
     ));
-    let scan = args.flicker_scan.then(|| flicker::Scan::new(&gpu));
     let mut frames = Frames::new();
     if let Some(s) = &session {
         frames.space.load_dol(&s.dol);
@@ -6903,6 +6981,8 @@ fn run(
         pending_replay_boot: None,
         boot_started: Instant::now(),
         next_renderer: None,
+        pending_next_renderer: None,
+        watchdog: None,
         first: None,
         ahead: None,
         meter: None,
@@ -7006,7 +7086,7 @@ fn run(
                 Instant::now(),
             )
         }),
-        scan,
+        scan: None,
         mode: if has_front {
             args.high_refresh
         } else {
@@ -7095,66 +7175,16 @@ fn run(
             (None, Some((booting, started))) => {
                 (app.booting, app.boot_started) =
                     (Some(BootJob::from_handle(booting.take_handle())), started);
-                app.make_next_renderer(app.args.ruleset);
+                app.pending_next_renderer = Some(app.args.ruleset);
             }
             (None, None) => app.power_on(),
         }
     } else if let Some((booting, started)) = early_boot {
         (app.booting, app.boot_started) =
             (Some(BootJob::from_handle(booting.take_handle())), started);
-        app.make_next_renderer(cli_ruleset);
+        app.pending_next_renderer = Some(cli_ruleset);
     }
-    // The pipelines the last runs needed, made before the first tick. A replay or a match from
-    // the command line has no menus to make the saved specialized pipelines during, so it waits
-    // for them before its first frame, a few seconds at most (a cold driver cache can take a
-    // minute), and with none saved draws its first frames ahead for theirs ([`ahead`]); the
-    // rest are made while the match draws. The window shows the meter meanwhile, the match held
-    // until the wait is done ([`App::first`]). On GL nothing is drawn ahead or waited for: no
-    // pipeline may be made beside the drawing thread there (`melee_gpu::needs::serial`), and
-    // each is made at its draw on that thread.
-    if app.session.is_some() && melee_gpu::needs::serial(&app.gpu.device) {
-        let r = pipelines::renderer(&app.gpu, app.scale, app.msaa, app.aspect);
-        app.renderer = Some(gpu_for(r, app.one_thread, app.fast));
-    } else if let Some(session) = app.session.take() {
-        let r = pipelines::bare(&app.gpu, app.scale, app.msaa, app.aspect);
-        let mut other = app.gpu.renderer(1, app.msaa, app.aspect);
-        // Auxiliary draw-ahead frames are never presented; keep them out of the foreground GpuTimer FIFO.
-        other.set_timer(None);
-        let how = (app.one_thread, app.fast);
-        // A match's first frames (a replay's, or a match's from the command line), never a
-        // console's: a second power-on would record a session of its own. For windowed `-i
-        // comm.json`, point `ahead` at the replay the comm file loaded rather than warming the
-        // default match.
-        let mut ahead_args = app.args.clone();
-        if ahead_args.replay.is_none()
-            && let Some(p) = &session.cli
-        {
-            ahead_args.replay = Some(std::path::PathBuf::from(&p.comm.current.path));
-        }
-        // Skip draw-ahead seeding on growing live-mirror comm replays (matching the viewer's
-        // keyframe worker guard) so the foreground's first live refresh keeps `Arc::strong_count`
-        // at 1 instead of deep-cloning the replay's frame map via `Arc::make_mut`.
-        let growing_live = session
-            .cli
-            .as_ref()
-            .is_some_and(|p| session.replay.as_ref().is_some_and(|r| p.can_grow(r)));
-        let n = if session.is_match() && !growing_live {
-            ahead::ticks()
-        } else {
-            0
-        };
-        let seeded = (n > 0).then(|| session.clone_match_muted()).flatten();
-        let ahead = ahead::start(
-            r,
-            other,
-            &ahead_args,
-            seeded,
-            how,
-            (n, ahead::LOOKAHEAD, true),
-        );
-        app.first = Some(First { ahead, session });
-    }
-    let watchdog = present::start_watchdog(&app.gpu, present::saver().clone());
+    app.watchdog = present::start_watchdog(&app.gpu, present::saver().clone());
     // Catch unwinds escaping winit's `run_app` (which consumes and drops the event loop/display
     // connection on unwind) so Wayland presentation feedback is leaked via `forget_feedback()`
     // instead of segfaulting in `Drop` against the freed display before our panic report runs.
@@ -7302,6 +7332,7 @@ fn run(
     }
     let gpu_lost = app.gpu_is_lost();
     let failed = app.failed;
+    let watchdog = app.watchdog.take();
     // Only guard final GPU/device teardown as `GpuDrop` when the device is already lost; on a
     // normal quit, Vulkan/DX12 device teardown legitimately drains deferred shader/pipeline
     // destruction without being a hang.
@@ -7436,9 +7467,9 @@ fn main() -> ExitCode {
         args.hidden |= dolphin::dump_config(&args).any();
     }
     let hidden = args.comm.is_some() && args.hidden;
-    // On Linux, probe hardware Vulkan strictly single-threaded before spawning any worker thread
-    // (after non-GPU CLI subcommands have already returned) so `VK_LOADER_DRIVERS_DISABLE` is
-    // never mutated multi-threaded and the probed `(Instance, Adapter)` is reused by `choose()`.
+    // On Linux, if `MELEE_VULKAN_FILTER_ICDS=1` opted into startup ICD filtering, probe hardware
+    // Vulkan strictly single-threaded before spawning any worker thread; by default this is a
+    // no-op so native Khronos Vulkan discovery runs unfiltered.
     melee_gpu::needs::prefer_hardware_vulkan();
     let gpu = (args.bench.is_none() && args.settings_shot.is_none() && !hidden).then(start_gpu);
     // Load the kept language (and any CJK system font it needs) after spawning `start_gpu()` so
@@ -7691,16 +7722,36 @@ mod unit_tests {
             disc_speed: melee_sim::audio::clock::DiscSpeed::Drive,
             ..front::Settings::default()
         };
-        let initial = power_on_args(&cli_fast_flat, Some(&saved_drive), false);
+        let mut panel = front::Panel::new(saved_drive.clone(), String::new());
+        panel.cli_disc_speed = cli_fast_flat.cli_disc_speed;
+        panel.running_disc_speed = melee_sim::audio::clock::DiscSpeed::FastFlat;
+        assert!(
+            !panel.game_needs_restart(),
+            "saved Drive + --disc-speed fast-flat must not show a restart notice before editing"
+        );
+        let initial = power_on_args(
+            &cli_fast_flat,
+            Some(&panel.settings),
+            panel.disc_speed_edited,
+        );
         assert_eq!(
             initial.disc_speed,
             Some(melee_sim::audio::clock::DiscSpeed::FastFlat)
         );
-        let after_edit = power_on_args(&cli_fast_flat, Some(&saved_drive), true);
+        assert_eq!(initial.disc_speed, Some(panel.next_boot_disc_speed()));
+
+        panel.disc_speed_edited = true;
+        assert!(panel.game_needs_restart());
+        let after_edit = power_on_args(
+            &cli_fast_flat,
+            Some(&panel.settings),
+            panel.disc_speed_edited,
+        );
         assert_eq!(
             after_edit.disc_speed,
             Some(melee_sim::audio::clock::DiscSpeed::Drive)
         );
+        assert_eq!(after_edit.disc_speed, Some(panel.next_boot_disc_speed()));
     }
 
     #[test]
