@@ -1707,16 +1707,18 @@ impl App {
         if let Some(old) = self.still.take() {
             session.recycle(old);
         }
+        let replay = session.replay.is_some();
         // The pad library's motor commands this tick, to the controllers (suppressed while the
-        // settings overlay is open so controllers stay quiet while navigating menus).
+        // settings overlay is open or during replay playback so controllers stay quiet).
         if f.pads.motors.iter().any(Option::is_some) {
             for (on, m) in self.motors.iter_mut().zip(f.pads.motors) {
                 if let Some(m) = m {
                     *on = m == melee_sim::input::rumble::Motor::Rumble;
                 }
             }
-            if !panel_open {
-                self.inputs.rumble(self.motors);
+            if !panel_open && !replay {
+                self.inputs
+                    .rumble(host_rumble(self.motors, panel_open, replay));
             }
         }
         let audio = session.sound.as_ref().and_then(sound::Sound::stats);
@@ -3653,7 +3655,8 @@ impl App {
             sync.after_panel.push((pads, drove));
         }
         self.viewer_pads.reset(&pads);
-        self.inputs.rumble(self.motors);
+        self.inputs
+            .rumble(host_rumble(self.motors, false, self.is_replay_session()));
         if was_paused {
             self.live.reset_pacing_gap();
             self.start_clock();
@@ -4667,6 +4670,11 @@ impl App {
         !self.args.front && self.front.is_some()
     }
 
+    /// Whether the player is currently playing or loading a replay session.
+    fn is_replay_session(&self) -> bool {
+        self.replay.is_some() || self.session.as_ref().is_some_and(|s| s.replay.is_some())
+    }
+
     /// The replay ended (or stopped, `why`, or Back to Melee / Leave was pressed).
     ///
     /// - When a Melee session was parked aside, Melee returns paused with the panel open on the
@@ -4730,7 +4738,8 @@ impl App {
         self.ticks = a.ticks;
         self.motors = a.motors;
         self.handoff = a.handoff;
-        self.inputs.rumble(self.motors);
+        self.inputs
+            .rumble(host_rumble(self.motors, self.front.is_some(), false));
         let aspect = self.aspect;
         self.set_aspect(aspect);
         if std::mem::take(&mut self.audio_dirty_during_load)
@@ -6492,6 +6501,16 @@ fn should_reflex_sleep(
         && now.saturating_duration_since(plan.start) <= REFLEX_LATE_TOLERANCE
 }
 
+/// Host rumble motor targets sent to physical controllers: suppressed whenever the settings
+/// overlay is open or a replay is playing (matching Slippi Playback's silent-controller default).
+fn host_rumble(motors: [bool; 4], panel_open: bool, replay: bool) -> [bool; 4] {
+    if panel_open || replay {
+        [false; 4]
+    } else {
+        motors
+    }
+}
+
 /// What a power-on runs with: the command line's `args`, with the panel's `settings` (when
 /// there's a panel) for what a session records and the ruleset it runs.
 fn power_on_args(args: &Args, settings: Option<&front::Settings>, disc_speed_edited: bool) -> Args {
@@ -7797,5 +7816,14 @@ mod unit_tests {
         };
         assert!(!should_reflex_sleep(true, true, unrendered, t0, false));
         assert!(!should_reflex_sleep(false, true, on_time, t0, false));
+    }
+
+    #[test]
+    fn host_rumble_silences_controllers_during_replay_or_open_panel() {
+        let active = [true, false, true, false];
+        assert_eq!(host_rumble(active, false, false), active);
+        assert_eq!(host_rumble(active, true, false), [false; 4]);
+        assert_eq!(host_rumble(active, false, true), [false; 4]);
+        assert_eq!(host_rumble(active, true, true), [false; 4]);
     }
 }
