@@ -193,18 +193,22 @@ fn run_panel(
     let mut cancel = false;
     ctx.data_mut(|d| d.insert_temp(follow_id(), ring_it));
     let out = ctx.run_ui(input, |ui| {
-        // Over the game, only the panel's column is dimmed: the picture beside it shows as it
-        // is, so a display setting's change is seen as it's made ([`crate::display`]).
+        // Over the game, only the left-docked panel column is dimmed so the center and right of
+        // the live picture stay unobstructed while adjusting settings ([`crate::display`]).
         let frame = egui::Frame::central_panel(ui.style())
             .fill(egui::Color32::from_black_alpha(if clear { 255 } else { 0 }));
         if !clear {
             let screen = ui.ctx().content_rect();
             let width = panel.column_width().min(screen.width());
-            let column =
-                egui::Rect::from_center_size(screen.center(), egui::vec2(width, screen.height()));
-            ui.ctx()
-                .layer_painter(egui::LayerId::background())
-                .rect_filled(column, 0.0, COLUMN_DIM);
+            let column = egui::Rect::from_min_size(screen.min, egui::vec2(width, screen.height()));
+            let bg = ui.ctx().layer_painter(egui::LayerId::background());
+            bg.rect_filled(column, 0.0, COLUMN_DIM);
+            if width < screen.width() {
+                bg.line_segment(
+                    [column.right_top(), column.right_bottom()],
+                    egui::Stroke::new(1.0, egui::Color32::from_white_alpha(28)),
+                );
+            }
         }
         egui::CentralPanel::default()
             .frame(frame)

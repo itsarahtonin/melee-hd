@@ -2084,9 +2084,12 @@ impl Panel {
         clear_context_help(ui.ctx());
         let mut action = None;
         let avail_rect = ui.available_rect_before_wrap();
+        let screen = ui.ctx().content_rect();
+        let col_w = self.column_width().min(screen.width());
         let width = self.tab_width().min((avail_rect.width() - 16.0).max(240.0));
+        let left_x = (screen.min.x + ((col_w - width) * 0.5).max(8.0)).max(avail_rect.min.x);
         let col_rect = egui::Rect::from_min_size(
-            egui::pos2(avail_rect.center().x - width * 0.5, avail_rect.min.y),
+            egui::pos2(left_x, avail_rect.min.y),
             egui::vec2(width, avail_rect.height()),
         );
         let has_confirm = self.confirm.is_some();
@@ -4599,7 +4602,7 @@ mod tests {
     /// Headless egui layout-geometry check: every settings tab must give the scrollable content
     /// area the real vertical space between the top tab bar and the docked footer (never collapsing
     /// under `ui.horizontal`), keep the footer within the bottom band of the viewport, and stay
-    /// centered within `column_width()` at both 720p and 1080p.
+    /// docked inside the left `column_width()` band at both 720p and 1080p.
     #[test]
     fn panel_layout_fills_viewport_across_all_tabs() {
         for (px_w, px_h) in [(1280.0f32, 720.0f32), (1920.0f32, 1080.0f32)] {
@@ -4654,16 +4657,13 @@ mod tests {
                     footer_rect.max.y,
                     logical.y
                 );
-                let col_half = panel.column_width() * 0.5 + 1.0;
-                let center_x = logical.x * 0.5;
+                let col_w = panel.column_width().min(logical.x) + 1.0;
                 assert!(
-                    scroll_rect.min.x >= center_x - col_half
-                        && scroll_rect.max.x <= center_x + col_half,
-                    "tab {tab:?} at {px_w}x{px_h}: scroll_rect x={:.1}..{:.1} exceeded column {:.1}..{:.1}",
+                    scroll_rect.min.x >= 0.0 && scroll_rect.max.x <= col_w,
+                    "tab {tab:?} at {px_w}x{px_h}: scroll_rect x={:.1}..{:.1} exceeded left column 0.0..{:.1}",
                     scroll_rect.min.x,
                     scroll_rect.max.x,
-                    center_x - col_half,
-                    center_x + col_half
+                    col_w
                 );
             }
         }

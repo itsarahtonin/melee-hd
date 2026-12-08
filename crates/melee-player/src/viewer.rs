@@ -2149,11 +2149,23 @@ pub struct OverlayOutput {
 /// Slippi's `InitInGame.asm` horizontal offset from `ifAll_GetPlayerHUDPosition(slot).x` to the
 /// center of the player name plate background in Melee HUD world space.
 const SLIPPI_NAME_PLATE_X_OFFSET: f32 = 0.775;
-/// Slippi's `InitInGame.asm` vertical coordinate (`BG_Y_POS`) in Melee HUD world space, directly
-/// beneath each player's percent HUD.
+/// Slippi's `InitInGame.asm` vertical coordinate (`BG_Y_POS`) in Melee HUD world space (kept for
+/// `project_hud_point` world-space projection; screen-space vertical placement uses
+/// [`HUD_PERCENT_BOTTOM_V`] so plates sit equidistant between the `%` HUD and the display bottom).
 const SLIPPI_NAME_PLATE_Y: f32 = -24.06;
+/// Normalized vertical position (`0..=1` from top to bottom of the rendered game picture) of the
+/// bottom edge of Melee's `%` HUD digits including their black outline (measured at row 442/480).
+const HUD_PERCENT_BOTTOM_V: f32 = 0.921;
 /// Fade duration for player name plates when the bottom interactive replay seek bar appears/hides.
 const NAME_PLATE_FADE_SECS: f32 = 0.16;
+
+/// Vertical midpoint in logical egui points between the bottom of Melee's `%` HUD and the bottom
+/// of the entire display (`screen_bottom`). Both player name plates and the replay seek bar center
+/// on this line so top and bottom gaps match.
+fn bottom_band_mid_y(pic_rect: egui::Rect, screen_bottom: f32) -> f32 {
+    let hud_bottom = pic_rect.top() + HUD_PERCENT_BOTTOM_V * pic_rect.height();
+    0.5 * (hud_bottom + screen_bottom)
+}
 
 /// One player's in-game replay name plate projected into normalized `[0, 1] × [0, 1]` coordinates
 /// of the presented game picture (`present::picture`).
@@ -2343,12 +2355,14 @@ impl NamePlateFade {
 }
 
 /// Paints Slippi-style player name plates directly onto a non-interactive background layer inside
-/// `pic_rect` (logical egui coordinates of `present::picture`).
+/// `pic_rect` (logical egui coordinates of `present::picture`), horizontally aligned under each
+/// player's `%` HUD and vertically centered between the `%` HUD's bottom edge and `screen_bottom`.
 fn paint_name_plates(
     ctx: &egui::Context,
     plates: &[PlayerNamePlate],
     alpha: f32,
     pic_rect: egui::Rect,
+    screen_bottom: f32,
 ) {
     let alpha = alpha.clamp(0.0, 1.0);
     if plates.is_empty() || alpha <= 1e-4 || pic_rect.height() <= 0.0 || pic_rect.width() <= 0.0 {
@@ -2377,6 +2391,7 @@ fn paint_name_plates(
     let shadow_color =
         egui::Color32::from_rgba_unmultiplied(0, 0, 0, (140.0 * alpha).round() as u8);
     let shadow_offset = egui::vec2(0.0, (pic_h * 0.0016).clamp(0.75, 1.5));
+    let band_mid_y = bottom_band_mid_y(pic_rect, screen_bottom);
 
     for plate in plates {
         let layout_single_line = |size: f32, clamp_width: Option<f32>| {
@@ -2405,12 +2420,14 @@ fn paint_name_plates(
         let plate_w = (galley.size().x + 2.0 * pad_x).clamp(min_plate_w, max_plate_w);
         let plate_h = uniform_h.max(galley.size().y + 2.0 * pad_y);
         let raw_cx = pic_rect.left() + plate.u * pic_rect.width();
-        let raw_cy = pic_rect.top() + plate.v * pic_rect.height();
         let min_cx = pic_rect.left() + plate_w * 0.5 + 2.0;
         let max_cx = (pic_rect.right() - plate_w * 0.5 - 2.0).max(min_cx);
         let min_cy = pic_rect.top() + plate_h * 0.5 + 2.0;
-        let max_cy = (pic_rect.bottom() - plate_h * 0.5 - 2.0).max(min_cy);
-        let center = egui::pos2(raw_cx.clamp(min_cx, max_cx), raw_cy.clamp(min_cy, max_cy));
+        let max_cy = (screen_bottom - plate_h * 0.5 - 2.0).max(min_cy);
+        let center = egui::pos2(
+            raw_cx.clamp(min_cx, max_cx),
+            band_mid_y.clamp(min_cy, max_cy),
+        );
         let rect = egui::Rect::from_center_size(center, egui::vec2(plate_w, plate_h));
         let radius = plate_h * 0.22;
         painter.rect(rect, radius, fill, stroke, egui::StrokeKind::Inside);
@@ -2599,27 +2616,45 @@ fn overlay_ui(
         ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.0);
     }
     let size = input.screen_rect.expect("overlay screen rect").size();
+    let effective_pic = if pic_rect.height() > 0.0 && pic_rect.width() > 0.0 {
+        pic_rect
+    } else {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, size)
+    };
+    let band_mid_y = bottom_band_mid_y(effective_pic, size.y);
     let mut area_rect = None;
     let mut control = None;
     let out = ctx.run_ui(input, |ui| {
         if !name_plates.is_empty() && name_alpha > 1e-4 {
-            paint_name_plates(ui.ctx(), name_plates, name_alpha, pic_rect);
+            paint_name_plates(ui.ctx(), name_plates, name_alpha, effective_pic, size.y);
         }
         let Some(text) = bar else {
             return;
         };
-        let resp = egui::Area::new(egui::Id::new("replay-bar"))
-            .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -12.0])
+        let bar_id = egui::Id::new("replay-bar");
+        let est_bar_h = if text.meter.is_some() { 68.0 } else { 56.0 };
+        let bar_h = ui
+            .ctx()
+            .memory(|m| m.area_rect(bar_id))
+            .map_or(est_bar_h, |r| r.height().max(est_bar_h));
+        let min_center_y = bar_h * 0.5 + 4.0;
+        let max_center_y = (size.y - bar_h * 0.5 - 4.0).max(min_center_y);
+        let bar_center_y = band_mid_y.clamp(min_center_y, max_center_y);
+        let resp = egui::Area::new(bar_id)
+            .anchor(
+                egui::Align2::CENTER_CENTER,
+                [0.0, bar_center_y - size.y * 0.5],
+            )
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
                     .fill(egui::Color32::from_black_alpha(208))
                     .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(28)))
-                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .inner_margin(egui::Margin::symmetric(12, 6))
                     .corner_radius(6.0)
                     .show(ui, |ui| {
                         let width = (size.x - 48.0).clamp(260.0, 900.0);
                         ui.set_width(width);
-                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.spacing_mut().item_spacing.y = 4.0;
 
                         // Interactive seek track at the top of the bar (video-player layout).
                         let (hit_rect, track_resp) = ui.allocate_exact_size(
@@ -4987,6 +5022,78 @@ mod tests {
         assert!(
             out_hidden.shapes.is_empty(),
             "zero-alpha name plates must emit no shapes"
+        );
+    }
+
+    #[test]
+    fn name_plates_and_replay_bar_center_equidistantly_below_percent_hud() {
+        let ctx = egui::Context::default();
+        let now = Instant::now();
+        let mut scrub = ScrubState::default();
+        // Simulate 4K @ 150% DPI with `ui::ZOOM = 1.5` (logical screen 1706.7 x 960).
+        let (w, h) = (3840u32, 2160u32);
+        let scale = 1.5f32;
+        ctx.options_mut(|o| o.zoom_factor = crate::ui::ZOOM);
+        let (input, ppp) = crate::present::overlay_input(&ctx, w, h, scale);
+        let screen = input.screen_rect.expect("screen rect");
+        let pic_rect = screen;
+        let hud_bottom = pic_rect.top() + HUD_PERCENT_BOTTOM_V * pic_rect.height();
+        let expected_mid = 0.5 * (hud_bottom + screen.bottom());
+        assert!((bottom_band_mid_y(pic_rect, screen.bottom()) - expected_mid).abs() < 1e-3);
+
+        // Replay bar settles centered on `expected_mid` with equal gaps above and below.
+        let text = BarText {
+            position: Position {
+                tick: 600,
+                frame: 477,
+                offset: 123,
+                end: 1200,
+                first: -123,
+                last: 1077,
+            },
+            progress: 0.5,
+            paused: true,
+            speed: Speed::Normal,
+            status: "Paused".to_owned(),
+            time: "0:10 / 0:20".to_owned(),
+            meter: None,
+            markers: Vec::new(),
+            has_panel: true,
+        };
+        let mut bar_rect = egui::Rect::NOTHING;
+        for _ in 0..2 {
+            let (inp, _) = crate::present::overlay_input(&ctx, w, h, scale);
+            let (r, _, _) = overlay_ui(&ctx, inp, Some(&text), &[], 0.0, pic_rect, &mut scrub, now);
+            bar_rect = r.expect("bar rect");
+        }
+        let top_gap = bar_rect.top() - hud_bottom;
+        let bottom_gap = screen.bottom() - bar_rect.bottom();
+        assert!(
+            top_gap > 0.0 && bottom_gap > 0.0 && (top_gap - bottom_gap).abs() < 1.5,
+            "replay bar must sit equidistantly below % HUD (top_gap={top_gap:.2}, bottom_gap={bottom_gap:.2}, ppp={ppp})"
+        );
+
+        // Name plates also center on `expected_mid` (verify emitted background rect bounds).
+        let plates = vec![PlayerNamePlate {
+            name: "Zain".to_owned(),
+            u: 0.35,
+            v: 0.99,
+        }];
+        let (inp, _) = crate::present::overlay_input(&ctx, w, h, scale);
+        let (_, _, out) = overlay_ui(&ctx, inp, None, &plates, 1.0, pic_rect, &mut scrub, now);
+        let plate_rect = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::epaint::Shape::Rect(r) => Some(r.rect),
+                _ => None,
+            })
+            .expect("name plate rect");
+        let p_top_gap = plate_rect.top() - hud_bottom;
+        let p_bottom_gap = screen.bottom() - plate_rect.bottom();
+        assert!(
+            p_top_gap > 0.0 && p_bottom_gap > 0.0 && (p_top_gap - p_bottom_gap).abs() < 1.0,
+            "name plate must sit equidistantly below % HUD (top_gap={p_top_gap:.2}, bottom_gap={p_bottom_gap:.2})"
         );
     }
 }
