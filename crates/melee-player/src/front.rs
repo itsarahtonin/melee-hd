@@ -761,7 +761,7 @@ impl Default for Settings {
             // Both on by default since 2026-11-14 (Sarah).
             high_refresh: Mode::Extrapolate,
             present: Present::Mailbox,
-            reflex: ReflexMode::On,
+            reflex: ReflexMode::Off,
             added_delay: 0,
             sim_delay: 0.0,
             panel_lag_ms: None,
@@ -1239,7 +1239,7 @@ impl Settings {
                         self.slippi_save = b;
                     }
                 }
-                "disc-speed" if !given.disc_speed => {
+                "disc-speed" => {
                     if let Some(d) = parse_disc_speed(v) {
                         self.disc_speed = d;
                     }
@@ -1632,6 +1632,9 @@ pub struct Panel {
     pub running_card: bool,
     /// The disc speed Melee runs now (the setting's takes effect at the next start).
     pub running_disc_speed: DiscSpeed,
+    /// True once the player has explicitly edited Disc speed in this session's Settings panel,
+    /// so restarting Melee applies the panel's choice instead of a launch-time `--disc-speed`.
+    pub disc_speed_edited: bool,
     /// The Controllers tab's state.
     pub controllers: crate::controllers::Controllers,
     /// The adapter ports' PhobGCC sections.
@@ -1695,6 +1698,7 @@ impl Panel {
             running,
             running_card,
             running_disc_speed,
+            disc_speed_edited: false,
             tab: Tab::Display,
             quick: Default::default(),
             recordings: Default::default(),
@@ -2830,6 +2834,7 @@ impl Panel {
                         ui.end_row();
                     }
 
+                    let prev_disc = s.disc_speed;
                     let chosen_disc = &mut s.disc_speed;
                     let disc_help = format!(
                         "{} {}",
@@ -2845,6 +2850,9 @@ impl Panel {
                                 ui.selectable_value(chosen_disc, d, name.get());
                             }
                         });
+                    if s.disc_speed != prev_disc {
+                        self.disc_speed_edited = true;
+                    }
                     with_help(ui, r.response, &disc_help);
                     ui.end_row();
                 });
@@ -4218,17 +4226,16 @@ mod tests {
         );
         assert_eq!(legacy.disc_speed, DiscSpeed::Fast);
 
-        // CLI override wins over `settings.txt`.
+        // CLI `--disc-speed` (`given.disc_speed == true`) stays separate in `Args` so restoring
+        // `settings.txt` preserves the user's saved console preference on a no-edit Settings close.
         let given = Given {
             disc_speed: true,
             ..Given::default()
         };
-        let mut s = Settings {
-            disc_speed: DiscSpeed::Drive,
-            ..Settings::default()
-        };
-        s.restore("disc-speed = fast\n", &given);
+        let mut s = Settings::default();
+        s.restore("disc-speed = drive\n", &given);
         assert_eq!(s.disc_speed, DiscSpeed::Drive);
+        assert!(s.save().contains("disc-speed = drive\n"));
     }
 
     /// Changing Disc speed (or Ruleset / Memory card) from the running console's value triggers
@@ -4586,6 +4593,7 @@ mod tests {
 
     #[test]
     fn reflex_setting_round_trips_and_respects_cli_override() {
+        assert_eq!(Settings::default().reflex, ReflexMode::Off);
         for mode in [ReflexMode::Off, ReflexMode::On, ReflexMode::Boost] {
             let s = Settings {
                 reflex: mode,

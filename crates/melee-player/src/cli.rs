@@ -107,8 +107,14 @@ pub(crate) struct Args {
     /// How fast the disc reads, when `--disc-speed` or `settings.txt` says: for console
     /// sessions, [`front::DEFAULT_DISC_SPEED`] (`Fast`) by default; for replays, Slippi's fast
     /// disc speed (`Settings::from_replay`) unless `--disc-speed` was explicitly passed on the
-    /// command line (`given.disc_speed`); for developer CLI matches, a drive's pace unless set.
+    /// command line (`cli_disc_speed` / `given.disc_speed`); for developer CLI matches, a drive's
+    /// pace unless set.
     pub(crate) disc_speed: Option<DiscSpeed>,
+    /// Explicit `--disc-speed` passed on the command line, kept separate from the saved
+    /// `front::Settings.disc_speed` preference so closing Settings with no edit never mutates
+    /// `settings.txt` (and never degrades `FastFlat` into `fast`), and panel/dropped replays
+    /// honor the exact same CLI override as direct interactive replay launches.
+    pub(crate) cli_disc_speed: Option<DiscSpeed>,
     /// The settings the command line gave, which win over the kept ones.
     pub(crate) given: front::Given,
     /// Scans presented frames for one-frame dropouts and captures them.
@@ -283,7 +289,7 @@ fn parse_args_from_inner(
         adapter: true,
         latency_log: None,
         present: present::Present::Mailbox,
-        reflex: reflex::ReflexMode::On,
+        reflex: reflex::ReflexMode::Off,
         added_delay: 0,
         sim_delay: 0.0,
         audio_exclusive: false,
@@ -319,6 +325,7 @@ fn parse_args_from_inner(
         settings_tab: front::Tab::Settings,
         fullscreen: false,
         disc_speed: None,
+        cli_disc_speed: None,
         given: front::Given::default(),
         flicker_scan: false,
         perf_report: None,
@@ -577,8 +584,9 @@ fn parse_args_from_inner(
                 a.given.fullscreen = true;
             }
             "--disc-speed" => {
-                a.disc_speed =
-                    Some(DiscSpeed::parse(&value()?).ok_or("--disc-speed fast|fast-flat|drive")?);
+                let d = DiscSpeed::parse(&value()?).ok_or("--disc-speed fast|fast-flat|drive")?;
+                a.disc_speed = Some(d);
+                a.cli_disc_speed = Some(d);
                 a.given.disc_speed = true;
             }
             "--widescreen" => {
@@ -848,12 +856,30 @@ pub(crate) fn settings_of(args: &Args) -> front::Settings {
     if g.slippi_save {
         s.slippi_save = args.slippi_save;
     }
-    if g.disc_speed
-        && let Some(d) = args.disc_speed
-    {
-        s.disc_speed = d;
-    }
+    // Keep CLI `--disc-speed` (`args.cli_disc_speed`) separate from saved `s.disc_speed` so
+    // closing Settings with no disc-speed edit never overwrites `settings.txt` or degrades
+    // `FastFlat` into `fast`.
     s
+}
+
+/// Applies the replay disc-speed resolution rule in place for interactive replay launches:
+/// an explicit CLI `--disc-speed` override (`cli_disc_speed`) wins; otherwise replay playback
+/// clears `disc_speed` / `given.disc_speed` so `Settings::from_replay`'s Slippi fast disc speed
+/// is used regardless of the saved console Disc speed setting.
+pub(crate) fn apply_replay_disc_speed(args: &mut Args) {
+    args.disc_speed = args.cli_disc_speed;
+    args.given.disc_speed = args.cli_disc_speed.is_some();
+}
+
+/// Builds `Args` for launching a replay via the Recordings panel or drag-and-drop using the
+/// exact same CLI `--disc-speed` resolution rule as direct interactive replay launches.
+pub(crate) fn replay_launch_args(base: &Args, path: std::path::PathBuf) -> Args {
+    let mut args = base.clone();
+    args.replay = Some(path);
+    args.power_on = false;
+    args.inputs = None;
+    apply_replay_disc_speed(&mut args);
+    args
 }
 
 /// The command line with the settings in it.
@@ -885,7 +911,7 @@ pub(crate) fn with_settings(mut a: Args, s: &front::Settings) -> Args {
     a.audio_asio = s.audio_mode == front::AudioMode::Asio;
     a.ruleset = s.ruleset;
     a.slippi_save = s.slippi_save;
-    a.disc_speed = Some(s.disc_speed);
+    a.disc_speed = a.cli_disc_speed.or(Some(s.disc_speed));
     a
 }
 
@@ -1629,32 +1655,82 @@ mod tests {
     fn disc_speed_cli_override_and_settings_merge() {
         let bare = parse(&[]).expect("defaults");
         assert_eq!(bare.disc_speed, None);
+        assert_eq!(bare.cli_disc_speed, None);
         assert!(!bare.given.disc_speed);
 
         let drive = parse(&["--disc-speed", "drive"]).expect("--disc-speed drive");
         assert_eq!(drive.disc_speed, Some(DiscSpeed::Drive));
+        assert_eq!(drive.cli_disc_speed, Some(DiscSpeed::Drive));
         assert!(drive.given.disc_speed);
 
         let fast_flat = parse(&["--disc-speed", "fast-flat"]).expect("--disc-speed fast-flat");
         assert_eq!(fast_flat.disc_speed, Some(DiscSpeed::FastFlat));
+        assert_eq!(fast_flat.cli_disc_speed, Some(DiscSpeed::FastFlat));
         assert!(fast_flat.given.disc_speed);
 
         assert!(parse(&["--disc-speed", "bogus"]).is_err());
 
         // `with_settings` carries the user's saved disc speed into `Args` without setting
-        // `given.disc_speed`, so replay playback still uses Slippi's Fast speed.
-        let s = front::Settings {
+        // `given.disc_speed` / `cli_disc_speed`, so replay playback still uses Slippi's Fast speed.
+        let saved_drive = front::Settings {
             disc_speed: DiscSpeed::Drive,
             ..front::Settings::default()
         };
-        let merged = with_settings(bare, &s);
+        let merged = with_settings(bare, &saved_drive);
         assert_eq!(merged.disc_speed, Some(DiscSpeed::Drive));
+        assert_eq!(merged.cli_disc_speed, None);
         assert!(!merged.given.disc_speed);
+
+        // CLI `--disc-speed` stays separate from saved `Settings.disc_speed`: closing Settings
+        // with no edit preserves the previously saved console preference (`Drive`) and never
+        // degrades `FastFlat` into `fast` in `settings.txt`, while `Args` keeps `FastFlat`.
+        let mut settings = front::Settings::default();
+        settings.restore("disc-speed = drive\n", &fast_flat.given);
+        assert_eq!(settings.disc_speed, DiscSpeed::Drive);
+        assert!(settings.save().contains("disc-speed = drive\n"));
+        let merged_override = with_settings(fast_flat.clone(), &settings);
+        assert_eq!(merged_override.disc_speed, Some(DiscSpeed::FastFlat));
+        assert_eq!(merged_override.cli_disc_speed, Some(DiscSpeed::FastFlat));
+        assert!(merged_override.given.disc_speed);
+
+        // Direct interactive replay launches and panel/dropped replay launches honor the exact
+        // same CLI `--disc-speed` resolution rule across `fast`, `fast-flat`, `drive`, and none.
+        for (cli_args, expected_disc, expected_given) in [
+            (&[][..], None, false),
+            (&["--disc-speed", "fast"][..], Some(DiscSpeed::Fast), true),
+            (
+                &["--disc-speed", "fast-flat"][..],
+                Some(DiscSpeed::FastFlat),
+                true,
+            ),
+            (&["--disc-speed", "drive"][..], Some(DiscSpeed::Drive), true),
+        ] {
+            let mut direct_args = cli_args.to_vec();
+            direct_args.push("direct.slp");
+            let mut direct = with_settings(parse(&direct_args).expect("direct"), &saved_drive);
+            apply_replay_disc_speed(&mut direct);
+            assert_eq!(direct.disc_speed, expected_disc, "direct {cli_args:?}");
+            assert_eq!(
+                direct.given.disc_speed, expected_given,
+                "direct {cli_args:?}"
+            );
+
+            let base = with_settings(parse(cli_args).expect("base"), &saved_drive);
+            let panel_or_drop = replay_launch_args(&base, std::path::PathBuf::from("drop.slp"));
+            assert_eq!(
+                panel_or_drop.disc_speed, expected_disc,
+                "panel/drop {cli_args:?}"
+            );
+            assert_eq!(
+                panel_or_drop.given.disc_speed, expected_given,
+                "panel/drop {cli_args:?}"
+            );
+        }
     }
 
     #[test]
     fn reflex_flag_parses_and_merges_with_settings() {
-        assert_eq!(parse(&[]).unwrap().reflex, reflex::ReflexMode::On);
+        assert_eq!(parse(&[]).unwrap().reflex, reflex::ReflexMode::Off);
         assert!(!parse(&[]).unwrap().given.reflex);
 
         for (arg, expected) in [

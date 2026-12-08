@@ -1365,10 +1365,11 @@ impl App {
                 self.viewer = self.viewer_of(s);
                 self.start_script();
             }
+            let first_tick_of_turn = *turn_ticks == 0;
             let ran = if self.ticks_beside() {
-                self.tick_beside(plan, None)
+                self.tick_beside(plan, None, first_tick_of_turn)
             } else {
-                self.run_tick(plan)
+                self.run_tick(plan, first_tick_of_turn)
             };
             if !ran {
                 return (plan.start, false);
@@ -1402,15 +1403,26 @@ impl App {
 
     /// Runs a tick as planned on this thread (with Off, its frame drawn and presented after
     /// it); false when the match stopped.
-    fn run_tick(&mut self, plan: jit::Plan) -> bool {
+    fn run_tick(&mut self, plan: jit::Plan, first_tick_of_turn: bool) -> bool {
         // A frame still held (the clock put back on now since) shows before the tick moves on.
         let held = self.hold.take();
         self.show_held(held);
         let live_reflex = !self.unshown
             && !self.panel_pauses()
             && !self.viewer.as_ref().is_some_and(|v| !v.plays());
+        let presampled =
+            !self.panel_open() && self.pending_sample.is_some_and(|(t, _)| t == self.ticks);
+        let sleep_now = should_reflex_sleep(
+            live_reflex,
+            first_tick_of_turn,
+            plan,
+            Instant::now(),
+            presampled,
+        );
         let reflex_fid = if live_reflex && let Some(shown) = self.shown.as_mut() {
-            shown.reflex_sleep();
+            if sleep_now {
+                shown.reflex_sleep();
+            }
             let fid = shown.reflex_begin_frame();
             shown.reflex_marker(fid, reflex::Marker::SimulationStart);
             self.reflex_frame_id = Some(fid);
@@ -1479,14 +1491,30 @@ impl App {
     /// the tick (it shows it). The tick reads the controllers when it starts, as on this thread,
     /// and after it the copy of what it left and the next tick's prediction are made beside each
     /// other ([`fill_back`]). False when the match stopped.
-    fn tick_beside(&mut self, plan: jit::Plan, first: Option<Instant>) -> bool {
+    fn tick_beside(
+        &mut self,
+        plan: jit::Plan,
+        first: Option<Instant>,
+        first_tick_of_turn: bool,
+    ) -> bool {
         let held = self.hold.take();
         self.show_held(held);
         let live_reflex = !self.unshown && !self.panel_pauses();
+        let presampled =
+            !self.panel_open() && self.pending_sample.is_some_and(|(t, _)| t == self.ticks);
+        let sleep_now = first.is_none()
+            && should_reflex_sleep(
+                live_reflex,
+                first_tick_of_turn,
+                plan,
+                Instant::now(),
+                presampled,
+            );
         let reflex_fid = if live_reflex && let Some(shown) = self.shown.as_mut() {
-            // Only sleep when starting a tick directly at its deadline, never before a due
-            // speculative/interpolated high-refresh sub-frame (`first.is_some()`).
-            if first.is_none() {
+            // Only sleep on the first on-time tick of a turn, never on catch-up ticks, late
+            // ticks, pre-sampled sim-delay ticks, or speculative high-refresh sub-frames
+            // (`first.is_some()`).
+            if sleep_now {
                 shown.reflex_sleep();
             }
             let fid = shown.reflex_begin_frame();
@@ -2256,7 +2284,7 @@ impl App {
         let mut ticked = false;
         match allow_tick.then(|| self.tick_within(now)).flatten() {
             Some(plan) => {
-                if self.tick_beside(plan, Some(now)) {
+                if self.tick_beside(plan, Some(now), false) {
                     *turn_ticks += 1;
                     ticked = true;
                 }
@@ -3258,7 +3286,13 @@ impl App {
     /// Powers the console on in the background (its disc files read, the boot run), the
     /// window black meanwhile, as a console's is, with a meter when that's slow.
     fn power_on(&mut self) {
-        let args = power_on_args(&self.args, self.front.as_ref().map(|f| &f.panel.settings));
+        let args = power_on_args(
+            &self.args,
+            self.front.as_ref().map(|f| &f.panel.settings),
+            self.front
+                .as_ref()
+                .is_some_and(|f| f.panel.disc_speed_edited),
+        );
         let ruleset = args.ruleset;
         // The session's recording is known once the power-on made it.
         self.session_rec = None;
@@ -4438,14 +4472,7 @@ impl App {
     /// Spawns the background thread that loads `path` for the currently active `self.replay`.
     fn spawn_replay_boot(&mut self, path: std::path::PathBuf) {
         eprintln!("playing the replay {}", path.display());
-        let mut args = self.args.clone();
-        args.replay = Some(path);
-        args.power_on = false;
-        args.inputs = None;
-        // Never let the console Disc speed setting (or a front-end CLI flag) override replay
-        // playback's Slippi fast disc speed.
-        args.disc_speed = None;
-        args.given.disc_speed = false;
+        let mut args = cli::replay_launch_args(&self.args, path);
         // Melee's output device plays the replay's sound (`sound::hand_over`) when Melee is set
         // aside with an active output; defer opening a second output here while keeping `mute` as
         // the user's preference so `hand_over` still opens a replacement if Melee's worker died.
@@ -5437,10 +5464,20 @@ impl ApplicationHandler for App {
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.shown.is_none() {
+            let prev_backend = self.gpu.adapter.get_info().backend;
             let shown = match self.early_window.take() {
-                Some(w) => present::Shown::with_window(&self.gpu, w),
-                None => present::Shown::new(&self.gpu, event_loop, self.args.fullscreen),
+                Some(w) => present::Shown::with_window(&mut self.gpu, w),
+                None => present::Shown::new(&mut self.gpu, event_loop, self.args.fullscreen),
             };
+            if self.gpu.adapter.get_info().backend != prev_backend {
+                if self.scan.is_some() {
+                    self.scan = Some(flicker::Scan::new(&self.gpu));
+                }
+                progress::mark(&format!(
+                    "the GPU switched ({})",
+                    present::describe(&self.gpu.adapter)
+                ));
+            }
             // Sync the real window size right away (on Windows fullscreen launch, `early`
             // already consumed the initial `Resized` event before `App` took over the window).
             let inner = shown.window.inner_size();
@@ -6055,12 +6092,15 @@ impl ApplicationHandler for App {
                     );
                     return;
                 }
-                self.run_tick(jit::Plan {
-                    start: now,
-                    due: now,
-                    target: None,
-                    render: true,
-                });
+                self.run_tick(
+                    jit::Plan {
+                        start: now,
+                        due: now,
+                        target: None,
+                        render: true,
+                    },
+                    false,
+                );
             }
             if !self.ended() {
                 event_loop.set_control_flow(ControlFlow::Poll);
@@ -6286,17 +6326,22 @@ impl ApplicationHandler for App {
         let now = Instant::now();
         let poll = now + pad_nav::POLL;
         let flow = match self.front.as_mut().and_then(|f| f.window.as_mut()) {
-            Some(w) if paneled => match w.repaint_at {
-                Some(t) if t <= now => {
-                    w.repaint_at = None;
-                    if let Some(s) = &self.shown {
-                        s.window.request_redraw();
-                    }
-                    ControlFlow::WaitUntil(poll)
+            Some(w) if paneled => {
+                if w.repaint_at.is_none() && fonts::loading() {
+                    w.repaint_at = Some(now + Duration::from_millis(50));
                 }
-                Some(t) => ControlFlow::WaitUntil(t.min(poll)),
-                None => ControlFlow::WaitUntil(poll),
-            },
+                match w.repaint_at {
+                    Some(t) if t <= now => {
+                        w.repaint_at = None;
+                        if let Some(s) = &self.shown {
+                            s.window.request_redraw();
+                        }
+                        ControlFlow::WaitUntil(poll)
+                    }
+                    Some(t) => ControlFlow::WaitUntil(t.min(poll)),
+                    None => ControlFlow::WaitUntil(poll),
+                }
+            }
             _ => ControlFlow::Wait,
         };
         let flow = self.clamp_surface_retry(flow, now);
@@ -6304,9 +6349,32 @@ impl ApplicationHandler for App {
     }
 }
 
+/// Maximum lateness past `plan.start` for which pre-simulation NVIDIA Reflex sleep still runs.
+/// Normal on-time wakeups land within a fraction of a millisecond of `plan.start`; late ticks
+/// skip Reflex sleep so they never fall further behind Melee's 60 Hz clock.
+const REFLEX_LATE_TOLERANCE: Duration = Duration::from_millis(1);
+
+/// Whether pre-simulation NVIDIA Reflex sleep should run before this tick.
+///
+/// Only runs on the first live tick of a turn when the tick is on time, will render, and has not
+/// already pre-sampled input for sub-frame sim delay.
+fn should_reflex_sleep(
+    live_reflex: bool,
+    first_tick_of_turn: bool,
+    plan: jit::Plan,
+    now: Instant,
+    presampled: bool,
+) -> bool {
+    live_reflex
+        && first_tick_of_turn
+        && plan.render
+        && !presampled
+        && now.saturating_duration_since(plan.start) <= REFLEX_LATE_TOLERANCE
+}
+
 /// What a power-on runs with: the command line's `args`, with the panel's `settings` (when
 /// there's a panel) for what a session records and the ruleset it runs.
-fn power_on_args(args: &Args, settings: Option<&front::Settings>) -> Args {
+fn power_on_args(args: &Args, settings: Option<&front::Settings>, disc_speed_edited: bool) -> Args {
     let mut args = args.clone();
     args.replay = None;
     args.power_on = true;
@@ -6318,7 +6386,11 @@ fn power_on_args(args: &Args, settings: Option<&front::Settings>) -> Args {
         args.compress_replays = s.compress_replays;
         args.ruleset = s.ruleset;
         args.slippi_save = s.slippi_save;
-        args.disc_speed = Some(s.disc_speed);
+        args.disc_speed = if disc_speed_edited {
+            Some(s.disc_speed)
+        } else {
+            args.cli_disc_speed.or(Some(s.disc_speed))
+        };
     }
     args
 }
@@ -6591,8 +6663,8 @@ fn run(
     };
     // Never let the console Disc speed setting override replay playback's Slippi fast disc speed
     // unless `--disc-speed` was explicitly passed on the command line.
-    if interactive_replay && !args.given.disc_speed {
-        args.disc_speed = None;
+    if interactive_replay {
+        cli::apply_replay_disc_speed(&mut args);
     }
     if let Some(f) = &front {
         sound::set_output(f.panel.settings.output());
@@ -6622,7 +6694,7 @@ fn run(
     let early_boot = match (&front, &restore) {
         (Some(f), None) if args.front => Some((
             JoinOnDrop::new(boot(
-                power_on_args(&args, Some(&f.panel.settings)),
+                power_on_args(&args, Some(&f.panel.settings), false),
                 opened_disc.take(),
             )),
             Instant::now(),
@@ -7499,8 +7571,68 @@ mod unit_tests {
         assert!(!direct.power_on);
         assert!(direct.replay.is_some());
 
-        let booted = power_on_args(&direct, Some(&front::Settings::default()));
+        let booted = power_on_args(&direct, Some(&front::Settings::default()), false);
         assert!(booted.power_on);
         assert!(booted.replay.is_none());
+
+        // Launch with `--disc-speed fast-flat` while saved `settings.txt` has `drive`:
+        // initial power-on honors `FastFlat`, closing Settings with no edit keeps `Drive` saved,
+        // and editing Disc speed in Settings switches subsequent restarts to the panel choice.
+        let cli_fast_flat =
+            cli::parse_args_from(vec!["--disc-speed".to_owned(), "fast-flat".to_owned()])
+                .expect("parse --disc-speed fast-flat");
+        let saved_drive = front::Settings {
+            disc_speed: melee_sim::audio::clock::DiscSpeed::Drive,
+            ..front::Settings::default()
+        };
+        let initial = power_on_args(&cli_fast_flat, Some(&saved_drive), false);
+        assert_eq!(
+            initial.disc_speed,
+            Some(melee_sim::audio::clock::DiscSpeed::FastFlat)
+        );
+        let after_edit = power_on_args(&cli_fast_flat, Some(&saved_drive), true);
+        assert_eq!(
+            after_edit.disc_speed,
+            Some(melee_sim::audio::clock::DiscSpeed::Drive)
+        );
+    }
+
+    #[test]
+    fn reflex_sleep_guard_blocks_catchup_late_unrendered_and_presampled_ticks() {
+        let t0 = Instant::now();
+        let on_time = jit::Plan {
+            start: t0,
+            due: t0,
+            target: None,
+            render: true,
+        };
+        // First live tick on time with no pre-sampled input sleeps.
+        assert!(should_reflex_sleep(true, true, on_time, t0, false));
+        assert!(should_reflex_sleep(
+            true,
+            true,
+            on_time,
+            t0 + Duration::from_micros(500),
+            false
+        ));
+        // Catch-up ticks (2..4) must never sleep.
+        assert!(!should_reflex_sleep(true, false, on_time, t0, false));
+        // Late ticks past `plan.start` must not sleep.
+        assert!(!should_reflex_sleep(
+            true,
+            true,
+            on_time,
+            t0 + REFLEX_LATE_TOLERANCE + Duration::from_micros(1),
+            false
+        ));
+        // Ticks whose input was already read by sub-frame sim delay must not sleep.
+        assert!(!should_reflex_sleep(true, true, on_time, t0, true));
+        // Unrendered catch-up ticks and non-live ticks must not sleep.
+        let unrendered = jit::Plan {
+            render: false,
+            ..on_time
+        };
+        assert!(!should_reflex_sleep(true, true, unrendered, t0, false));
+        assert!(!should_reflex_sleep(false, true, on_time, t0, false));
     }
 }

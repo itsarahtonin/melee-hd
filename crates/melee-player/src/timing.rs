@@ -20,7 +20,7 @@
 //! `CADisplayLink`); where nothing does (X11), the scheduler runs ticks at their own cadence.
 
 #[cfg(any(windows, test))]
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 #[cfg(any(windows, test))]
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -460,6 +460,24 @@ fn offset_instant(base: Instant, nanos: i64) -> Option<Instant> {
     }
 }
 
+/// Maximum number of detached wedged DXGI vblank workers allowed in flight before new clocks
+/// refuse to spawn additional `TIME_CRITICAL` threads and fall back cleanly to timer pacing.
+#[cfg(any(windows, test))]
+const MAX_WEDGED_VBLANK_WORKERS: usize = 1;
+
+#[cfg(windows)]
+fn global_wedged_workers() -> Arc<AtomicUsize> {
+    static WEDGED: std::sync::OnceLock<Arc<AtomicUsize>> = std::sync::OnceLock::new();
+    Arc::clone(WEDGED.get_or_init(|| Arc::new(AtomicUsize::new(0))))
+}
+
+/// Synchronized exit/detach handshake between [`VblankClockInner::stop`] and [`vblank_worker`].
+#[cfg(any(windows, test))]
+struct WorkerExitState {
+    finished: bool,
+    detached: bool,
+}
+
 /// Lock-free seqlock + control state shared between [`VblankClock`] and its background worker.
 #[cfg(any(windows, test))]
 struct VblankShared {
@@ -486,14 +504,18 @@ struct VblankShared {
     /// Wakes the worker immediately out of error/no-output backoff on monitor change or shutdown.
     ctrl_lock: Mutex<()>,
     ctrl_cv: Condvar,
-    /// Signaled by the worker right before exiting so shutdown can join cleanly with a bound.
-    done_lock: Mutex<bool>,
+    /// Signaled by the worker right before exiting so shutdown can join cleanly with a bound
+    /// and coordinate detached wedged-worker accounting without races.
+    done_lock: Mutex<WorkerExitState>,
     done_cv: Condvar,
+    /// Shared count of currently detached wedged workers (decremented once a wedged worker
+    /// unblocks and releases its DXGI COM objects).
+    wedged_workers: Arc<AtomicUsize>,
 }
 
 #[cfg(any(windows, test))]
 impl VblankShared {
-    fn new(initial_monitor: isize) -> Self {
+    fn new(initial_monitor: isize, wedged_workers: Arc<AtomicUsize>) -> Self {
         Self {
             epoch: Instant::now(),
             seq: AtomicU64::new(0),
@@ -507,8 +529,12 @@ impl VblankShared {
             stop: AtomicBool::new(false),
             ctrl_lock: Mutex::new(()),
             ctrl_cv: Condvar::new(),
-            done_lock: Mutex::new(false),
+            done_lock: Mutex::new(WorkerExitState {
+                finished: false,
+                detached: false,
+            }),
             done_cv: Condvar::new(),
+            wedged_workers,
         }
     }
 
@@ -619,7 +645,34 @@ trait VblankSource: Send + 'static {
 }
 
 #[cfg(any(windows, test))]
-fn vblank_worker<S: VblankSource>(shared: Arc<VblankShared>, mut source: S, min_backoff: Duration) {
+struct WorkerExitGuard {
+    shared: Arc<VblankShared>,
+}
+
+#[cfg(any(windows, test))]
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .shared
+            .done_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.finished = true;
+        if state.detached {
+            self.shared.wedged_workers.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.shared.done_cv.notify_all();
+    }
+}
+
+#[cfg(any(windows, test))]
+fn vblank_worker<S: VblankSource>(shared: Arc<VblankShared>, source: S, min_backoff: Duration) {
+    // Declared before `source` so `source` (and any DXGI COM objects it owns) drops first on
+    // normal exit or unwind, before signaling completion and decrementing `wedged_workers`.
+    let _exit_guard = WorkerExitGuard {
+        shared: Arc::clone(&shared),
+    };
+    let mut source = source;
     source.on_thread_start();
 
     let freq = source.qpc_freq();
@@ -718,9 +771,6 @@ fn vblank_worker<S: VblankSource>(shared: Arc<VblankShared>, mut source: S, min_
     }
 
     source.unbind();
-    let mut done = shared.done_lock.lock().unwrap_or_else(|e| e.into_inner());
-    *done = true;
-    shared.done_cv.notify_all();
 }
 
 /// Inner thread handle shared by Windows [`VblankClock`] and cross-platform unit tests.
@@ -729,17 +779,51 @@ struct VblankClockInner {
     shared: Arc<VblankShared>,
     thread: Option<std::thread::JoinHandle<()>>,
     shutdown_timeout: Duration,
+    #[cfg(test)]
+    detached_on_stop: bool,
 }
 
 #[cfg(any(windows, test))]
 impl VblankClockInner {
+    #[cfg(test)]
     fn start<S: VblankSource>(
         initial_monitor: isize,
         source: S,
         min_backoff: Duration,
         shutdown_timeout: Duration,
     ) -> Self {
-        let shared = Arc::new(VblankShared::new(initial_monitor));
+        Self::start_with_wedged(
+            initial_monitor,
+            source,
+            min_backoff,
+            shutdown_timeout,
+            Arc::new(AtomicUsize::new(0)),
+        )
+    }
+
+    fn start_with_wedged<S: VblankSource>(
+        initial_monitor: isize,
+        source: S,
+        min_backoff: Duration,
+        shutdown_timeout: Duration,
+        wedged_workers: Arc<AtomicUsize>,
+    ) -> Self {
+        let shared = Arc::new(VblankShared::new(
+            initial_monitor,
+            Arc::clone(&wedged_workers),
+        ));
+        // If a previous worker wedged inside DXGI `WaitForVBlank()` and has not yet returned,
+        // avoid piling up additional `TIME_CRITICAL` threads/COM objects and fall back cleanly
+        // to timer pacing (`grid_at` stays `None`).
+        if wedged_workers.load(Ordering::Acquire) >= MAX_WEDGED_VBLANK_WORKERS {
+            return Self {
+                shared,
+                thread: None,
+                shutdown_timeout,
+                #[cfg(test)]
+                detached_on_stop: false,
+            };
+        }
         let worker_shared = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("vblank clock".into())
@@ -749,6 +833,8 @@ impl VblankClockInner {
             shared,
             thread,
             shutdown_timeout,
+            #[cfg(test)]
+            detached_on_stop: false,
         }
     }
 
@@ -774,16 +860,18 @@ impl VblankClockInner {
         let Some(handle) = self.thread.take() else {
             return;
         };
+        let generation = self.shared.target_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shared.publish(generation, None);
         self.shared.stop.store(true, Ordering::Release);
         self.shared.notify_ctrl();
 
         let deadline = Instant::now() + self.shutdown_timeout;
-        let mut done = self
+        let mut state = self
             .shared
             .done_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        while !*done {
+        while !state.finished {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -791,15 +879,30 @@ impl VblankClockInner {
             let (g, res) = self
                 .shared
                 .done_cv
-                .wait_timeout(done, left)
+                .wait_timeout(state, left)
                 .unwrap_or_else(|e| e.into_inner());
-            done = g;
+            state = g;
             if res.timed_out() {
                 break;
             }
         }
-        let finished = *done;
-        drop(done);
+        let finished = state.finished;
+        if !finished {
+            // Mark detached while still holding `done_lock` so `WorkerExitGuard::drop` is
+            // guaranteed to see `detached == true` and decrement `wedged_workers` if the driver
+            // call later unblocks.
+            state.detached = true;
+            self.shared.wedged_workers.fetch_add(1, Ordering::AcqRel);
+            #[cfg(test)]
+            {
+                self.detached_on_stop = true;
+            }
+            #[cfg(not(test))]
+            eprintln!(
+                "timing: DXGI vblank worker timed out on stop; detaching and falling back to timer pacing"
+            );
+        }
+        drop(state);
         if finished {
             let _ = handle.join();
         }
@@ -828,11 +931,12 @@ impl VblankClock {
         {
             let monitor = os::window_monitor(window).unwrap_or(0);
             VblankClock {
-                inner: VblankClockInner::start(
+                inner: VblankClockInner::start_with_wedged(
                     monitor,
                     os::DxgiVblankSource::new(),
                     Duration::from_millis(50),
                     VBLANK_SHUTDOWN_TIMEOUT,
+                    global_wedged_workers(),
                 ),
             }
         }
@@ -1116,8 +1220,6 @@ mod os {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
-
     use super::*;
 
     #[test]
@@ -1742,6 +1844,105 @@ mod tests {
             st.unblock = true;
             ctrl.cv.notify_all();
         }
+    }
+
+    #[test]
+    fn wedged_vblank_worker_caps_detached_threads_and_falls_back_to_timer_pacing() {
+        let wedged = Arc::new(AtomicUsize::new(0));
+        let (src1, ctrl1) = MockSource::pair();
+        {
+            let mut st = ctrl1.state.lock().unwrap();
+            st.monitors.insert(7, 166_667);
+            st.block_wait = true;
+        }
+        let mut clock1 = VblankClockInner::start_with_wedged(
+            7,
+            MockSourceWithCv {
+                inner: src1,
+                cv: Arc::clone(&ctrl1.cv),
+                wait_calls: Arc::clone(&ctrl1.wait_calls),
+            },
+            Duration::from_millis(5),
+            Duration::from_millis(40),
+            Arc::clone(&wedged),
+        );
+        assert!(
+            wait_until(Duration::from_secs(1), || {
+                (ctrl1.wait_calls.load(Ordering::Relaxed) >= 1).then_some(())
+            })
+            .is_some()
+        );
+
+        // `stop()` detaches cleanly when wedged and records the stuck worker.
+        clock1.stop();
+        assert!(clock1.detached_on_stop);
+        assert_eq!(wedged.load(Ordering::Acquire), 1);
+        assert_eq!(clock1.grid_at(Instant::now()), None);
+
+        // A subsequent start while the wedged worker is still stuck must NOT spawn another
+        // thread and must fall back cleanly to timer pacing (`grid_at` == `None`).
+        let (src2, ctrl2) = MockSource::pair();
+        ctrl2.state.lock().unwrap().monitors.insert(7, 166_667);
+        let clock2 = VblankClockInner::start_with_wedged(
+            7,
+            MockSourceWithCv {
+                inner: src2,
+                cv: Arc::clone(&ctrl2.cv),
+                wait_calls: Arc::clone(&ctrl2.wait_calls),
+            },
+            Duration::from_millis(5),
+            Duration::from_millis(40),
+            Arc::clone(&wedged),
+        );
+        assert!(
+            clock2.thread.is_none(),
+            "must not pile up additional vblank workers while one is wedged"
+        );
+        assert_eq!(clock2.grid_at(Instant::now()), None);
+        assert_eq!(
+            refresh_grid_checked(
+                Some(Duration::from_secs_f64(1.0 / 60.0)),
+                clock2.grid_at(Instant::now()),
+                false
+            ),
+            (None, None)
+        );
+        drop(clock2);
+
+        // Once the wedged driver call eventually unblocks, `WorkerExitGuard` decrements the
+        // wedged counter and fresh clocks can resume normal vblank tracking.
+        {
+            let mut st = ctrl1.state.lock().unwrap();
+            st.unblock = true;
+            ctrl1.cv.notify_all();
+        }
+        assert!(
+            wait_until(Duration::from_secs(1), || {
+                (wedged.load(Ordering::Acquire) == 0).then_some(())
+            })
+            .is_some(),
+            "wedged counter must decrement after detached worker exits"
+        );
+
+        let (src3, ctrl3) = MockSource::pair();
+        ctrl3.state.lock().unwrap().monitors.insert(7, 166_667);
+        let mut clock3 = VblankClockInner::start_with_wedged(
+            7,
+            MockSourceWithCv {
+                inner: src3,
+                cv: Arc::clone(&ctrl3.cv),
+                wait_calls: Arc::clone(&ctrl3.wait_calls),
+            },
+            Duration::from_millis(5),
+            Duration::from_millis(250),
+            Arc::clone(&wedged),
+        );
+        assert!(clock3.thread.is_some());
+        assert!(
+            wait_until(Duration::from_secs(2), || clock3.grid_at(Instant::now())).is_some(),
+            "fresh vblank clock should recover once previous wedged worker exits"
+        );
+        clock3.stop();
     }
 
     #[cfg(windows)]

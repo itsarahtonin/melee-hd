@@ -17,7 +17,7 @@ static SIZE: Mutex<(u32, u32)> = Mutex::new((1280, 960));
 /// How frames reach the display.
 static PRESENT: Mutex<Present> = Mutex::new(Present::Mailbox);
 /// NVIDIA Reflex low-latency mode for newly opened windows.
-static REFLEX: Mutex<crate::reflex::ReflexMode> = Mutex::new(crate::reflex::ReflexMode::On);
+static REFLEX: Mutex<crate::reflex::ReflexMode> = Mutex::new(crate::reflex::ReflexMode::Off);
 /// Active Reflex backend published by the latest window (0 = no window yet).
 static REFLEX_BACKEND: AtomicU8 = AtomicU8::new(0);
 /// The aspect ratio frames are shown at: the game's 73:60, wider in widescreen, or 4:3.
@@ -548,6 +548,39 @@ pub fn start_notice(now: Instant) -> Option<&'static str> {
         .line(now)
 }
 
+/// Runs `primary`; if it fails and `can_fallback` is true (Windows automatic primary selection
+/// chose Vulkan, `WGPU_BACKEND` unset), retries via `fallback` and reports whether fallback ran.
+/// Explicit `WGPU_BACKEND` overrides set `can_fallback = false` so they stay strict.
+fn open_with_dx12_fallback<T, E: std::fmt::Display>(
+    can_fallback: bool,
+    primary: impl FnOnce() -> Result<T, E>,
+    fallback: impl FnOnce() -> Result<T, String>,
+) -> Result<(T, bool), String> {
+    match primary() {
+        Ok(v) => Ok((v, false)),
+        Err(e) if can_fallback => fallback()
+            .map(|v| (v, true))
+            .map_err(|fb| format!("{e}; DX12 fallback failed: {fb}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Chooses a preferred surface texture format (non-sRGB first), returning an error if the adapter
+/// advertises zero formats for the window surface.
+fn pick_surface_format(
+    formats: &[wgpu::TextureFormat],
+    adapter_desc: &str,
+) -> Result<wgpu::TextureFormat, String> {
+    formats
+        .iter()
+        .copied()
+        .find(|f| !f.is_srgb())
+        .or_else(|| formats.first().copied())
+        .ok_or_else(|| {
+            format!("{adapter_desc} cannot present to this window (no supported surface formats)")
+        })
+}
+
 /// The GPU: the renderer and the window share its device.
 pub struct Gpu {
     pub instance: wgpu::Instance,
@@ -566,6 +599,9 @@ pub struct Gpu {
     pipeline_cache: melee_gpu::SharedPipelineCache,
     /// Whether the GPU device enabled the Vulkan `VK_NV_low_latency2` extension.
     pub vulkan_low_latency2: bool,
+    /// Whether Windows automatic selection (`WGPU_BACKEND` unset) picked Vulkan and may fall back
+    /// to DX12 if device creation or initial window surface setup fails.
+    can_fallback_dx12: bool,
     /// Whether the device was lost (a driver reset): the player then stops
     /// ([`melee_gpu::lost`]).
     pub lost: melee_gpu::lost::Watch,
@@ -585,38 +621,80 @@ impl Gpu {
         let (instance, adapter, chosen) = melee_gpu::needs::choose(display)
             .unwrap_or_else(|e| panic!("no GPU to draw with: {e}"));
         crate::progress::took("the GPU: its backends started and its adapter chosen", step);
+        let backend = adapter.get_info().backend;
+        let can_fallback_dx12 =
+            melee_gpu::needs::allows_dx12_fallback(cfg!(target_os = "windows"), chosen, backend);
         // Once: on Linux a GL GPU started early is made again with the window's display.
-        if let Some(line) = opengl_line(chosen, adapter.get_info().backend)
+        if let Some(line) = opengl_line(chosen, backend)
             && !OPENGL.load(Ordering::Relaxed)
         {
             eprintln!("{line}");
         }
-        OPENGL.store(
-            adapter.get_info().backend == wgpu::Backend::Gl,
-            Ordering::Relaxed,
-        );
+        OPENGL.store(backend == wgpu::Backend::Gl, Ordering::Relaxed);
+        let step = Instant::now();
+        let (gpu, fell_back) = open_with_dx12_fallback(
+            can_fallback_dx12,
+            || Gpu::try_with_adapter(instance, adapter, can_fallback_dx12),
+            || {
+                eprintln!("gpu: Vulkan device creation failed; falling back to DX12");
+                Gpu::try_open_dx12()
+            },
+        )
+        .unwrap_or_else(|e| panic!("a GPU device: {e}"));
+        if fell_back {
+            OPENGL.store(false, Ordering::Relaxed);
+        }
         if let Some(line) = take_adapter(
-            &adapter.get_info(),
+            &gpu.adapter.get_info(),
             &mut SOFTWARE.lock().unwrap_or_else(|e| e.into_inner()),
             &mut START_NOTICE.lock().unwrap_or_else(|e| e.into_inner()),
         ) {
             eprintln!("{line}");
         }
-        let step = Instant::now();
-        let gpu = Gpu::with_adapter(instance, adapter);
         crate::progress::took("the GPU: its device made", step);
         gpu
     }
 
+    /// Opens a DX12 fallback GPU on Windows after automatic Vulkan selection failed.
+    fn try_open_dx12() -> Result<Gpu, String> {
+        #[cfg(target_os = "windows")]
+        {
+            let (instance, adapter) = melee_gpu::needs::choose_dx12()?;
+            Gpu::try_with_adapter(instance, adapter, false)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Err("DX12 fallback is only available on Windows".to_owned())
+        }
+    }
+
     /// The player's GPU on `adapter`, which `instance` gave.
+    #[allow(dead_code)]
     pub fn with_adapter(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Gpu {
+        Gpu::try_with_adapter(instance, adapter, false)
+            .unwrap_or_else(|e| panic!("a GPU device: {e}"))
+    }
+
+    fn try_with_adapter(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        can_fallback_dx12: bool,
+    ) -> Result<Gpu, String> {
         let timing = std::env::var("MELEE_GPU_TIMING").map_or(true, |v| v != "0" && v != "off");
         let mut desc = melee_gpu::needs::descriptor(&adapter, "melee-hd", wgpu::Features::empty())
-            .unwrap_or_else(|e| panic!("{}: {e}", melee_gpu::needs::describe(&adapter)));
+            .map_err(|e| format!("{}: {e}", melee_gpu::needs::describe(&adapter)))?;
         desc.required_features = Gpu::features(&adapter, timing);
         let (device, queue, vulkan_low_latency2) =
-            crate::reflex::request_device_with_reflex(&adapter, &desc).expect("a GPU device");
-        Gpu::with_device_reflex(instance, adapter, device, queue, vulkan_low_latency2)
+            crate::reflex::request_device_with_reflex(&adapter, &desc)
+                .map_err(|e| format!("{}: {e}", melee_gpu::needs::describe(&adapter)))?;
+        Ok(Gpu::with_device_reflex(
+            instance,
+            adapter,
+            device,
+            queue,
+            vulkan_low_latency2,
+            can_fallback_dx12,
+        ))
     }
 
     /// The features the player asks `adapter` for: dual-source blending, and the driver's
@@ -656,7 +734,7 @@ impl Gpu {
         device: wgpu::Device,
         queue: wgpu::Queue,
     ) -> Gpu {
-        Gpu::with_device_reflex(instance, adapter, device, queue, false)
+        Gpu::with_device_reflex(instance, adapter, device, queue, false, false)
     }
 
     fn with_device_reflex(
@@ -665,6 +743,7 @@ impl Gpu {
         device: wgpu::Device,
         queue: wgpu::Queue,
         vulkan_low_latency2: bool,
+        can_fallback_dx12: bool,
     ) -> Gpu {
         let timer = melee_gpu::GpuTimer::new(&device, &queue);
         let gpu = describe(&adapter);
@@ -681,6 +760,7 @@ impl Gpu {
             specialized: melee_gpu::SharedSpecialized::default(),
             pipeline_cache,
             vulkan_low_latency2,
+            can_fallback_dx12,
             lost,
         }
     }
@@ -1400,7 +1480,7 @@ fn configure_surface(
 
 impl Shown {
     /// The window, borderless fullscreen on its monitor when `fullscreen`.
-    pub fn new(gpu: &Gpu, event_loop: &ActiveEventLoop, fullscreen: bool) -> Shown {
+    pub fn new(gpu: &mut Gpu, event_loop: &ActiveEventLoop, fullscreen: bool) -> Shown {
         let window = Arc::new(
             event_loop
                 .create_window(window_attributes(fullscreen))
@@ -1409,28 +1489,58 @@ impl Shown {
         Shown::with_window(gpu, window)
     }
 
+    fn try_create_surface_and_format(
+        gpu: &Gpu,
+        window: Arc<Window>,
+    ) -> Result<
+        (
+            wgpu::Surface<'static>,
+            wgpu::SurfaceCapabilities,
+            wgpu::TextureFormat,
+        ),
+        String,
+    > {
+        let surface = gpu.instance.create_surface(window).map_err(|e| {
+            format!(
+                "{}: failed to create window surface ({e})",
+                describe(&gpu.adapter)
+            )
+        })?;
+        let caps = surface.get_capabilities(&gpu.adapter);
+        let format = pick_surface_format(&caps.formats, &describe(&gpu.adapter))?;
+        Ok((surface, caps, format))
+    }
+
     /// The window `window` (opened before the GPU was up, [`crate::early`]), drawn on `gpu`
-    /// from now.
-    pub fn with_window(gpu: &Gpu, window: Arc<Window>) -> Shown {
-        let surface = gpu
-            .instance
-            .create_surface(window.clone())
-            .expect("a surface");
+    /// from now. If Windows automatic backend selection chose Vulkan and the surface fails to
+    /// initialize or reports zero supported formats, switches `gpu` to DX12 and retries.
+    pub fn with_window(gpu: &mut Gpu, window: Arc<Window>) -> Shown {
+        let (((surface, caps, format), fallback_gpu), fell_back) = open_with_dx12_fallback(
+            gpu.can_fallback_dx12,
+            || Shown::try_create_surface_and_format(gpu, window.clone()).map(|s| (s, None)),
+            || {
+                eprintln!("gpu: Vulkan window surface unavailable; falling back to DX12");
+                let dx_gpu = Gpu::try_open_dx12()?;
+                let surface_ready = Shown::try_create_surface_and_format(&dx_gpu, window.clone())?;
+                Ok((surface_ready, Some(dx_gpu)))
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        if let Some(dx_gpu) = fallback_gpu {
+            *gpu = dx_gpu;
+        }
+        if fell_back {
+            OPENGL.store(false, Ordering::Relaxed);
+            if let Some(line) = take_adapter(
+                &gpu.adapter.get_info(),
+                &mut SOFTWARE.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut START_NOTICE.lock().unwrap_or_else(|e| e.into_inner()),
+            ) {
+                eprintln!("{line}");
+            }
+        }
         let size = window.inner_size();
         let (width, height) = clamp_surface_size(gpu, size.width, size.height);
-        let caps = surface.get_capabilities(&gpu.adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| !f.is_srgb())
-            .or_else(|| caps.formats.first().copied())
-            .unwrap_or_else(|| {
-                panic!(
-                    "{} cannot present to this window (no supported surface formats)",
-                    describe(&gpu.adapter)
-                )
-            });
         let requested_present = *PRESENT.lock().unwrap_or_else(|e| e.into_inner());
         let present_mode = requested_present.mode(&caps.present_modes);
         let copyable =
@@ -3244,5 +3354,70 @@ mod tests {
                 "expected scale 2.0 bar physical height ({h2}) > 1.5x scale 1.0 ({h1})"
             );
         }
+    }
+
+    #[test]
+    fn windows_vulkan_fallback_retries_dx12_only_when_automatic() {
+        // Primary succeeds: fallback must never be invoked.
+        let mut fallback_called = false;
+        let res = open_with_dx12_fallback(
+            true,
+            || Ok::<_, &str>("vulkan-gpu"),
+            || {
+                fallback_called = true;
+                Ok("dx12-gpu")
+            },
+        );
+        assert_eq!(res, Ok(("vulkan-gpu", false)));
+        assert!(!fallback_called);
+
+        // Primary device/surface failure with automatic selection falls back to DX12.
+        let res = open_with_dx12_fallback(
+            true,
+            || Err::<&str, _>("vulkan device failed"),
+            || Ok("dx12-gpu"),
+        );
+        assert_eq!(res, Ok(("dx12-gpu", true)));
+
+        // Explicit `WGPU_BACKEND` (`can_fallback = false`) stays strict and does not retry DX12.
+        let mut strict_fallback_called = false;
+        let res = open_with_dx12_fallback(
+            false,
+            || Err::<&str, _>("vulkan surface has no formats"),
+            || {
+                strict_fallback_called = true;
+                Ok("dx12-gpu")
+            },
+        );
+        assert_eq!(res, Err("vulkan surface has no formats".to_owned()));
+        assert!(!strict_fallback_called);
+
+        // Both primary and DX12 fallback failing reports both causes.
+        let res = open_with_dx12_fallback(
+            true,
+            || Err::<&str, _>("vulkan failed"),
+            || Err("dx12 failed".to_owned()),
+        );
+        assert_eq!(
+            res,
+            Err("vulkan failed; DX12 fallback failed: dx12 failed".to_owned())
+        );
+
+        // Empty surface formats returns an error so `open_with_dx12_fallback` can recover cleanly.
+        assert!(pick_surface_format(&[], "RTX, Vulkan").is_err());
+        assert_eq!(
+            pick_surface_format(
+                &[
+                    wgpu::TextureFormat::Bgra8UnormSrgb,
+                    wgpu::TextureFormat::Bgra8Unorm
+                ],
+                "RTX, Vulkan"
+            ),
+            Ok(wgpu::TextureFormat::Bgra8Unorm)
+        );
+        assert_eq!(
+            pick_surface_format(&[wgpu::TextureFormat::Rgba8UnormSrgb], "RTX, Vulkan"),
+            Ok(wgpu::TextureFormat::Rgba8UnormSrgb)
+        );
     }
 }

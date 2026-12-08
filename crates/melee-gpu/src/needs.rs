@@ -47,7 +47,7 @@ const LINUX_VULKAN_ICD_DIRS: [&str; 3] = [
 ];
 
 /// Glob filter that disables only Mesa's Lavapipe CPU rasterizer.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const LAVAPIPE_ONLY_FILTER: &str = "*lvp*,*lavapipe*";
 
 /// PCI vendor IDs for common Linux Vulkan hardware drivers.
@@ -168,9 +168,39 @@ fn is_hardware_vulkan_icd_name(name: &str, is_64bit: bool) -> bool {
     true
 }
 
-/// Whether any directory in `dirs` contains at least one hardware Vulkan ICD manifest file.
+/// Whether a Vulkan ICD manifest filename matches any comma-separated `*token*` pattern in
+/// `filter` (matching the Khronos Vulkan loader's `VK_LOADER_DRIVERS_DISABLE` substring globs).
 #[cfg(any(target_os = "linux", test))]
-fn has_hardware_vulkan_icd_in(dirs: &[&std::path::Path], is_64bit: bool) -> bool {
+fn icd_name_matches_filter(name: &str, filter: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    filter.split(',').any(|raw| {
+        let pat = raw.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            return false;
+        }
+        let inner = pat.trim_matches('*');
+        if inner.is_empty() {
+            true
+        } else if pat.starts_with('*') && pat.ends_with('*') {
+            lower.contains(inner)
+        } else if pat.starts_with('*') {
+            lower.ends_with(inner)
+        } else if pat.ends_with('*') {
+            lower.starts_with(inner)
+        } else {
+            lower == inner
+        }
+    })
+}
+
+/// Whether any directory in `dirs` contains at least one hardware Vulkan ICD manifest file that
+/// survives `disable_filter` (pass `""` to check without filtering).
+#[cfg(any(target_os = "linux", test))]
+fn has_matching_hardware_icd_in(
+    dirs: &[&std::path::Path],
+    is_64bit: bool,
+    disable_filter: &str,
+) -> bool {
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
@@ -179,12 +209,92 @@ fn has_hardware_vulkan_icd_in(dirs: &[&std::path::Path], is_64bit: bool) -> bool
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if is_hardware_vulkan_icd_name(&name, is_64bit) && entry.path().is_file() {
+            if is_hardware_vulkan_icd_name(&name, is_64bit)
+                && !icd_name_matches_filter(&name, disable_filter)
+                && entry.path().is_file()
+            {
                 return true;
             }
         }
     }
     false
+}
+
+/// Whether any directory in `dirs` contains at least one hardware Vulkan ICD manifest file.
+#[cfg(any(target_os = "linux", test))]
+fn has_hardware_vulkan_icd_in(dirs: &[&std::path::Path], is_64bit: bool) -> bool {
+    has_matching_hardware_icd_in(dirs, is_64bit, "")
+}
+
+/// Outcome of the scoped Linux hardware Vulkan probe in [`probe_hardware_vulkan_with`].
+#[cfg(any(target_os = "linux", test))]
+struct HardwareProbeOutcome<I, A> {
+    found: Option<(I, A)>,
+    filter_left_set: Option<String>,
+}
+
+/// Executes the Linux single-threaded hardware Vulkan probe, narrowing the
+/// `VK_LOADER_DRIVERS_DISABLE` environment mutation to strictly around `make_instance`
+/// (`wgpu::Instance::new` / `vkCreateInstance`) and clearing it immediately **before**
+/// `find_hardware_adapter` (`request_adapter` / `vkEnumeratePhysicalDevices`).
+///
+/// Clearing the env var before adapter enumeration ensures that background threads spawned by
+/// Mesa/vendor ICDs during `vkEnumeratePhysicalDevices` never trap `VK_LOADER_DRIVERS_DISABLE`
+/// in the process environment, so automatic fallback to OpenGL or Lavapipe is never stuck hiding
+/// software or unfiltered ICDs.
+#[cfg(any(target_os = "linux", test))]
+fn probe_hardware_vulkan_with<I, A>(
+    initial_filter: &str,
+    mut is_single_threaded: impl FnMut() -> bool,
+    mut set_filter: impl FnMut(&str),
+    mut clear_filter: impl FnMut(&str),
+    mut make_instance: impl FnMut() -> I,
+    mut find_hardware_adapter: impl FnMut(&I) -> Option<A>,
+) -> HardwareProbeOutcome<I, A> {
+    let mut run_pass = |filter: &str| -> (Option<(I, A)>, Option<String>) {
+        if !is_single_threaded() {
+            return (None, None);
+        }
+        set_filter(filter);
+        let instance = make_instance();
+        let left = if is_single_threaded() {
+            clear_filter(filter);
+            None
+        } else {
+            // Only happens if an ICD/layer spawned a thread inside `vkCreateInstance` itself;
+            // never mutate the process environment multi-threaded.
+            Some(filter.to_owned())
+        };
+        if let Some(adapter) = find_hardware_adapter(&instance) {
+            return (Some((instance, adapter)), left);
+        }
+        drop(instance);
+        (None, left)
+    };
+
+    let (found, filter_left_set) = run_pass(initial_filter);
+    if found.is_some() {
+        return HardwareProbeOutcome {
+            found,
+            filter_left_set,
+        };
+    }
+
+    // Pass 2: if Pass 1 filtered beyond Lavapipe (e.g. mixed non-PCI platform GPU + PCIe GPU),
+    // retry with only Lavapipe disabled whenever Pass 1 cleared its filter cleanly and the
+    // process is still single-threaded.
+    if initial_filter != LAVAPIPE_ONLY_FILTER && filter_left_set.is_none() {
+        let (found2, left2) = run_pass(LAVAPIPE_ONLY_FILTER);
+        return HardwareProbeOutcome {
+            found: found2,
+            filter_left_set: left2,
+        };
+    }
+
+    HardwareProbeOutcome {
+        found: None,
+        filter_left_set,
+    }
 }
 
 /// Whether Lavapipe should be suppressed during hardware Vulkan discovery: no explicit Vulkan ICD
@@ -262,71 +372,60 @@ pub fn prefer_hardware_vulkan() {
         }
         let vendors = pci_display_vendors_in(std::path::Path::new("/sys/bus/pci/devices"));
         let filter = vulkan_disable_filter(&vendors, cfg!(target_arch = "aarch64"));
+        // If PCI display vendors are known and zero installed hardware ICD manifests survive
+        // `filter` (e.g. a headless/VM system with a non-Vulkan PCI VGA device and stock Mesa
+        // packages), skip mutating `VK_LOADER_DRIVERS_DISABLE` altogether so OpenGL / Lavapipe
+        // fallback is never obstructed.
+        if !vendors.is_empty() && !has_matching_hardware_icd_in(&dirs, is_64bit, &filter) {
+            *stashed = StashedVulkan::NoHardwareGpu;
+            return;
+        }
 
-        let finish_env = |expected: &str| {
-            if is_single_threaded() {
+        let outcome = probe_hardware_vulkan_with(
+            &filter,
+            is_single_threaded,
+            |active| {
+                // SAFETY: `probe_hardware_vulkan_with` verified `is_single_threaded()` immediately
+                // before invoking this closure.
+                unsafe {
+                    std::env::set_var("VK_LOADER_DRIVERS_DISABLE", active);
+                }
+            },
+            |expected| {
                 if std::env::var_os("VK_LOADER_DRIVERS_DISABLE").as_deref()
                     == Some(std::ffi::OsStr::new(expected))
                 {
-                    // SAFETY: Verified `Threads: 1` immediately above; no other thread exists.
+                    // SAFETY: `probe_hardware_vulkan_with` verified `is_single_threaded()`
+                    // immediately before invoking this closure.
                     unsafe {
                         std::env::remove_var("VK_LOADER_DRIVERS_DISABLE");
                     }
                 }
-            } else {
-                // Driver spawned a worker thread; never mutate the environment multi-threaded.
-                VULKAN_FILTER_LEFT_SET.store(true, Ordering::Release);
+            },
+            || {
+                wgpu::Instance::new(wgpu::InstanceDescriptor {
+                    backends: wgpu::Backends::VULKAN,
+                    ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+                })
+            },
+            |instance| match suitable(instance) {
+                Ok(adapter) if !software(&adapter.get_info()) => Some(adapter),
+                _ => None,
+            },
+        );
+
+        if let Some(left) = outcome.filter_left_set {
+            VULKAN_FILTER_LEFT_SET.store(true, Ordering::Release);
+            if outcome.found.is_none() {
+                eprintln!(
+                    "gpu: no hardware Vulkan adapter found under VK_LOADER_DRIVERS_DISABLE={left}, and the driver spawned threads before it could be cleared safely; trying OpenGL first (set VK_LOADER_DRIVERS_DISABLE=\"\" to disable filtering)"
+                );
             }
+        }
+        *stashed = match outcome.found {
+            Some((instance, adapter)) => StashedVulkan::Ready(instance, adapter),
+            None => StashedVulkan::NoHardwareGpu,
         };
-
-        let probe_vk = || {
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
-                ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
-            });
-            match suitable(&instance) {
-                Ok(adapter) if !software(&adapter.get_info()) => Some((instance, adapter)),
-                _ => {
-                    drop(instance);
-                    None
-                }
-            }
-        };
-
-        // Pass 1: skip Lavapipe + absent PCI display vendors.
-        // SAFETY: Verified `is_single_threaded()` above before any worker thread is spawned.
-        unsafe {
-            std::env::set_var("VK_LOADER_DRIVERS_DISABLE", &filter);
-        }
-        if let Some((instance, adapter)) = probe_vk() {
-            finish_env(&filter);
-            *stashed = StashedVulkan::Ready(instance, adapter);
-            return;
-        }
-
-        // Pass 2: if Pass 1 filtered beyond Lavapipe (e.g. mixed non-PCI platform GPU + PCIe GPU),
-        // retry with only Lavapipe disabled while still single-threaded.
-        let mut active_filter = filter.as_str();
-        if filter != LAVAPIPE_ONLY_FILTER && is_single_threaded() {
-            // SAFETY: Verified `is_single_threaded()` above.
-            unsafe {
-                std::env::set_var("VK_LOADER_DRIVERS_DISABLE", LAVAPIPE_ONLY_FILTER);
-            }
-            active_filter = LAVAPIPE_ONLY_FILTER;
-            if let Some((instance, adapter)) = probe_vk() {
-                finish_env(active_filter);
-                *stashed = StashedVulkan::Ready(instance, adapter);
-                return;
-            }
-        }
-
-        finish_env(active_filter);
-        if VULKAN_FILTER_LEFT_SET.load(Ordering::Acquire) {
-            eprintln!(
-                "gpu: no hardware Vulkan adapter found under VK_LOADER_DRIVERS_DISABLE={active_filter}, and the driver spawned threads before it could be cleared safely; trying OpenGL first (set VK_LOADER_DRIVERS_DISABLE=\"\" to disable filtering)"
-            );
-        }
-        *stashed = StashedVulkan::NoHardwareGpu;
     }
 }
 
@@ -576,6 +675,27 @@ pub fn choose(
         (_, Err(p), Err(g)) => Err(format!("{p}; on OpenGL: {g}")),
         _ => unreachable!("pick takes an adapter there is"),
     }
+}
+
+/// Whether a chosen adapter on this host may automatically fall back to DX12 if Vulkan device
+/// creation or initial window surface setup fails.
+///
+/// Only true on Windows when automatic primary selection (`WGPU_BACKEND` unset) picked Vulkan;
+/// explicit `WGPU_BACKEND` overrides (`Chosen::FromEnv`) remain strict.
+pub fn allows_dx12_fallback(is_windows: bool, chosen: Chosen, backend: wgpu::Backend) -> bool {
+    is_windows && chosen == Chosen::Primary && backend == wgpu::Backend::Vulkan
+}
+
+/// Explicitly probes a DX12 adapter on Windows as a recovery fallback after automatic Vulkan
+/// selection fails to open a device or create a presentable window surface.
+#[cfg(target_os = "windows")]
+pub fn choose_dx12() -> Result<(wgpu::Instance, wgpu::Adapter), String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::DX12,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let adapter = suitable(&instance)?;
+    Ok((instance, adapter))
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1255,6 +1375,149 @@ mod tests {
                 wgpu::Backend::Dx12
             )),
             0
+        );
+    }
+
+    #[test]
+    fn dx12_fallback_is_only_allowed_for_automatic_windows_vulkan() {
+        assert!(allows_dx12_fallback(
+            true,
+            Chosen::Primary,
+            wgpu::Backend::Vulkan
+        ));
+        // Explicit `WGPU_BACKEND` overrides stay strict.
+        assert!(!allows_dx12_fallback(
+            true,
+            Chosen::FromEnv,
+            wgpu::Backend::Vulkan
+        ));
+        assert!(!allows_dx12_fallback(
+            true,
+            Chosen::Primary,
+            wgpu::Backend::Dx12
+        ));
+        assert!(!allows_dx12_fallback(
+            true,
+            Chosen::Fallback,
+            wgpu::Backend::Gl
+        ));
+        assert!(!allows_dx12_fallback(
+            false,
+            Chosen::Primary,
+            wgpu::Backend::Vulkan
+        ));
+    }
+
+    #[test]
+    fn hardware_icd_filter_matching_detects_surviving_manifests() {
+        let root = std::env::temp_dir().join(format!(
+            "melee-gpu-icd-match-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("lvp_icd.x86_64.json"), "{}").unwrap();
+        std::fs::write(root.join("radeon_icd.x86_64.json"), "{}").unwrap();
+        std::fs::write(root.join("intel_icd.x86_64.json"), "{}").unwrap();
+        std::fs::write(root.join("nvidia_icd.json"), "{}").unwrap();
+
+        // Unknown PCI display vendor (e.g. Bochs/QEMU 0x1234): disables AMD/Intel/NVIDIA/VirtIO/
+        // Asahi/Lavapipe, leaving zero surviving hardware ICDs so the probe skips env mutation.
+        let bochs_filter = vulkan_disable_filter(&[0x1234], false);
+        assert!(!has_matching_hardware_icd_in(
+            &[root.as_path()],
+            true,
+            &bochs_filter
+        ));
+
+        // NVIDIA PCI display vendor leaves `nvidia_icd.json` surviving the filter.
+        let nv_filter = vulkan_disable_filter(&[PCI_VENDOR_NVIDIA], false);
+        assert!(has_matching_hardware_icd_in(
+            &[root.as_path()],
+            true,
+            &nv_filter
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hardware_vulkan_probe_clears_filter_before_adapter_enumeration() {
+        use std::cell::{Cell, RefCell};
+
+        // Simulate an ICD that spawns a background thread during `request_adapter` (`suitable`)
+        // and then fails to produce a hardware GPU: because `VK_LOADER_DRIVERS_DISABLE` is
+        // cleared right after `make_instance` (before `find_hardware_adapter`), the filter is
+        // NOT leaked into the environment and subsequent Lavapipe fallback stays unobstructed.
+        let pci_filter = vulkan_disable_filter(&[PCI_VENDOR_NVIDIA], false);
+        let single_threaded = Cell::new(true);
+        let env_filter: RefCell<Option<String>> = RefCell::new(None);
+        let events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+
+        let outcome = probe_hardware_vulkan_with(
+            &pci_filter,
+            || single_threaded.get(),
+            |f| {
+                *env_filter.borrow_mut() = Some(f.to_owned());
+                events.borrow_mut().push("set");
+            },
+            |expected| {
+                assert_eq!(env_filter.borrow().as_deref(), Some(expected));
+                *env_filter.borrow_mut() = None;
+                events.borrow_mut().push("clear");
+            },
+            || {
+                assert!(env_filter.borrow().is_some());
+                events.borrow_mut().push("instance");
+                "vk_inst"
+            },
+            |_inst| {
+                assert_eq!(
+                    *env_filter.borrow(),
+                    None,
+                    "VK_LOADER_DRIVERS_DISABLE must be cleared before adapter enumeration"
+                );
+                events.borrow_mut().push("enumerate");
+                // Driver spawns a worker thread during enumeration and fails to find a GPU.
+                single_threaded.set(false);
+                None::<&'static str>
+            },
+        );
+
+        assert!(outcome.found.is_none());
+        assert_eq!(outcome.filter_left_set, None);
+        assert_eq!(*env_filter.borrow(), None);
+        assert_eq!(
+            *events.borrow(),
+            vec!["set", "instance", "clear", "enumerate"]
+        );
+
+        // When Pass 1 stays single-threaded and fails, Pass 2 retries with Lavapipe-only and
+        // also clears the filter before enumeration.
+        let seen_filters: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let env_filter2: RefCell<Option<String>> = RefCell::new(None);
+        let outcome2 = probe_hardware_vulkan_with(
+            &pci_filter,
+            || true,
+            |f| {
+                seen_filters.borrow_mut().push(f.to_owned());
+                *env_filter2.borrow_mut() = Some(f.to_owned());
+            },
+            |_| *env_filter2.borrow_mut() = None,
+            || "vk_inst",
+            |_| {
+                assert_eq!(*env_filter2.borrow(), None);
+                (seen_filters.borrow().len() == 2).then_some("platform_gpu")
+            },
+        );
+        assert_eq!(outcome2.found, Some(("vk_inst", "platform_gpu")));
+        assert_eq!(outcome2.filter_left_set, None);
+        assert_eq!(
+            *seen_filters.borrow(),
+            vec![pci_filter, LAVAPIPE_ONLY_FILTER.to_owned()]
         );
     }
 }

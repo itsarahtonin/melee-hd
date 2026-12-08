@@ -39,9 +39,71 @@ pub struct Painter {
     /// Last timestamp each CJK script was seen in rendered UI text, giving a brief hold-off so
     /// scrolling CJK entries out of view and back in does not repeatedly reload system fonts.
     text_font_hold: [Option<std::time::Instant>; 3],
+    /// Next bounded repaint deadline needed for an in-flight lazy CJK font load or a pending
+    /// 5-second font-hold expiry while the panel is otherwise idle.
+    font_wakeup_at: Option<std::time::Instant>,
     /// Texture deltas carried over from frames whose swapchain acquisition returned `None`
     /// (`Outdated` / `Timeout` / `Occluded`), so font-atlas uploads are never lost.
     pending_deltas: egui::TexturesDelta,
+}
+
+/// Poll cadence while an asynchronous CJK font load is in flight so a paused Settings panel
+/// repaints promptly once the font finishes loading.
+const FONT_LOAD_POLL: Duration = Duration::from_millis(50);
+
+/// Hold-off duration before releasing a lazy CJK font after its text leaves the panel.
+const TEXT_FONT_HOLD: Duration = Duration::from_secs(5);
+
+/// Computes the next bounded wakeup needed by the lazy CJK font lifecycle:
+/// - `now + FONT_LOAD_POLL` while an async load is in flight;
+/// - otherwise, the earliest `seen_at + TEXT_FONT_HOLD` for any off-screen, non-active script
+///   still held in memory (when no popup is open).
+fn font_wakeup_deadline(
+    now: Instant,
+    loading: bool,
+    active: Option<crate::fonts::Script>,
+    text_mask: u8,
+    text_font_hold: &[Option<Instant>; 3],
+    popup_open: bool,
+) -> Option<Instant> {
+    if loading {
+        return Some(now + FONT_LOAD_POLL);
+    }
+    if popup_open {
+        return None;
+    }
+    let mut earliest: Option<Instant> = None;
+    for (i, s) in crate::fonts::Script::ALL.into_iter().enumerate() {
+        if (text_mask & s.bit()) != 0 || active == Some(s) {
+            continue;
+        }
+        if let Some(seen_at) = text_font_hold[i] {
+            let expiry = seen_at + TEXT_FONT_HOLD;
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(expiry),
+                None => expiry,
+            });
+        }
+    }
+    earliest
+}
+
+/// Combines egui's `repaint_delay` with any pending lazy-font wakeup deadline into
+/// `(request_immediate_redraw, next_repaint_at)`.
+fn next_repaint_at(
+    now: Instant,
+    egui_delay: Duration,
+    font_wakeup_at: Option<Instant>,
+) -> (bool, Option<Instant>) {
+    if egui_delay.is_zero() {
+        return (true, font_wakeup_at);
+    }
+    let egui_at = now.checked_add(egui_delay);
+    let combined = match (egui_at, font_wakeup_at) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    (false, combined)
 }
 
 /// egui's temporary data key for whether the focus is kept in view ([`keep_focus_shown`]).
@@ -190,6 +252,7 @@ impl Painter {
             system_fonts,
             fonts_dirty: false,
             text_font_hold: [None; 3],
+            font_wakeup_at: None,
             pending_deltas: egui::TexturesDelta::default(),
         }
     }
@@ -216,7 +279,6 @@ impl Painter {
             run_panel(&self.ctx, panel, input, self.clear, self.focus_ring, wait);
         self.cancel = cancel;
         if self.system_fonts {
-            const TEXT_FONT_HOLD: std::time::Duration = std::time::Duration::from_secs(5);
             let now = std::time::Instant::now();
             let active = crate::text::script();
             let text_mask = crate::fonts::scripts_in_shapes(&out.shapes, active);
@@ -236,17 +298,24 @@ impl Painter {
                     }
                 }
             }
-            if !egui::Popup::is_any_open(&self.ctx) {
+            let popup_open = egui::Popup::is_any_open(&self.ctx);
+            if !popup_open {
                 let keep_mask = active.map_or(0u8, crate::fonts::Script::bit) | held_mask;
                 crate::fonts::retain_mask(keep_mask);
-            }
-            if crate::fonts::loading() {
-                self.ctx
-                    .request_repaint_after(std::time::Duration::from_millis(50));
             }
             if crate::fonts::sync(&self.ctx, &mut self.fonts) {
                 self.fonts_dirty = true;
             }
+            self.font_wakeup_at = font_wakeup_deadline(
+                now,
+                crate::fonts::loading(),
+                active,
+                text_mask,
+                &self.text_font_hold,
+                popup_open,
+            );
+        } else {
+            self.font_wakeup_at = None;
         }
         (action, out)
     }
@@ -270,13 +339,12 @@ impl Painter {
             if text_mask != 0 {
                 crate::fonts::want_async_mask(text_mask);
             }
-            if crate::fonts::loading() {
-                self.ctx
-                    .request_repaint_after(std::time::Duration::from_millis(50));
-            }
             if crate::fonts::sync(&self.ctx, &mut self.fonts) {
                 self.fonts_dirty = true;
             }
+            self.font_wakeup_at = crate::fonts::loading().then(|| Instant::now() + FONT_LOAD_POLL);
+        } else {
+            self.font_wakeup_at = None;
         }
         out
     }
@@ -595,12 +663,12 @@ impl Window {
             .viewport_output
             .get(&egui::ViewportId::ROOT)
             .map_or(Duration::MAX, |v| v.repaint_delay);
-        self.repaint_at = if delay.is_zero() {
+        let (immediate, repaint_at) =
+            next_repaint_at(Instant::now(), delay, self.painter.font_wakeup_at);
+        if immediate {
             shown.window.request_redraw();
-            None
-        } else {
-            Instant::now().checked_add(delay)
-        };
+        }
+        self.repaint_at = repaint_at;
         (action, out)
     }
 
@@ -1233,5 +1301,66 @@ mod tests {
         h.press(&[Nav::Right]);
         h.press(&[Nav::Activate]);
         assert_eq!(h.panel.tab, Tab::AudioGame, "A on a tab's name shows it");
+    }
+
+    #[test]
+    fn paused_settings_schedules_bounded_wakeup_for_pending_cjk_font_load_and_hold_expiry() {
+        use crate::fonts::Script;
+
+        let now = Instant::now();
+        let no_hold = [None; 3];
+
+        // While a lazy CJK font load is in flight and egui is completely idle (`Duration::MAX`),
+        // `next_repaint_at` schedules a bounded ~50 ms wakeup so newly loaded CJK glyphs appear
+        // without waiting for another input event.
+        let loading_wakeup =
+            font_wakeup_deadline(now, true, None, Script::Japanese.bit(), &no_hold, false);
+        assert_eq!(loading_wakeup, Some(now + FONT_LOAD_POLL));
+        assert_eq!(
+            next_repaint_at(now, Duration::MAX, loading_wakeup),
+            (false, Some(now + FONT_LOAD_POLL))
+        );
+        // A faster egui animation delay wins over the 50 ms font-load poll; a slower egui delay
+        // yields to the 50 ms font-load poll.
+        assert_eq!(
+            next_repaint_at(now, Duration::from_millis(16), loading_wakeup),
+            (false, Some(now + Duration::from_millis(16)))
+        );
+        assert_eq!(
+            next_repaint_at(now, Duration::from_millis(500), loading_wakeup),
+            (false, Some(now + FONT_LOAD_POLL))
+        );
+
+        // Once loading finishes and the CJK text leaves view, schedule a wakeup at the earliest
+        // 5-second font-hold expiry so the idle panel releases the font cleanly.
+        let seen_jp = now - Duration::from_secs(2);
+        let seen_kr = now - Duration::from_secs(1);
+        let mut hold = [None; 3];
+        hold[Script::Japanese as usize] = Some(seen_jp);
+        hold[Script::Korean as usize] = Some(seen_kr);
+        let expiry = font_wakeup_deadline(now, false, None, 0, &hold, false);
+        assert_eq!(expiry, Some(seen_jp + TEXT_FONT_HOLD));
+        assert_eq!(
+            next_repaint_at(now, Duration::MAX, expiry),
+            (false, Some(seen_jp + TEXT_FONT_HOLD))
+        );
+
+        // On-screen text and the active UI language script do not schedule redundant expiry wakes.
+        assert_eq!(
+            font_wakeup_deadline(
+                now,
+                false,
+                Some(Script::Korean),
+                Script::Japanese.bit(),
+                &hold,
+                false,
+            ),
+            None
+        );
+        // Immediate egui redraw requests still trigger an immediate redraw.
+        assert_eq!(
+            next_repaint_at(now, Duration::ZERO, loading_wakeup),
+            (true, loading_wakeup)
+        );
     }
 }
