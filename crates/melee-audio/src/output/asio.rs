@@ -2230,8 +2230,12 @@ mod tests {
         output_ready: mock_output_ready,
     };
 
+    /// Serializes tests that share the process-global ASIO callback [`SLOT`].
+    static TEST_SLOT_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn mock_com_vtable_full_lifecycle() {
+        let _slot_guard = TEST_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let released = Arc::new(AtomicBool::new(false));
         let mut mock = Box::new(MockAsio {
             vtable: &MOCK_VTABLE,
@@ -2334,6 +2338,7 @@ mod tests {
 
     #[test]
     fn mock_com_init_failure_releases_without_disposing_buffers() {
+        let _slot_guard = TEST_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         #[repr(C)]
         struct FailInitMock {
             vtable: *const IAsioVtable,
@@ -2415,6 +2420,7 @@ mod tests {
 
     #[test]
     fn teardown_timeout_poisons_slot_leaks_driver_and_refuses_reopen() {
+        let _slot_guard = TEST_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::sync::Condvar;
 
         #[repr(C)]
@@ -2734,6 +2740,7 @@ mod tests {
 
     #[test]
     fn stalled_callbacks_transition_to_wasapi_fallback() {
+        let _slot_guard = TEST_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let released = Arc::new(AtomicBool::new(false));
         let mut mock = Box::new(MockAsio {
             vtable: &MOCK_VTABLE,
@@ -2757,6 +2764,7 @@ mod tests {
         let (cb_tx, cb_rx) = mpsc::channel();
 
         let worker_ring = ring.clone();
+        let open_ring = ring.clone();
         let worker_ctl = control.clone();
         let handle = std::thread::spawn(move || {
             let mut opened_once = false;
@@ -2776,7 +2784,7 @@ mod tests {
                             "Stalling Mock".into(),
                             GUID::zeroed(),
                             null_mut(),
-                            worker_ring.clone(),
+                            open_ring.clone(),
                         )?;
                         let cb = (*(raw_addr as *const MockAsio))
                             .callbacks

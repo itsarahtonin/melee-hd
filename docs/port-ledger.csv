@@ -17779,7 +17779,7 @@ address,name,unit,status,where,check
 0x80325fb8,__read_console,MSL/uart_console_io,replaced,"C stdio and console output to the development UART, which only carries debug text; melee-hd logs natively.",""
 0x80326098,fwide,MSL/wchar_io,replaced,"C stdio and console output to the development UART, which only carries debug text; melee-hd logs natively.",""
 0x80326118,frexp,MSL/math_1,ported,"crates/melee-sim/src/msl.rs:373","leaf-check printf (tools/leaf-check/tests/leaf/printf.rs): melee_sim::msl::vsprintf against ssbm-rs's sprintf on the debug tools' formats and 20,000 random conversions (flags, widths, precisions, special and random doubles), byte for byte"
-0x803261b4,fabsf__Ff,MSL/math_1,ported,"crates/gekko-fp/src/lib.rs:747","leaf-check math: sinf and cosf call it on every input"
+0x803261b4,fabsf__Ff,MSL/math_1,ported,"crates/gekko-fp/src/lib.rs:788","leaf-check math: sinf and cosf call it on every input"
 0x803261bc,tanf,MSL/math_1,ported,"crates/melee-sim/src/math.rs:314","leaf-check math"
 0x80326200,cos__Ff,MSL/trigf,ported,"crates/melee-sim/src/math.rs:132","leaf-check math: tanf calls it on every input"
 0x80326220,sin__Ff,MSL/trigf,ported,"crates/melee-sim/src/math.rs:102","leaf-check math: tanf calls it on every input"
