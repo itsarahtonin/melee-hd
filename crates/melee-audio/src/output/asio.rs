@@ -1171,15 +1171,6 @@ const TEARDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const ASIO_STALL_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_REOPEN_FAILURES: u32 = 3;
 
-/// Poisons the global ASIO callback slot from outside the vendor STA thread (e.g., when the
-/// external startup watchdog abandons a worker wedged inside vendor `init()`/`stop()`) so any
-/// subsequent ASIO open refuses immediately without blocking on `ASIO_OWNER_LOCK`.
-pub(super) fn poison_slot_external() {
-    SLOT.render_ready.store(false, Ordering::Release);
-    SLOT.state.fetch_and(!ACTIVE_BIT, Ordering::AcqRel);
-    SLOT.state.fetch_or(POISONED_BIT, Ordering::AcqRel);
-}
-
 #[cfg(test)]
 pub(super) fn test_slot_lock() -> MutexGuard<'static, ()> {
     tests::TEST_SLOT_LOCK

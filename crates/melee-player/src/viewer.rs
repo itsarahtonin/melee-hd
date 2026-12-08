@@ -1963,16 +1963,15 @@ impl BarInput {
     }
 
     /// Clears queued pointer events and notifies egui that the pointer is gone (focus loss, panel
-    /// open, replay switch), cancelling any held gesture off-canvas so egui clears held state
-    /// without activating a transport button. Preserves any pending cancellation release until
+    /// open, replay switch), always enqueuing an off-canvas release before `PointerGone` so egui
+    /// cannot remain stuck holding the primary button even if an ordinary mouse-up was discarded
+    /// from the queue before the next paint. Preserves that release across repeated clears until
     /// [`Self::drain_for_egui`] delivers it to egui.
     pub fn clear(&mut self) {
         self.events.clear();
-        if self.left_pressed || self.pending_cancel_release {
-            self.events.push(BarPointerEvent::CancelLeftButton);
-            self.left_pressed = false;
-            self.pending_cancel_release = true;
-        }
+        self.events.push(BarPointerEvent::CancelLeftButton);
+        self.left_pressed = false;
+        self.pending_cancel_release = true;
         self.pointer_px = None;
         self.events.push(BarPointerEvent::Gone);
     }
@@ -4352,6 +4351,26 @@ mod tests {
             "re-entry move after repeated pre-paint cancellations must not restart scrub"
         );
         assert!(!scrub.is_dragging());
+
+        // Case 3: Press Play/Pause -> paint -> ordinary release -> clear() before paint -> paint
+        // must still release egui's primary_down state without triggering PlayPause.
+        bar_input.on_cursor_moved(pp_x, btn_y);
+        bar_input.on_left_button(true);
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 112);
+        assert_eq!(ctrl, None);
+        assert!(ctx.input(|i| i.pointer.primary_down()));
+
+        bar_input.on_left_button(false);
+        bar_input.clear();
+        let (_, ctrl, _) = paint(&mut bar_input, &mut scrub, 128);
+        assert_eq!(
+            ctrl, None,
+            "ordinary release followed by clear() before paint must not click Play/Pause"
+        );
+        assert!(
+            ctx.input(|i| !i.pointer.primary_down()),
+            "egui must observe primary_down == false when clear() discards an ordinary release"
+        );
     }
 
     #[test]

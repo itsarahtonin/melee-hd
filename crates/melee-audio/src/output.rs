@@ -1454,6 +1454,7 @@ struct Control {
     /// Set `true` only while this worker actually owns the global ASIO callback slot (`SLOT`),
     /// so a waiting opener that never acquired the slot cannot poison an active session's slot.
     #[cfg(any(windows, test))]
+    #[cfg_attr(not(test), allow(dead_code))]
     owns_asio_slot: AtomicBool,
     /// Set once the external progress watchdog abandons a wedged ASIO worker so [`Output::alive`]
     /// remains `false` and poisons/logs at most once.
@@ -1566,10 +1567,10 @@ impl Control {
         if !self.asio_progress_timed_out.swap(true, Ordering::AcqRel) {
             self.asio_fallback.store(true, Ordering::Release);
             self.stop.store(true, Ordering::Release);
-            #[cfg(windows)]
-            if self.owns_asio_slot.load(Ordering::Acquire) {
-                asio::poison_slot_external();
-            }
+            // Leave global ASIO slot poisoning strictly to the owning `AsioSession::teardown`
+            // under `ASIO_OWNER_LOCK` so an external watchdog can never race past teardown and
+            // poison a replacement session; recovery checks `Output::fell_back_from_asio()` and
+            // opens WASAPI directly on a fresh `Ring`.
             if !first_seen {
                 eprintln!(
                     "sound: ASIO worker delivered no audio callbacks within {:.1} s; falling back to WASAPI",
@@ -2175,6 +2176,23 @@ impl Output {
                 return false;
             }
             true
+        }
+    }
+
+    /// Whether this output's ASIO backend hit its external progress watchdog or fell back to
+    /// WASAPI, so caller recovery should open WASAPI directly on a fresh `Ring` rather than
+    /// retrying the same ASIO driver.
+    pub fn fell_back_from_asio(&self) -> bool {
+        #[cfg(windows)]
+        {
+            let slot = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+            slot.control.asio_progress_timed_out.load(Ordering::Acquire)
+                || slot.control.asio_fallback.load(Ordering::Acquire)
+        }
+        #[cfg(not(windows))]
+        {
+            self.control.asio_progress_timed_out.load(Ordering::Acquire)
+                || self.control.asio_fallback.load(Ordering::Acquire)
         }
     }
 
@@ -4317,11 +4335,12 @@ mod tests {
             "alive() must remain false on subsequent ticks"
         );
         assert!(control.asio_fallback.load(Ordering::Acquire));
+        assert!(out.fell_back_from_asio());
         assert!(control.stopping());
         #[cfg(windows)]
         assert!(
-            asio::is_slot_poisoned(),
-            "external startup timeout must poison ASIO slot when worker owns it"
+            !asio::is_slot_poisoned(),
+            "external watchdog abandons only its own Output and leaves slot poisoning to owner teardown"
         );
         drop(out);
 
@@ -4482,11 +4501,12 @@ mod tests {
             "alive() must remain false on subsequent ticks after post-playback stall"
         );
         assert!(control.asio_fallback.load(Ordering::Acquire));
+        assert!(out.fell_back_from_asio());
         assert!(control.stopping());
         #[cfg(windows)]
         assert!(
-            asio::is_slot_poisoned(),
-            "owning worker timing out on post-playback stall must poison ASIO slot"
+            !asio::is_slot_poisoned(),
+            "external watchdog abandons only its own Output and leaves slot poisoning to owner teardown"
         );
         drop(out);
 

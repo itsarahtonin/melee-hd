@@ -287,6 +287,10 @@ pub struct Sound {
     /// open a replacement, so [`Sound::check_alive`] retries asynchronously with exponential
     /// backoff without stalling gameplay ticks or polling machines with no audio device at startup.
     recover_needed: bool,
+    /// When set, the last ASIO output hit its external progress watchdog or fell back to WASAPI
+    /// under these exact options, so background recovery opens WASAPI directly on a fresh `Ring`
+    /// instead of retrying the wedged ASIO driver until the user selects different audio options.
+    failed_asio_options: Option<OutputOptions>,
     last_recover: Option<Instant>,
     recover_backoff: Duration,
     output_opened_at: Option<Instant>,
@@ -335,6 +339,7 @@ impl Sound {
             output: out,
             play,
             recover_needed: false,
+            failed_asio_options: None,
             last_recover: None,
             recover_backoff: RECOVER_BACKOFF,
             output_opened_at: opened_at,
@@ -353,6 +358,19 @@ impl Sound {
         }
     }
 
+    fn recovery_options(&mut self) -> OutputOptions {
+        let mut opts = options();
+        if let Some(failed) = &self.failed_asio_options {
+            if *failed == opts {
+                opts.asio = false;
+                opts.device = None;
+            } else {
+                self.failed_asio_options = None;
+            }
+        }
+        opts
+    }
+
     /// Starts a non-blocking background output reopen so `begin_tick` and `hand_over` never stall
     /// gameplay waiting up to `OPEN_WAIT` (500 ms) for an OS audio device.
     fn start_recover(&mut self) {
@@ -360,11 +378,12 @@ impl Sound {
             return;
         }
         self.last_recover = Some(Instant::now());
+        let opts = self.recovery_options();
         let (tx, rx) = mpsc::sync_channel(1);
         match std::thread::Builder::new()
             .name("melee-audio-recover".into())
             .spawn(move || {
-                let _ = tx.send(output(true));
+                let _ = tx.send(output_with(true, opts));
             }) {
             Ok(_) => {
                 self.recovering = Some(rx);
@@ -385,8 +404,9 @@ impl Sound {
             Ok(Some(out)) => {
                 self.recovering = None;
                 // Re-apply the latest user options and volume in case Settings changed while the
-                // background open was in flight.
-                out.configure(&options());
+                // background open was in flight, honoring any latched ASIO fallback.
+                let opts = self.recovery_options();
+                out.configure(&opts);
                 out.set_volume(gain(VOLUME.load(Ordering::Relaxed)));
                 self.output = Some(out);
                 self.output_opened_at = Some(Instant::now());
@@ -419,6 +439,9 @@ impl Sound {
                     self.recover_backoff = RECOVER_BACKOFF;
                 }
                 return;
+            }
+            if out.fell_back_from_asio() {
+                self.failed_asio_options = Some(options());
             }
             self.output = None;
             if self
@@ -622,13 +645,21 @@ impl Sound {
     /// it.
     pub fn configure(&mut self) {
         self.poll_recover();
-        if self.output.as_ref().is_some_and(|out| !out.alive()) {
+        if let Some(out) = &self.output
+            && !out.alive()
+        {
+            if out.fell_back_from_asio() {
+                self.failed_asio_options = Some(options());
+            }
             self.output = None;
             self.recover_needed = true;
         }
-        if let Some(out) = &self.output {
-            out.configure(&options());
-            out.set_volume(gain(VOLUME.load(Ordering::Relaxed)));
+        if self.output.is_some() {
+            let opts = self.recovery_options();
+            if let Some(out) = &self.output {
+                out.configure(&opts);
+                out.set_volume(gain(VOLUME.load(Ordering::Relaxed)));
+            }
         } else if self.play {
             self.recover_backoff = RECOVER_BACKOFF;
             self.recover_needed = true;
@@ -691,10 +722,14 @@ pub fn hand_over(from: Option<&mut Sound>, to: Option<&mut Sound>) {
 /// The output device when `play`, else none. A device that doesn't answer at once (within
 /// `melee_audio::output::OPEN_WAIT`) holds nothing up: the sound plays once it answers.
 fn output(play: bool) -> Option<Output> {
+    output_with(play, options())
+}
+
+fn output_with(play: bool, opts: OutputOptions) -> Option<Output> {
     if !play {
         return None;
     }
-    match Output::open_with(options()) {
+    match Output::open_with(opts) {
         Ok(o) if o.waiting => {
             eprintln!(
                 "sound: {}: going on without sound until a device is ready",

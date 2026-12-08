@@ -1056,17 +1056,27 @@ fn reconcile_pads<G: Copy + PartialEq>(
 
     let mut handoff_from_gilrs: Vec<(G, [u8; 16], Option<DeviceId>)> = Vec::new();
     for gp in gilrs_entries {
-        if raw_hid::is_claimed_vid_pid(state.raw_claimed, gp.vendor_id, gp.product_id) {
+        let claimed_uuid = gp
+            .vendor_id
+            .zip(gp.product_id)
+            .map(|(v, p)| raw_hid::device_uuid(v, p));
+        let instance_mismatch = claimed_uuid.is_some_and(|uuid| {
+            state.pads.iter().any(|p| {
+                matches!(p.backend, PadBackend::RawHid(_))
+                    && matches!(p.device, DeviceId::Gamepad { uuid: u, .. } if u == uuid)
+                    && p.handed_from_gilrs.is_some_and(|prev| prev != gp.id)
+            })
+        });
+        if raw_hid::is_claimed_vid_pid(state.raw_claimed, gp.vendor_id, gp.product_id)
+            && !instance_mismatch
+        {
             state.suppressed.push(gp.id);
-            let claimed_uuid = gp
-                .vendor_id
-                .zip(gp.product_id)
-                .map(|(v, p)| raw_hid::device_uuid(v, p));
             if let Some(uuid) = claimed_uuid
                 && let Some(raw_pad) = state.pads.iter_mut().find(|p| {
                     matches!(p.backend, PadBackend::RawHid(_))
                         && matches!(p.device, DeviceId::Gamepad { uuid: u, .. } if u == uuid)
                 })
+                && raw_pad.handed_from_gilrs.is_none()
             {
                 raw_pad.handed_from_gilrs = Some(gp.id);
             }

@@ -276,6 +276,10 @@ impl Default for RawGamepadState {
     }
 }
 
+/// `gilrs` 0.11.2 `AxisToBtn` default press/release thresholds for axis-backed analog triggers.
+const TRIGGER_PRESS_THRESHOLD: f32 = 0.75;
+const TRIGGER_RELEASE_THRESHOLD: f32 = 0.65;
+
 impl RawGamepadState {
     #[inline]
     pub fn set_button(&mut self, b: gilrs::Button, pressed: bool) {
@@ -290,7 +294,23 @@ impl RawGamepadState {
         if let Some(i) = button_index(b) {
             let v = travel.clamp(0.0, 1.0);
             self.button_values[i] = v;
-            self.buttons[i] = v >= 0.5;
+            self.buttons[i] = v >= TRIGGER_PRESS_THRESHOLD;
+        }
+    }
+
+    /// Applies `gilrs` 0.11.2's default `AxisToBtn` press (`>= 0.75`) / release (`<= 0.65`)
+    /// hysteresis to analog triggers using `prev`'s held state before computing rising-edge taps.
+    #[inline]
+    pub fn apply_trigger_hysteresis(&mut self, prev: &RawGamepadState) {
+        for b in [gilrs::Button::LeftTrigger2, gilrs::Button::RightTrigger2] {
+            if let Some(i) = button_index(b) {
+                let v = self.button_values[i];
+                self.buttons[i] = if prev.buttons[i] {
+                    v > TRIGGER_RELEASE_THRESHOLD
+                } else {
+                    v >= TRIGGER_PRESS_THRESHOLD
+                };
+            }
         }
     }
 
@@ -1939,7 +1959,8 @@ mod win32 {
                         layout.decode(&mut self.raw_buf[start..end], &mut self.usages_scratch)
                     }),
                 };
-                if let Some(next_state) = decoded {
+                if let Some(mut next_state) = decoded {
+                    next_state.apply_trigger_hysteresis(&dev.prev_state);
                     new_taps |= next_state.rising_edges(&dev.prev_state);
                     dev.axis_filter.update(&next_state);
                     dev.prev_state = next_state;
@@ -3321,6 +3342,42 @@ mod tests {
         let s21 = decode_switch_pro(&r21).expect("Switch Pro 0x21");
         assert!(s21.is_pressed(Button::East));
         assert!(s21.axis_value(Axis::LeftStickX).abs() < 1e-5);
+    }
+
+    #[test]
+    fn trigger_hysteresis_matches_gilrs_press_release_thresholds() {
+        let lt_bit =
+            1u32 << button_index(Button::LeftTrigger2).expect("LeftTrigger2 in bindings::BUTTONS");
+        let step = |prev: &RawGamepadState, travel: f32| -> (RawGamepadState, u32) {
+            let mut next = RawGamepadState::default();
+            next.set_trigger(Button::LeftTrigger2, travel);
+            next.apply_trigger_hysteresis(prev);
+            let taps = next.rising_edges(prev);
+            (next, taps)
+        };
+
+        let s0 = RawGamepadState::default();
+        let (s1, t1) = step(&s0, 0.55);
+        assert!(!s1.is_pressed(Button::LeftTrigger2));
+        assert_eq!(t1 & lt_bit, 0, "0.55 must not press or tap (< 0.75)");
+
+        let (s2, t2) = step(&s1, 0.75);
+        assert!(s2.is_pressed(Button::LeftTrigger2));
+        assert_ne!(t2 & lt_bit, 0, "0.75 must press and emit a rising tap");
+
+        let (s3, t3) = step(&s2, 0.70);
+        assert!(
+            s3.is_pressed(Button::LeftTrigger2),
+            "0.70 must remain held (> 0.65 release threshold)"
+        );
+        assert_eq!(t3 & lt_bit, 0);
+
+        let (s4, t4) = step(&s3, 0.65);
+        assert!(
+            !s4.is_pressed(Button::LeftTrigger2),
+            "0.65 must release (<= 0.65 release threshold)"
+        );
+        assert_eq!(t4 & lt_bit, 0);
     }
 
     #[cfg(windows)]
