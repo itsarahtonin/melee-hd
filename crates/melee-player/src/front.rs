@@ -4877,54 +4877,58 @@ mod tests {
             &melee_input::DeviceId::Keyboard,
             Some(melee_input::boxes::BoxKeys::default()),
         );
-        // Expand both Port 1 (GC Port + Bindings + PhobGCC drawer) and Port 3 (Keyboard Box +
-        // Bindings) simultaneously to prove multi-expand fits inside 572 pt without overflow.
-        panel.controllers.expand_port_for_test(0, true, true);
-        panel.controllers.expand_port_for_test(2, true, false);
-
         let ctx = crate::ui::context();
         let logical = egui::vec2(1920.0 / crate::ui::ZOOM, 1080.0 / crate::ui::ZOOM);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical)),
             ..Default::default()
         };
-        let mut out = egui::FullOutput::default();
-        for _ in 0..3 {
-            out = ctx.run_ui(input.clone(), |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    let _ = panel.show(ui);
+        // Check both Port 1 (GC Port + Bindings + PhobGCC drawer) and Port 3 (Keyboard Box +
+        // Bindings) under accordion expansion to prove each stays inside 572 pt without overflow.
+        for (port, bindings_open, phob_open) in [(0, true, true), (2, true, false)] {
+            panel
+                .controllers
+                .expand_port_for_test(port, bindings_open, phob_open);
+            let mut out = egui::FullOutput::default();
+            for _ in 0..3 {
+                out = ctx.run_ui(input.clone(), |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = panel.show(ui);
+                    });
                 });
-            });
+            }
+            let col_w = panel.column_width().min(logical.x);
+            let (scroll_rect, _) = panel.last_layout.expect("layout recorded");
+            assert!(
+                scroll_rect.max.x <= col_w + 1.0,
+                "Controllers port {} scroll_rect max.x {:.1} exceeded panel column {:.1}",
+                port + 1,
+                scroll_rect.max.x,
+                col_w
+            );
+            let max_visible_x = out
+                .shapes
+                .iter()
+                .filter_map(|cs| {
+                    let b = cs.shape.visual_bounding_rect();
+                    if !b.is_positive() {
+                        return None;
+                    }
+                    if (b.width() - logical.x).abs() < 2.0 && (b.height() - logical.y).abs() < 2.0 {
+                        return None;
+                    }
+                    let visible = b.intersect(cs.clip_rect);
+                    visible.is_positive().then_some(visible.max.x)
+                })
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_visible_x <= col_w + 1.0,
+                "Controllers port {} painted element max_x {:.1} spilled past left panel column {:.1}",
+                port + 1,
+                max_visible_x,
+                col_w
+            );
         }
-        let col_w = panel.column_width().min(logical.x);
-        let (scroll_rect, _) = panel.last_layout.expect("layout recorded");
-        assert!(
-            scroll_rect.max.x <= col_w + 1.0,
-            "Controllers scroll_rect max.x {:.1} exceeded panel column {:.1}",
-            scroll_rect.max.x,
-            col_w
-        );
-        let max_visible_x = out
-            .shapes
-            .iter()
-            .filter_map(|cs| {
-                let b = cs.shape.visual_bounding_rect();
-                if !b.is_positive() {
-                    return None;
-                }
-                if (b.width() - logical.x).abs() < 2.0 && (b.height() - logical.y).abs() < 2.0 {
-                    return None;
-                }
-                let visible = b.intersect(cs.clip_rect);
-                visible.is_positive().then_some(visible.max.x)
-            })
-            .fold(0.0f32, f32::max);
-        assert!(
-            max_visible_x <= col_w + 1.0,
-            "Controllers painted element max_x {:.1} spilled past left panel column {:.1}",
-            max_visible_x,
-            col_w
-        );
     }
 
     #[test]

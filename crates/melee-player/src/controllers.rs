@@ -321,8 +321,8 @@ pub struct Controllers {
     /// The adapter, for live GameCube stick/trigger diagnostics and Software PhobGCC.
     pub adapter: Option<Arc<Adapter>>,
     capture: Option<Capture>,
-    /// Which Melee ports (P1–P4) are expanded; multiple ports may be expanded simultaneously.
-    expanded_ports: [bool; 4],
+    /// Which single Melee port (P1–P4) is currently expanded (accordion: at most one at a time).
+    expanded_port: Option<usize>,
     /// Whether the initial auto-expand of the first assigned port has run.
     initialized_expand: bool,
     /// Which ports currently have the bindings table expanded.
@@ -387,9 +387,8 @@ impl Controllers {
         if !adapter_ready {
             return false;
         }
-        self.expanded_ports.iter().enumerate().any(|(i, &open)| {
-            open && self
-                .devices
+        self.expanded_port.is_some_and(|i| {
+            self.devices
                 .iter()
                 .any(|d| d.port == Some(i as u8) && matches!(d.id, DeviceId::Adapter(_)))
         })
@@ -455,30 +454,36 @@ impl Controllers {
         phob_open: bool,
     ) {
         self.initialized_expand = true;
-        self.expanded_ports[port] = true;
+        self.set_port_expanded(port, true);
         self.bindings_open[port] = bindings_open;
         if phob_open {
             self.phob_open[port] = true;
         }
     }
 
-    /// Whether any expanded port currently shows `id`'s interactive bindings table.
+    /// Whether the currently expanded port shows `id`'s interactive bindings table.
     fn device_bindings_visible(&self, id: &DeviceId) -> bool {
         self.devices.iter().any(|d| {
             d.id == *id
                 && d.port.is_some_and(|p| {
                     let idx = usize::from(p);
-                    self.expanded_ports.get(idx) == Some(&true)
-                        && self.bindings_open.get(idx) == Some(&true)
+                    self.expanded_port == Some(idx) && self.bindings_open.get(idx) == Some(&true)
                 })
         })
     }
 
-    /// Sets a port's expanded state, cancelling any rebind capture whose device is no longer
-    /// visible on an expanded port.
+    /// Sets a port's expanded state (accordion: expanding one port collapses any other open port),
+    /// cancelling any rebind capture whose device is no longer visible.
     fn set_port_expanded(&mut self, port: usize, expanded: bool) {
-        self.expanded_ports[port] = expanded;
-        if !expanded {
+        if expanded {
+            if let Some(prev) = self.expanded_port
+                && prev != port
+            {
+                self.bindings_open[prev] = false;
+            }
+            self.expanded_port = Some(port);
+        } else if self.expanded_port == Some(port) {
+            self.expanded_port = None;
             self.bindings_open[port] = false;
         }
         if self
@@ -536,7 +541,7 @@ impl Controllers {
             self.initialized_expand = true;
             if let Some(first) = (0..4u8).find(|&p| self.devices.iter().any(|d| d.port == Some(p)))
             {
-                self.expanded_ports[usize::from(first)] = true;
+                self.expanded_port = Some(usize::from(first));
             }
         }
 
@@ -655,7 +660,7 @@ impl Controllers {
             .collect();
         let has_assigned = !assigned.is_empty();
         let any_connected = assigned.iter().any(|d| d.connected);
-        let is_open = has_assigned && self.expanded_ports[i];
+        let is_open = has_assigned && self.expanded_port == Some(i);
 
         let dot_color = if !has_assigned {
             ui.visuals().weak_text_color()
@@ -1861,10 +1866,10 @@ mod tests {
         assert_eq!(config.bindings(&pad.id).get(Target::X), Some(&a));
     }
 
-    /// Collapsing a port cancels rebind capture for its device, while expanding another port
-    /// simultaneously keeps capture active.
+    /// Expanding another port collapses the previous port (accordion) and cancels any active
+    /// rebind capture on the closed port.
     #[test]
-    fn collapsing_port_cancels_rebind_capture() {
+    fn accordion_port_expansion_closes_other_port_and_cancels_capture() {
         let mut c = Controllers {
             devices: vec![keyboard()],
             ..Controllers::default()
@@ -1875,16 +1880,18 @@ mod tests {
             DeviceId::Keyboard,
             CaptureTarget::Standard(Target::A),
         ));
+        assert_eq!(c.expanded_port, Some(0));
         assert_eq!(c.capturing(), Some(&DeviceId::Keyboard));
 
-        // Expanding a second port keeps Port 1's capture active (multiple ports allowed).
+        // Expanding Port 2 automatically collapses Port 1 and cancels Port 1's capture.
         c.set_port_expanded(1, true);
-        assert_eq!(c.capturing(), Some(&DeviceId::Keyboard));
-        assert!(c.expanded_ports[0] && c.expanded_ports[1]);
-
-        // Collapsing Port 1 cancels its capture.
-        c.set_port_expanded(0, false);
+        assert_eq!(c.expanded_port, Some(1));
+        assert!(!c.bindings_open[0]);
         assert!(c.capturing().is_none());
+
+        // Collapsing Port 2 leaves all ports collapsed.
+        c.set_port_expanded(1, false);
+        assert_eq!(c.expanded_port, None);
     }
 
     /// Clicking anywhere on a port card's header outside the device dropdown expands and
@@ -1919,7 +1926,7 @@ mod tests {
 
         // Initial pass: Port 1 is collapsed.
         let out = run(&mut c, &mut config, &mut phob, Vec::new());
-        assert!(!c.expanded_ports[0]);
+        assert_eq!(c.expanded_port, None);
 
         let click_at = |pos: egui::Pos2| {
             vec![
@@ -1953,15 +1960,16 @@ mod tests {
 
         // First click on empty header space expands Port 1.
         let _ = run(&mut c, &mut config, &mut phob, click_at(header_mid));
-        assert!(
-            c.expanded_ports[0],
+        assert_eq!(
+            c.expanded_port,
+            Some(0),
             "clicking middle of Port 1 card header at {header_mid:?} must expand it"
         );
 
         // Second click on empty header space collapses Port 1.
         let _ = run(&mut c, &mut config, &mut phob, click_at(header_mid));
-        assert!(
-            !c.expanded_ports[0],
+        assert_eq!(
+            c.expanded_port, None,
             "clicking middle of expanded Port 1 card header at {header_mid:?} must collapse it"
         );
     }
@@ -2015,7 +2023,7 @@ mod tests {
             initialized_expand: true,
             ..Controllers::default()
         };
-        c.expanded_ports[0] = true;
+        c.expanded_port = Some(0);
         c.bindings_open[0] = true;
         let mut config = Config::default();
         let mut phob = PhobPanel::default();
