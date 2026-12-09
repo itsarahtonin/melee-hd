@@ -424,7 +424,13 @@ texts! {
     RebindWait = "Press input\u{2026} ({s}s)";
     RebindWaitKey = "Press key\u{2026} ({s}s)";
     RebindClickHelp = "Click to rebind {target} (3 s, Esc cancels). Right-click to clear.";
-    RebindCancelHint = "Click any binding to rebind it (Esc cancels). Colliding bindings swap.";
+    RebindCancelHint = "Click any binding to rebind (Esc cancels, right-click clears). Collisions swap.";
+    BindingsButtons = "Buttons";
+    BindingsModifier = "Modifier";
+    BindingsHalfStick = "Half stick";
+    BindingsDPad = "D-Pad";
+    BindingsLeftHand = "Left hand";
+    BindingsRightHand = "Right hand";
     Exact = "No deadzone, exact";
     ExactLine = "For box controllers and other devices whose values must reach Melee exactly.";
     Layout = "Layout";

@@ -211,9 +211,87 @@ pub fn rate_lines(rate: f64) -> (String, Option<&'static str>) {
 /// How long a single click-to-rebind waits for an input before cancelling automatically.
 pub const WAIT: Duration = Duration::from_secs(3);
 
-/// The box layout's buttons in display order.
-fn box_buttons() -> &'static [haybox::Button] {
-    &haybox::Button::ALL
+/// Standard GameCube binding groups shown in the 2-column interactive bindings panel.
+const STANDARD_BUTTONS: [Target; 6] = [
+    Target::A,
+    Target::B,
+    Target::X,
+    Target::Y,
+    Target::Z,
+    Target::Start,
+];
+const STANDARD_TRIGGERS: [Target; 4] = [
+    Target::LAnalog,
+    Target::LClick,
+    Target::RAnalog,
+    Target::RClick,
+];
+const STANDARD_MODIFIER: [Target; 1] = [Target::Modifier];
+const STANDARD_STICK: [Target; 4] = [
+    Target::StickUp,
+    Target::StickDown,
+    Target::StickLeft,
+    Target::StickRight,
+];
+const STANDARD_CSTICK: [Target; 4] = [Target::CUp, Target::CDown, Target::CLeft, Target::CRight];
+const STANDARD_DPAD_LEFT: [Target; 2] = [Target::DUp, Target::DDown];
+const STANDARD_DPAD_RIGHT: [Target; 2] = [Target::DLeft, Target::DRight];
+
+/// Box-layout button groups shown in the 2-column interactive bindings panel.
+const BOX_LEFT_HAND: [haybox::Button; 9] = [
+    haybox::Button::Lf3, // Left
+    haybox::Button::Lf2, // Down
+    haybox::Button::Lf1, // Right
+    haybox::Button::Lf4, // L
+    haybox::Button::Lt1, // Mod X
+    haybox::Button::Lt2, // Mod Y
+    haybox::Button::Mb1, // Start
+    haybox::Button::Mb3, // D-pad left
+    haybox::Button::Mb2, // D-pad right
+];
+const BOX_RIGHT_HAND: [haybox::Button; 9] = [
+    haybox::Button::Rt1, // A
+    haybox::Button::Rf1, // B
+    haybox::Button::Rf2, // X
+    haybox::Button::Rf6, // Y
+    haybox::Button::Rf3, // Z
+    haybox::Button::Rf5, // R
+    haybox::Button::Rf4, // Up
+    haybox::Button::Rf7, // Light shield
+    haybox::Button::Rf8, // Mid shield
+];
+const BOX_CSTICK_LEFT: [haybox::Button; 2] = [
+    haybox::Button::Rt4, // C-up
+    haybox::Button::Rt2, // C-down
+];
+const BOX_CSTICK_RIGHT: [haybox::Button; 2] = [
+    haybox::Button::Rt3, // C-left
+    haybox::Button::Rt5, // C-right
+];
+
+/// Compact row label for a standard target inside its named section (e.g. `Up` under `Control
+/// stick`, `Half stick` under `Modifier`).
+fn grouped_target_label(t: Target) -> &'static str {
+    match t {
+        Target::StickUp | Target::CUp | Target::DUp => Text::BoxUp.get(),
+        Target::StickDown | Target::CDown | Target::DDown => Text::BoxDown.get(),
+        Target::StickLeft | Target::CLeft | Target::DLeft => Text::BoxLeft.get(),
+        Target::StickRight | Target::CRight | Target::DRight => Text::BoxRight.get(),
+        Target::Modifier => Text::BindingsHalfStick.get(),
+        _ => target_name(t),
+    }
+}
+
+/// Compact row label for a box button inside its named section (`Up`/`Down`/`Left`/`Right` under
+/// `C-stick`).
+fn grouped_box_label(b: haybox::Button) -> &'static str {
+    match b {
+        haybox::Button::Rt4 => Text::BoxUp.get(),
+        haybox::Button::Rt2 => Text::BoxDown.get(),
+        haybox::Button::Rt3 => Text::BoxLeft.get(),
+        haybox::Button::Rt5 => Text::BoxRight.get(),
+        _ => box_function(b),
+    }
 }
 
 /// A device's name: the keyboard's and the adapter's ports' melee-hd's own, a gamepad's its
@@ -921,9 +999,9 @@ impl Controllers {
         }
     }
 
-    /// Prominent framed Bindings bar: `Rebind…` opens the interactive 2-pair binding table where
-    /// clicking any individual binding waits 3 seconds for one input (swapping on collision), and
-    /// right-clicking clears it.
+    /// Prominent framed Bindings bar: `Rebind…` opens the grouped 2-column interactive keycap
+    /// table where clicking any individual binding waits 3 seconds for one input (swapping on
+    /// collision), and right-clicking clears it.
     fn show_bindings_section(
         &mut self,
         ui: &mut egui::Ui,
@@ -944,38 +1022,49 @@ impl Controllers {
         let mut reset_rect = egui::Rect::NOTHING;
 
         let frame_resp = egui::Frame::group(ui.style())
-            .fill(ui.visuals().extreme_bg_color.gamma_multiply(0.5))
-            .inner_margin(egui::Margin::symmetric(10, 7))
+            .fill(egui::Color32::from_rgb(0x11, 0x13, 0x18))
+            .stroke(egui::Stroke::new(
+                1.0,
+                egui::Color32::from_rgb(0x2D, 0x32, 0x3B),
+            ))
+            .inner_margin(egui::Margin::symmetric(12, 8))
             .corner_radius(6.0)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 header_row_rect = ui
                     .horizontal(|ui| {
-                        ui.strong(title);
-                        ui.add_space(4.0);
-                        let mut toggle_btn = egui::Button::new(
-                            egui::RichText::new(if open {
-                                Text::HideBindings.get()
-                            } else {
-                                Text::Rebind.get()
-                            })
-                            .color(if !open {
-                                egui::Color32::WHITE
-                            } else {
-                                ui.visuals().text_color()
-                            }),
+                        ui.label(
+                            egui::RichText::new(title)
+                                .strong()
+                                .color(egui::Color32::from_rgb(0xEE, 0xF1, 0xF6)),
                         );
-                        if !open {
-                            toggle_btn = toggle_btn.fill(ui.visuals().selection.bg_fill);
-                        }
-                        if ui.add(toggle_btn).clicked() {
+                        ui.add_space(4.0);
+                        let toggle_clicked = ui
+                            .scope(|ui| {
+                                style_header_button(ui.visuals_mut(), !open);
+                                let label = if open {
+                                    Text::HideBindings.get()
+                                } else {
+                                    Text::Rebind.get()
+                                };
+                                ui.add(egui::Button::new(label).corner_radius(4.0))
+                                    .clicked()
+                            })
+                            .inner;
+                        if toggle_clicked {
                             toggled = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let r = ui.add_enabled(
-                                rebound,
-                                egui::Button::new(Text::ResetToDefault.get()),
-                            );
+                            let r = ui
+                                .scope(|ui| {
+                                    style_header_button(ui.visuals_mut(), false);
+                                    ui.add_enabled(
+                                        rebound,
+                                        egui::Button::new(Text::ResetToDefault.get())
+                                            .corner_radius(4.0),
+                                    )
+                                })
+                                .inner;
                             reset_rect = r.rect;
                             if r.clicked() {
                                 if self.capture.as_ref().is_some_and(|c| c.device == d.id) {
@@ -994,160 +1083,204 @@ impl Controllers {
 
                 if open {
                     ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(3.0);
-                    ui.weak(egui::RichText::new(Text::RebindCancelHint.get()).small());
-                    ui.add_space(4.0);
+                    paint_subtle_divider(ui, egui::Color32::from_rgb(0x25, 0x2A, 0x33));
+                    ui.add_space(5.0);
+                    ui.label(
+                        egui::RichText::new(Text::RebindCancelHint.get())
+                            .size(11.0)
+                            .color(egui::Color32::from_rgb(0x84, 0x8D, 0x9B)),
+                    );
+                    ui.add_space(8.0);
 
-                    let entries: Vec<(CaptureTarget, String, String, bool)> =
-                        if let Some(keys) = keys {
-                            box_buttons()
-                                .iter()
-                                .map(|&b| {
-                                    let bound = keys.get(b);
-                                    (
-                                        CaptureTarget::Box(b),
-                                        box_function(b).to_owned(),
-                                        bound.map_or_else(
-                                            || Text::ControllersNone.get().to_owned(),
-                                            key_name,
-                                        ),
-                                        bound.is_some(),
-                                    )
-                                })
-                                .collect()
-                        } else {
-                            let b = config.bindings(&d.id);
-                            Target::ALL
-                                .iter()
-                                .map(|&t| {
-                                    let bound = b.get(t);
-                                    (
-                                        CaptureTarget::Standard(t),
-                                        target_name(t).to_owned(),
-                                        bound.map_or_else(
-                                            || Text::ControllersNone.get().to_owned(),
-                                            source_name,
-                                        ),
-                                        bound.is_some(),
-                                    )
-                                })
-                                .collect()
-                        };
-
-                    let half = entries.len().div_ceil(2);
-                    let avail = ui.available_width();
-                    let col_w = ((avail - 12.0) / 2.0).max(160.0);
-                    let id_salt = if keys.is_some() {
-                        ("box-key-grid", d.id.key())
-                    } else {
-                        ("binding-grid", d.id.key())
+                    let gutter = 20.0;
+                    let col_w = ((ui.available_width() - gutter) / 2.0).max(160.0);
+                    let mut row_ctx = BindingRowCtx {
+                        device: &d.id,
+                        connected: d.connected,
+                        is_box: keys.is_some(),
+                        capture: self.capture.as_ref(),
+                        col_w,
+                        start_capture: None,
+                        cancel_capture: false,
+                        clear_target: None,
                     };
-                    let mut start_capture: Option<CaptureTarget> = None;
-                    let mut cancel_capture = false;
-                    let mut clear_target: Option<CaptureTarget> = None;
 
-                    egui::Grid::new(id_salt)
-                        .num_columns(2)
-                        .spacing([12.0, 4.0])
-                        .striped(true)
-                        .show(ui, |ui| {
-                            for row in 0..half {
-                                for item in [entries.get(row), entries.get(row + half)] {
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(col_w, 0.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.set_width(col_w);
-                                            if let Some((target, label, bound, is_bound)) = item {
-                                                let active_secs =
-                                                    self.capture.as_ref().and_then(|c| {
-                                                        (c.device == d.id && c.target == *target)
-                                                            .then(|| c.remaining_secs())
-                                                    });
-                                                let pill_text = if let Some(s) = active_secs {
-                                                    let t = if keys.is_some() {
-                                                        Text::RebindWaitKey
-                                                    } else {
-                                                        Text::RebindWait
-                                                    };
-                                                    t.with(&[("s", &s)])
-                                                } else {
-                                                    bound.clone()
-                                                };
-                                                let pill_color = if active_secs.is_some() {
-                                                    egui::Color32::WHITE
-                                                } else if *is_bound {
-                                                    ui.visuals().text_color()
-                                                } else {
-                                                    ui.visuals().weak_text_color()
-                                                };
-                                                let pill_fill = if active_secs.is_some() {
-                                                    ui.visuals().selection.bg_fill
-                                                } else {
-                                                    ui.visuals().widgets.inactive.bg_fill
-                                                };
-                                                let pill_stroke = if active_secs.is_some() {
-                                                    ui.visuals().selection.stroke
-                                                } else {
-                                                    ui.visuals().widgets.inactive.bg_stroke
-                                                };
-
-                                                // Label on the left, interactive binding pill on
-                                                // the right.
-                                                let gap = ui.spacing().item_spacing.x;
-                                                let pill_w = 112.0_f32.min(col_w * 0.48);
-                                                let label_w = (col_w - pill_w - gap).max(40.0);
-                                                ui.allocate_ui_with_layout(
-                                                    egui::vec2(label_w, 20.0),
-                                                    egui::Layout::left_to_right(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        ui.set_max_width(label_w);
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(label)
-                                                                    .small()
-                                                                    .weak(),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                    },
-                                                );
-                                                let resp = ui
-                                                    .add_enabled_ui(d.connected, |ui| {
-                                                        let btn = egui::Button::new(
-                                                            egui::RichText::new(&pill_text)
-                                                                .small()
-                                                                .color(pill_color),
-                                                        )
-                                                        .fill(pill_fill)
-                                                        .stroke(pill_stroke)
-                                                        .corner_radius(4.0)
-                                                        .truncate();
-                                                        ui.add_sized(egui::vec2(pill_w, 20.0), btn)
-                                                    })
-                                                    .inner;
-                                                let help = Text::RebindClickHelp
-                                                    .with(&[("target", label)]);
-                                                let resp = with_help(ui, resp, &help);
-                                                if resp.clicked() {
-                                                    if active_secs.is_some() {
-                                                        cancel_capture = true;
-                                                    } else {
-                                                        start_capture = Some(*target);
-                                                    }
-                                                } else if resp.secondary_clicked() {
-                                                    clear_target = Some(*target);
-                                                }
-                                            }
-                                        },
+                    if let Some(keys) = keys {
+                        let show_box_group =
+                            |ui: &mut egui::Ui,
+                             heading: Option<&str>,
+                             buttons: &[haybox::Button],
+                             ctx: &mut BindingRowCtx<'_>| {
+                                if let Some(h) = heading {
+                                    show_binding_heading(ui, h);
+                                }
+                                for (idx, &b) in buttons.iter().enumerate() {
+                                    if idx > 0 {
+                                        ui.add_space(2.0);
+                                    }
+                                    let bound = keys.get(b);
+                                    let bound_text = bound.map_or_else(
+                                        || Text::ControllersNone.get().to_owned(),
+                                        key_name,
+                                    );
+                                    ctx.show_row(
+                                        ui,
+                                        CaptureTarget::Box(b),
+                                        grouped_box_label(b),
+                                        box_function(b),
+                                        &bound_text,
+                                        bound.is_some(),
                                     );
                                 }
-                                ui.end_row();
-                            }
-                        });
+                            };
+
+                        show_two_columns(
+                            ui,
+                            col_w,
+                            gutter,
+                            &mut row_ctx,
+                            |ui, ctx| {
+                                show_box_group(
+                                    ui,
+                                    Some(Text::BindingsLeftHand.get()),
+                                    &BOX_LEFT_HAND,
+                                    ctx,
+                                );
+                            },
+                            |ui, ctx| {
+                                show_box_group(
+                                    ui,
+                                    Some(Text::BindingsRightHand.get()),
+                                    &BOX_RIGHT_HAND,
+                                    ctx,
+                                );
+                            },
+                        );
+
+                        ui.add_space(7.0);
+                        paint_subtle_divider(ui, egui::Color32::from_rgb(0x1E, 0x23, 0x2C));
+                        ui.add_space(7.0);
+
+                        show_binding_heading(ui, Text::PhobCStick.get());
+                        show_two_columns(
+                            ui,
+                            col_w,
+                            gutter,
+                            &mut row_ctx,
+                            |ui, ctx| show_box_group(ui, None, &BOX_CSTICK_LEFT, ctx),
+                            |ui, ctx| show_box_group(ui, None, &BOX_CSTICK_RIGHT, ctx),
+                        );
+                    } else {
+                        let bindings = config.bindings(&d.id);
+                        let show_std_group =
+                            |ui: &mut egui::Ui,
+                             heading: Option<&str>,
+                             targets: &[Target],
+                             ctx: &mut BindingRowCtx<'_>| {
+                                if let Some(h) = heading {
+                                    show_binding_heading(ui, h);
+                                }
+                                for (idx, &t) in targets.iter().enumerate() {
+                                    if idx > 0 {
+                                        ui.add_space(2.0);
+                                    }
+                                    let bound = bindings.get(t);
+                                    let bound_text = bound.map_or_else(
+                                        || Text::ControllersNone.get().to_owned(),
+                                        source_name,
+                                    );
+                                    ctx.show_row(
+                                        ui,
+                                        CaptureTarget::Standard(t),
+                                        grouped_target_label(t),
+                                        target_name(t),
+                                        &bound_text,
+                                        bound.is_some(),
+                                    );
+                                }
+                            };
+
+                        // Top block: Buttons (left) | Triggers + Modifier (right).
+                        show_two_columns(
+                            ui,
+                            col_w,
+                            gutter,
+                            &mut row_ctx,
+                            |ui, ctx| {
+                                show_std_group(
+                                    ui,
+                                    Some(Text::BindingsButtons.get()),
+                                    &STANDARD_BUTTONS,
+                                    ctx,
+                                );
+                            },
+                            |ui, ctx| {
+                                show_std_group(
+                                    ui,
+                                    Some(Text::PhobSectionTriggers.get()),
+                                    &STANDARD_TRIGGERS,
+                                    ctx,
+                                );
+                                ui.add_space(9.0);
+                                show_std_group(
+                                    ui,
+                                    Some(Text::BindingsModifier.get()),
+                                    &STANDARD_MODIFIER,
+                                    ctx,
+                                );
+                            },
+                        );
+
+                        ui.add_space(7.0);
+                        paint_subtle_divider(ui, egui::Color32::from_rgb(0x1E, 0x23, 0x2C));
+                        ui.add_space(7.0);
+
+                        // Middle block: Control stick (left) | C-stick (right).
+                        show_two_columns(
+                            ui,
+                            col_w,
+                            gutter,
+                            &mut row_ctx,
+                            |ui, ctx| {
+                                show_std_group(
+                                    ui,
+                                    Some(Text::PhobControlStick.get()),
+                                    &STANDARD_STICK,
+                                    ctx,
+                                );
+                            },
+                            |ui, ctx| {
+                                show_std_group(
+                                    ui,
+                                    Some(Text::PhobCStick.get()),
+                                    &STANDARD_CSTICK,
+                                    ctx,
+                                );
+                            },
+                        );
+
+                        ui.add_space(7.0);
+                        paint_subtle_divider(ui, egui::Color32::from_rgb(0x1E, 0x23, 0x2C));
+                        ui.add_space(7.0);
+
+                        // Bottom block: compact 2x2 D-Pad.
+                        show_binding_heading(ui, Text::BindingsDPad.get());
+                        show_two_columns(
+                            ui,
+                            col_w,
+                            gutter,
+                            &mut row_ctx,
+                            |ui, ctx| show_std_group(ui, None, &STANDARD_DPAD_LEFT, ctx),
+                            |ui, ctx| show_std_group(ui, None, &STANDARD_DPAD_RIGHT, ctx),
+                        );
+                    }
+
+                    let BindingRowCtx {
+                        start_capture,
+                        cancel_capture,
+                        clear_target,
+                        ..
+                    } = row_ctx;
 
                     if cancel_capture {
                         self.stop();
@@ -1186,7 +1319,7 @@ impl Controllers {
                     frame_resp.response.rect.min,
                     egui::pos2(
                         frame_resp.response.rect.max.x,
-                        (header_row_rect.max.y + 7.0).min(frame_resp.response.rect.max.y),
+                        (header_row_rect.max.y + 8.0).min(frame_resp.response.rect.max.y),
                     ),
                 )
             } else {
@@ -1210,6 +1343,278 @@ impl Controllers {
                 self.stop();
             }
         }
+    }
+}
+
+/// Shared state while painting the interactive binding keycap rows for one device.
+struct BindingRowCtx<'a> {
+    device: &'a DeviceId,
+    connected: bool,
+    is_box: bool,
+    capture: Option<&'a Capture>,
+    col_w: f32,
+    start_capture: Option<CaptureTarget>,
+    cancel_capture: bool,
+    clear_target: Option<CaptureTarget>,
+}
+
+impl BindingRowCtx<'_> {
+    /// Renders one fixed-width binding row with left-aligned label and strictly right-aligned
+    /// dark keycap button.
+    fn show_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        target: CaptureTarget,
+        label: &str,
+        help_target: &str,
+        bound: &str,
+        is_bound: bool,
+    ) {
+        let active_secs = self
+            .capture
+            .filter(|c| c.device == *self.device && c.target == target)
+            .map(Capture::remaining_secs);
+        let pill_text = if let Some(s) = active_secs {
+            let t = if self.is_box {
+                Text::RebindWaitKey
+            } else {
+                Text::RebindWait
+            };
+            t.with(&[("s", &s)])
+        } else {
+            bound.to_owned()
+        };
+
+        let (row_rect, _) =
+            ui.allocate_exact_size(egui::vec2(self.col_w, 23.0), egui::Sense::hover());
+        let pill_w = 116.0_f32.min(self.col_w * 0.52);
+        let label_rect = egui::Rect::from_min_max(
+            row_rect.min,
+            egui::pos2(
+                (row_rect.max.x - pill_w - 8.0).max(row_rect.min.x + 24.0),
+                row_rect.max.y,
+            ),
+        );
+        let pill_rect = egui::Rect::from_min_size(
+            egui::pos2(row_rect.max.x - pill_w, row_rect.center().y - 10.5),
+            egui::vec2(pill_w, 21.0),
+        );
+
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(label_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(label)
+                            .size(12.0)
+                            .color(egui::Color32::from_rgb(0xC2, 0xC8, 0xD2)),
+                    )
+                    .truncate(),
+                );
+            },
+        );
+
+        let resp = ui
+            .scope_builder(
+                egui::UiBuilder::new().max_rect(pill_rect).layout(
+                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                ),
+                |ui| {
+                    style_keycap_visuals(ui.visuals_mut(), active_secs.is_some(), is_bound);
+                    ui.add_enabled_ui(self.connected, |ui| {
+                        let btn = egui::Button::new(egui::RichText::new(&pill_text).size(11.5))
+                            .corner_radius(4.0)
+                            .truncate();
+                        ui.add_sized(pill_rect.size(), btn)
+                    })
+                    .inner
+                },
+            )
+            .inner;
+
+        let help = Text::RebindClickHelp.with(&[("target", &help_target)]);
+        let resp = with_help(ui, resp, &help);
+        if resp.clicked() {
+            if active_secs.is_some() {
+                self.cancel_capture = true;
+            } else {
+                self.start_capture = Some(target);
+            }
+        } else if resp.secondary_clicked() {
+            self.clear_target = Some(target);
+        }
+    }
+}
+
+/// Renders a subtle uppercase section heading above a group of binding rows.
+fn show_binding_heading(ui: &mut egui::Ui, heading: &str) {
+    ui.label(
+        egui::RichText::new(heading.to_uppercase())
+            .size(10.0)
+            .strong()
+            .color(egui::Color32::from_rgb(0x78, 0x82, 0x94)),
+    );
+    ui.add_space(3.0);
+}
+
+/// Paints a crisp 1 px horizontal divider spanning the full available width.
+fn paint_subtle_divider(ui: &mut egui::Ui, color: egui::Color32) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().line_segment(
+        [
+            egui::pos2(rect.left(), rect.center().y),
+            egui::pos2(rect.right(), rect.center().y),
+        ],
+        egui::Stroke::new(1.0, color),
+    );
+}
+
+/// Lays out two fixed-width vertical columns side by side with an exact gutter.
+fn show_two_columns(
+    ui: &mut egui::Ui,
+    col_w: f32,
+    gutter: f32,
+    ctx: &mut BindingRowCtx<'_>,
+    left: impl FnOnce(&mut egui::Ui, &mut BindingRowCtx<'_>),
+    right: impl FnOnce(&mut egui::Ui, &mut BindingRowCtx<'_>),
+) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.allocate_ui_with_layout(
+            egui::vec2(col_w, 0.0),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_min_width(col_w);
+                ui.set_max_width(col_w);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                left(ui, ctx);
+            },
+        );
+        ui.add_space(gutter);
+        ui.allocate_ui_with_layout(
+            egui::vec2(col_w, 0.0),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_min_width(col_w);
+                ui.set_max_width(col_w);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                right(ui, ctx);
+            },
+        );
+    });
+}
+
+/// Applies the dark slate keycap palette (inactive, hover, active, listening, or unbound) to a
+/// scoped widget visuals block.
+fn style_keycap_visuals(v: &mut egui::Visuals, listening: bool, is_bound: bool) {
+    v.widgets.hovered.expansion = 0.0;
+    v.widgets.active.expansion = 0.0;
+    if listening {
+        let fill = egui::Color32::from_rgb(0x1B, 0x65, 0xA6);
+        let fill_hi = egui::Color32::from_rgb(0x20, 0x74, 0xBD);
+        let stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(0x59, 0xAE, 0xF7));
+        let stroke_hi = egui::Stroke::new(1.0, egui::Color32::from_rgb(0x7C, 0xC0, 0xFA));
+        let fg = egui::Stroke::new(1.0, egui::Color32::WHITE);
+        v.widgets.inactive.bg_fill = fill;
+        v.widgets.inactive.weak_bg_fill = fill;
+        v.widgets.inactive.bg_stroke = stroke;
+        v.widgets.inactive.fg_stroke = fg;
+        v.widgets.hovered.bg_fill = fill_hi;
+        v.widgets.hovered.weak_bg_fill = fill_hi;
+        v.widgets.hovered.bg_stroke = stroke_hi;
+        v.widgets.hovered.fg_stroke = fg;
+        v.widgets.active.bg_fill = fill_hi;
+        v.widgets.active.weak_bg_fill = fill_hi;
+        v.widgets.active.bg_stroke = stroke_hi;
+        v.widgets.active.fg_stroke = fg;
+    } else if is_bound {
+        let fill = egui::Color32::from_rgb(0x1B, 0x20, 0x29);
+        let fill_hi = egui::Color32::from_rgb(0x25, 0x2C, 0x39);
+        let fill_act = egui::Color32::from_rgb(0x2E, 0x37, 0x47);
+        v.widgets.inactive.bg_fill = fill;
+        v.widgets.inactive.weak_bg_fill = fill;
+        v.widgets.inactive.bg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x3C, 0x45, 0x56));
+        v.widgets.inactive.fg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0xE6, 0xEB, 0xF2));
+        v.widgets.hovered.bg_fill = fill_hi;
+        v.widgets.hovered.weak_bg_fill = fill_hi;
+        v.widgets.hovered.bg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x63, 0x73, 0x8F));
+        v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+        v.widgets.active.bg_fill = fill_act;
+        v.widgets.active.weak_bg_fill = fill_act;
+        v.widgets.active.bg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x7B, 0x8F, 0xAE));
+        v.widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    } else {
+        let fill = egui::Color32::from_rgb(0x14, 0x18, 0x20);
+        let fill_hi = egui::Color32::from_rgb(0x1D, 0x23, 0x2E);
+        let fill_act = egui::Color32::from_rgb(0x25, 0x2C, 0x39);
+        v.widgets.inactive.bg_fill = fill;
+        v.widgets.inactive.weak_bg_fill = fill;
+        v.widgets.inactive.bg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x33, 0x3B, 0x49));
+        v.widgets.inactive.fg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x6F, 0x78, 0x87));
+        v.widgets.hovered.bg_fill = fill_hi;
+        v.widgets.hovered.weak_bg_fill = fill_hi;
+        v.widgets.hovered.bg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x54, 0x61, 0x78));
+        v.widgets.hovered.fg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0xB5, 0xBE, 0xCC));
+        v.widgets.active.bg_fill = fill_act;
+        v.widgets.active.weak_bg_fill = fill_act;
+        v.widgets.active.bg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x63, 0x73, 0x8F));
+        v.widgets.active.fg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0xD6, 0xDB, 0xE3));
+    }
+}
+
+/// Applies primary (accent blue `Rebind…`) or secondary (dark bordered `Hide bindings` / `Reset`)
+/// button styling inside the Bindings header bar.
+fn style_header_button(v: &mut egui::Visuals, primary: bool) {
+    v.widgets.hovered.expansion = 0.0;
+    v.widgets.active.expansion = 0.0;
+    if primary {
+        let fill = egui::Color32::from_rgb(0x1B, 0x65, 0xA6);
+        let fill_hi = egui::Color32::from_rgb(0x21, 0x74, 0xBD);
+        let stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(0x3D, 0x8E, 0xD0));
+        let fg = egui::Stroke::new(1.0, egui::Color32::WHITE);
+        v.widgets.inactive.bg_fill = fill;
+        v.widgets.inactive.weak_bg_fill = fill;
+        v.widgets.inactive.bg_stroke = stroke;
+        v.widgets.inactive.fg_stroke = fg;
+        v.widgets.hovered.bg_fill = fill_hi;
+        v.widgets.hovered.weak_bg_fill = fill_hi;
+        v.widgets.hovered.bg_stroke = stroke;
+        v.widgets.hovered.fg_stroke = fg;
+        v.widgets.active.bg_fill = fill_hi;
+        v.widgets.active.weak_bg_fill = fill_hi;
+        v.widgets.active.bg_stroke = stroke;
+        v.widgets.active.fg_stroke = fg;
+    } else {
+        let fill = egui::Color32::from_rgb(0x1F, 0x24, 0x2E);
+        let fill_hi = egui::Color32::from_rgb(0x2A, 0x31, 0x40);
+        let stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(0x3A, 0x41, 0x4F));
+        v.widgets.inactive.bg_fill = fill;
+        v.widgets.inactive.weak_bg_fill = fill;
+        v.widgets.inactive.bg_stroke = stroke;
+        v.widgets.inactive.fg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0xCF, 0xD5, 0xDF));
+        v.widgets.hovered.bg_fill = fill_hi;
+        v.widgets.hovered.weak_bg_fill = fill_hi;
+        v.widgets.hovered.bg_stroke =
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x52, 0x5E, 0x73));
+        v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+        v.widgets.active.bg_fill = fill_hi;
+        v.widgets.active.weak_bg_fill = fill_hi;
+        v.widgets.active.bg_stroke = stroke;
+        v.widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
     }
 }
 
@@ -1559,5 +1964,113 @@ mod tests {
             !c.expanded_ports[0],
             "clicking middle of expanded Port 1 card header at {header_mid:?} must collapse it"
         );
+    }
+
+    /// Every standard target and box button appears exactly once across the grouped bindings
+    /// sections.
+    #[test]
+    fn grouped_binding_tables_cover_all_targets_and_box_buttons() {
+        let std_grouped: Vec<Target> = STANDARD_BUTTONS
+            .iter()
+            .chain(STANDARD_TRIGGERS.iter())
+            .chain(STANDARD_MODIFIER.iter())
+            .chain(STANDARD_STICK.iter())
+            .chain(STANDARD_CSTICK.iter())
+            .chain(STANDARD_DPAD_LEFT.iter())
+            .chain(STANDARD_DPAD_RIGHT.iter())
+            .copied()
+            .collect();
+        assert_eq!(std_grouped.len(), Target::ALL.len());
+        for t in Target::ALL {
+            assert_eq!(
+                std_grouped.iter().filter(|&&x| x == t).count(),
+                1,
+                "standard target {t:?} must appear exactly once"
+            );
+        }
+
+        let box_grouped: Vec<haybox::Button> = BOX_LEFT_HAND
+            .iter()
+            .chain(BOX_RIGHT_HAND.iter())
+            .chain(BOX_CSTICK_LEFT.iter())
+            .chain(BOX_CSTICK_RIGHT.iter())
+            .copied()
+            .collect();
+        assert_eq!(box_grouped.len(), haybox::Button::ALL.len());
+        for b in haybox::Button::ALL {
+            assert_eq!(
+                box_grouped.iter().filter(|&&x| x == b).count(),
+                1,
+                "box button {b:?} must appear exactly once"
+            );
+        }
+    }
+
+    /// All binding keycap pills line up on two crisp vertical column edges (no sawtooth stagger)
+    /// and stay inside the 540 pt column width.
+    #[test]
+    fn bindings_keycaps_align_vertically_in_both_columns() {
+        let mut c = Controllers {
+            devices: vec![keyboard()],
+            initialized_expand: true,
+            ..Controllers::default()
+        };
+        c.expanded_ports[0] = true;
+        c.bindings_open[0] = true;
+        let mut config = Config::default();
+        let mut phob = PhobPanel::default();
+        let ctx = crate::ui::context();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(540.0, 800.0));
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    c.show(ui, &mut config, &mut phob);
+                });
+            },
+        );
+
+        let keycap_fill = egui::Color32::from_rgb(0x1B, 0x20, 0x29);
+        let empty_fill = egui::Color32::from_rgb(0x14, 0x18, 0x20);
+        let mut left_xs: Vec<f32> = Vec::new();
+        let mut right_xs: Vec<f32> = Vec::new();
+        for cs in &out.shapes {
+            if let egui::epaint::Shape::Rect(r) = &cs.shape
+                && (r.fill == keycap_fill || r.fill == empty_fill)
+                && (r.rect.height() - 21.0).abs() <= 1.5
+            {
+                assert!(
+                    r.rect.right() <= 540.5,
+                    "keycap {:?} overflowed 540 pt panel",
+                    r.rect
+                );
+                if r.rect.center().x < 270.0 {
+                    left_xs.push(r.rect.left());
+                } else {
+                    right_xs.push(r.rect.left());
+                }
+            }
+        }
+        assert!(
+            left_xs.len() >= 10 && right_xs.len() >= 10,
+            "expected keycaps in both columns, got left={} right={}",
+            left_xs.len(),
+            right_xs.len()
+        );
+        for x in &left_xs {
+            assert!(
+                (x - left_xs[0]).abs() < 0.5,
+                "left-column keycaps must share an exact x edge: {left_xs:?}"
+            );
+        }
+        for x in &right_xs {
+            assert!(
+                (x - right_xs[0]).abs() < 0.5,
+                "right-column keycaps must share an exact x edge: {right_xs:?}"
+            );
+        }
     }
 }
