@@ -214,6 +214,9 @@ fn a_wedged_queue_write_flushes_recording_and_exits() {
 /// (which renders only the egui panel with no game renderer / no `submit.rs` work).
 #[test]
 fn a_wedged_overlay_upload_triggers_watchdog_without_game_renderer() {
+    if melee_gpu::testing::adapter().is_none() {
+        return;
+    }
     let settings = fresh_settings("gpu-hang-overlay-upload");
     let shot = settings.join("shot.png");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_melee-hd"));
