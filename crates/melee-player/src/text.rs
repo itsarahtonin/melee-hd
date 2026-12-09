@@ -815,6 +815,7 @@ texts! {
     StatsRulesUcf = "UCF {ucf}";
     StatsRulesFrozenPs = "Frozen PS";
     StatsRulesPlayerCodes = "+players' codes";
+    StatsRulesUnrecognizedCodes = "Codes skipped";
     StatsRulesPal = "PAL";
     StatsCpuLevel = "CPU {level}";
     /// The replay bar's `?` shortcut legend headers, keycap names, and action labels.

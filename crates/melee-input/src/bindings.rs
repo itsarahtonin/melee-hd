@@ -659,27 +659,29 @@ impl Bindings {
 
     /// Rebinds `t` to `s`, swapping `t`'s previous binding into any other target that already
     /// uses `s` (except between the analog/click halves of the same trigger, `LAnalog`/`LClick`
-    /// and `RAnalog`/`RClick`, which may intentionally share one input).
+    /// and `RAnalog`/`RClick`, which may intentionally share one input). If `t`'s trigger twin
+    /// still holds `t`'s previous binding, the displaced target is cleared to `None` instead of
+    /// creating a non-exempt duplicate.
     pub fn rebind_swap(&mut self, t: Target, s: Source) {
-        let same_trigger_pair = |a: Target, b: Target| {
-            matches!(
-                (a, b),
-                (Target::LAnalog, Target::LClick)
-                    | (Target::LClick, Target::LAnalog)
-                    | (Target::RAnalog, Target::RClick)
-                    | (Target::RClick, Target::RAnalog)
-            )
+        let twin = match t {
+            Target::LAnalog => Some(Target::LClick),
+            Target::LClick => Some(Target::LAnalog),
+            Target::RAnalog => Some(Target::RClick),
+            Target::RClick => Some(Target::RAnalog),
+            _ => None,
         };
         let prev = self.sources[t.index()].clone();
         if prev.as_ref() == Some(&s) {
             return;
         }
+        let swap_back = match twin {
+            Some(tw) if self.sources[tw.index()] == prev => None,
+            _ => prev,
+        };
         for other in Target::ALL {
-            if other != t
-                && !same_trigger_pair(t, other)
-                && self.sources[other.index()].as_ref() == Some(&s)
+            if other != t && Some(other) != twin && self.sources[other.index()].as_ref() == Some(&s)
             {
-                self.sources[other.index()] = prev.clone();
+                self.sources[other.index()] = swap_back.clone();
             }
         }
         self.sources[t.index()] = Some(s);
@@ -1228,5 +1230,32 @@ mod tests {
         b.rebind_swap(Target::LClick, Source::Key("KeyQ".into()));
         assert_eq!(b.get(Target::LAnalog), Some(&Source::Key("KeyQ".into())));
         assert_eq!(b.get(Target::LClick), Some(&Source::Key("KeyQ".into())));
+
+        // Starting from default shared keyboard triggers (LAnalog=LClick=KeyQ), rebinding LClick
+        // onto A's default KeyX must NOT hand KeyQ to A (which would collide with LAnalog).
+        let mut def_kb = Bindings::keyboard();
+        def_kb.rebind_swap(Target::LClick, Source::Key("KeyX".into()));
+        assert_eq!(
+            def_kb.get(Target::LClick),
+            Some(&Source::Key("KeyX".into()))
+        );
+        assert_eq!(
+            def_kb.get(Target::LAnalog),
+            Some(&Source::Key("KeyQ".into()))
+        );
+        assert_eq!(def_kb.get(Target::A), None);
+
+        // Same invariant on default gamepad triggers (LAnalog=LClick=LeftTrigger2).
+        let mut def_pad = Bindings::gamepad();
+        def_pad.rebind_swap(Target::LAnalog, Source::Button(gilrs::Button::South));
+        assert_eq!(
+            def_pad.get(Target::LAnalog),
+            Some(&Source::Button(gilrs::Button::South))
+        );
+        assert_eq!(
+            def_pad.get(Target::LClick),
+            Some(&Source::Button(gilrs::Button::LeftTrigger2))
+        );
+        assert_eq!(def_pad.get(Target::A), None);
     }
 }

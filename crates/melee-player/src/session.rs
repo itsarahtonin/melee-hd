@@ -795,9 +795,17 @@ impl Session {
         let (settings, replay, replay_code_warning) = match replay {
             Some((replay, path)) => {
                 melee_sim::gekko_fp::set_fp_mode(replay_fp(&replay));
-                let (s, warnings) = Settings::from_replay_permissive(&melee_slippi::start(&replay))
-                    .map_err(|e| StartError::Replay(format!("{path}: {e}")))?;
-                let warning = format_replay_code_warning(&path, &warnings);
+                let start = melee_slippi::start(&replay);
+                let (s, warning) = if replay_allows_permissive(a) {
+                    let (s, warnings) = Settings::from_replay_permissive(&start)
+                        .map_err(|e| StartError::Replay(format!("{path}: {e}")))?;
+                    let warning = format_replay_code_warning(&path, &warnings);
+                    (s, warning)
+                } else {
+                    let s = Settings::from_replay(&start)
+                        .map_err(|e| StartError::Replay(format!("{path}: {e}")))?;
+                    (s, None)
+                };
                 (s, Some(replay), warning)
             }
             None => {
@@ -1562,8 +1570,19 @@ pub(crate) fn bench_follow(
     session.set_aspect(args.aspect);
 }
 
-/// Logs detailed Gecko code warnings to stderr and returns the concise on-screen notice text
-/// shown at replay start when permissive code parsing skipped unrecognized codes.
+/// Whether replay startup may use permissive Gecko-code fallback (interactive viewing only).
+/// Non-interactive CLI runs (`--bench`, PGO training, `--hidden`, and frame/audio dumps) stay
+/// strict so automated outputs never silently diverge from the original recording.
+fn replay_allows_permissive(a: &Args) -> bool {
+    a.bench.is_none() && !a.hidden && !(a.comm.is_some() && crate::dolphin::dump_config(a).any())
+}
+
+/// Maximum number of individual Gecko code warnings expanded into stderr for one replay.
+const MAX_LOGGED_CODE_WARNINGS: usize = 8;
+
+/// Logs detailed Gecko code warnings to stderr (bounded to [`MAX_LOGGED_CODE_WARNINGS`] samples)
+/// and returns the concise on-screen notice text shown at replay start when permissive code
+/// parsing skipped unrecognized codes.
 fn format_replay_code_warning(
     path: &str,
     warnings: &[melee_sim::game::slippi::CodeError],
@@ -1571,19 +1590,29 @@ fn format_replay_code_warning(
     if warnings.is_empty() {
         return None;
     }
-    let details: Vec<String> = warnings.iter().map(ToString::to_string).collect();
+    let sample: Vec<String> = warnings
+        .iter()
+        .take(MAX_LOGGED_CODE_WARNINGS)
+        .map(ToString::to_string)
+        .collect();
+    let suffix = if warnings.len() > MAX_LOGGED_CODE_WARNINGS {
+        format!(", … (+{} more)", warnings.len() - MAX_LOGGED_CODE_WARNINGS)
+    } else {
+        String::new()
+    };
     eprintln!(
-        "warning: replay {path} has {} unrecognized or unsupported Gecko code(s) ({}); playback may differ from the original recording",
+        "warning: replay {path} has {} unrecognized or unsupported Gecko code(s) ({}{}); playback may differ from the original recording",
         warnings.len(),
-        details.join(", "),
+        sample.join(", "),
+        suffix,
     );
     if warnings.len() == 1 {
-        Some(format!("Replay has {} — playback may differ", details[0]))
+        Some(format!("Replay has {} — playback may differ", sample[0]))
     } else {
         Some(format!(
             "Replay has {} unrecognized Gecko codes (e.g. {}) — playback may differ",
             warnings.len(),
-            details[0],
+            sample[0],
         ))
     }
 }
@@ -1619,6 +1648,27 @@ mod tests {
         .expect("multiple warnings");
         assert!(many.contains("2 unrecognized Gecko codes"));
         assert!(many.contains("0x80123456"));
+
+        // Large warning lists stay bounded in formatting without blowing up.
+        let huge: Vec<CodeError> = (0..100u32)
+            .map(|i| CodeError::Unknown {
+                kind: 0xC2,
+                addr: 0x8010_0000 + i * 4,
+            })
+            .collect();
+        let summary = format_replay_code_warning("a.slp", &huge).expect("huge warning");
+        assert!(summary.contains("100 unrecognized Gecko codes"));
+    }
+
+    #[test]
+    fn replay_allows_permissive_only_for_interactive_playback() {
+        let mut a = crate::cli::parse_args_from(Vec::new()).expect("default args");
+        assert!(replay_allows_permissive(&a));
+        a.bench = Some(600);
+        assert!(!replay_allows_permissive(&a));
+        a.bench = None;
+        a.hidden = true;
+        assert!(!replay_allows_permissive(&a));
     }
 
     /// `scale_for` applies explicit supersampling directly without reading global state, treats 0

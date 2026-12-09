@@ -3418,8 +3418,11 @@ mod tests {
             );
         }
 
-        // End-to-end check on `viewer::bar`: at scale 2.0 its physical-pixel rect stays inside
-        // the target and is taller in physical pixels than at scale 1.0.
+        // End-to-end check on `viewer::bar`:
+        // 1. At 2x HiDPI (3840x2160 @ scale 2.0, same 1280x720 logical viewport as 1920x1080 @
+        //    scale 1.0), the bar scales cleanly in physical pixels (> 1.5x).
+        // 2. At a cramped 1920x1080 @ scale 2.0 (640x360 logical), the compact single-row
+        //    fallback keeps the bar inside bounds and below Melee's % HUD.
         if let Some(gpu) = Gpu::for_tests() {
             let out = target(&gpu, w, h);
             let view = out.create_view(&Default::default());
@@ -3473,6 +3476,36 @@ mod tests {
                 1.0,
             )
             .rect;
+
+            let (w2, h2_px) = (w * 2, h * 2);
+            let out_hi = target(&gpu, w2, h2_px);
+            let view_hi = out_hi.create_view(&Default::default());
+            let _ = crate::viewer::bar(
+                &mut painter,
+                &gpu,
+                &bar_text,
+                &mut bar_input,
+                &mut scrub,
+                now,
+                &view_hi,
+                w2,
+                h2_px,
+                2.0,
+            );
+            let r_hi = crate::viewer::bar(
+                &mut painter,
+                &gpu,
+                &bar_text,
+                &mut bar_input,
+                &mut scrub,
+                now,
+                &view_hi,
+                w2,
+                h2_px,
+                2.0,
+            )
+            .rect;
+
             let _ = crate::viewer::bar(
                 &mut painter,
                 &gpu,
@@ -3485,7 +3518,7 @@ mod tests {
                 h,
                 2.0,
             );
-            let r2 = crate::viewer::bar(
+            let r_cramped = crate::viewer::bar(
                 &mut painter,
                 &gpu,
                 &bar_text,
@@ -3498,19 +3531,31 @@ mod tests {
                 2.0,
             )
             .rect;
+
             let h1 = r1.max_y - r1.min_y;
-            let h2 = r2.max_y - r2.min_y;
+            let h_hi = r_hi.max_y - r_hi.min_y;
             assert!(
                 r1.min_x >= 0.0 && r1.max_x <= w as f32 && r1.min_y >= 0.0 && r1.max_y <= h as f32,
                 "scale 1.0 bar out of bounds: {r1:?}"
             );
             assert!(
-                r2.min_x >= 0.0 && r2.max_x <= w as f32 && r2.min_y >= 0.0 && r2.max_y <= h as f32,
-                "scale 2.0 bar out of bounds: {r2:?}"
+                r_hi.min_x >= 0.0
+                    && r_hi.max_x <= w2 as f32
+                    && r_hi.min_y >= 0.0
+                    && r_hi.max_y <= h2_px as f32,
+                "4K scale 2.0 bar out of bounds: {r_hi:?}"
             );
             assert!(
-                h2 > h1 * 1.5,
-                "expected scale 2.0 bar physical height ({h2}) > 1.5x scale 1.0 ({h1})"
+                h_hi > h1 * 1.5,
+                "expected 4K scale 2.0 bar physical height ({h_hi}) > 1.5x 1080p scale 1.0 ({h1})"
+            );
+            let hud_bottom_px = 0.921 * h as f32;
+            assert!(
+                r_cramped.min_x >= 0.0
+                    && r_cramped.max_x <= w as f32
+                    && r_cramped.min_y >= hud_bottom_px - 1.5
+                    && r_cramped.max_y <= h as f32 + 1.5,
+                "cramped scale 2.0 bar must stay inside bounds and below % HUD ({hud_bottom_px:.1}): {r_cramped:?}"
             );
         }
     }

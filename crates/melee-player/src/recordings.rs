@@ -479,7 +479,7 @@ fn read_from(mut f: impl Read + Seek) -> Result<Summary, String> {
 
 /// Active section inside the Match Stats card while a replay is playing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum StatsTab {
+pub(crate) enum StatsTab {
     #[default]
     Overall,
     Kills,
@@ -598,6 +598,7 @@ fn match_rules_label(rules: melee_slippi::stats::MatchRules) -> String {
             ucf,
             frozen_ps,
             player_codes,
+            unrecognized_codes,
             pal,
         } => {
             let mut parts = Vec::new();
@@ -614,14 +615,24 @@ fn match_rules_label(rules: melee_slippi::stats::MatchRules) -> String {
             if player_codes {
                 parts.push(Text::StatsRulesPlayerCodes.get().to_owned());
             }
+            if unrecognized_codes {
+                parts.push(Text::StatsRulesUnrecognizedCodes.get().to_owned());
+            }
             if pal {
                 parts.push(Text::StatsRulesPal.get().to_owned());
             }
             parts.join(" · ")
         }
-        MatchRules::SlippiVersion { version, pal } => {
+        MatchRules::SlippiVersion {
+            version,
+            unrecognized_codes,
+            pal,
+        } => {
             let v = format!("{}.{}.{}", version[0], version[1], version[2]);
             let mut parts = vec![Text::StatsRulesSlippi.with(&[("version", &v)])];
+            if unrecognized_codes {
+                parts.push(Text::StatsRulesUnrecognizedCodes.get().to_owned());
+            }
             if pal {
                 parts.push(Text::StatsRulesPal.get().to_owned());
             }
@@ -2042,7 +2053,7 @@ pub struct Recordings {
     /// How many rows the background read was asked for, while it runs.
     queued: Option<usize>,
     /// Active section (`Overall`, `Kills`, `Openings & Conversions`) in the Match Stats card.
-    stats_tab: StatsTab,
+    pub(crate) stats_tab: StatsTab,
 }
 
 impl Default for Recordings {

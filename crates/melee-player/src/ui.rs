@@ -475,49 +475,53 @@ impl Painter {
         };
         let clear = self.clear;
         let submission = gpu.lost.try_or_lost(|| {
-            for (id, updates) in &deltas.set {
-                for delta in updates {
-                    self.renderer.update_texture(device, queue, *id, delta);
+            let buffers = {
+                let _upload_guard = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueWrite);
+                for (id, updates) in &deltas.set {
+                    for delta in updates {
+                        self.renderer.update_texture(device, queue, *id, delta);
+                    }
                 }
-            }
-            let mut encoder = device.create_command_encoder(&Default::default());
-            let mut buffers =
-                self.renderer
-                    .update_buffers(device, queue, &mut encoder, &jobs, &screen);
-            // The overlay's pass is timed with the frame it's drawn over; the panel's alone and
-            // empty overlay passes aren't (on Metal a drawless pass writes no stage-boundary
-            // timestamps).
-            let time = if clear || jobs.is_empty() {
-                None
-            } else {
-                gpu.timer
-                    .as_ref()
-                    .and_then(|t| t.pass(melee_gpu::gpu_time::Stage::Overlay))
-            };
-            {
-                let mut pass = encoder
-                    .begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("panel"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: if clear {
-                                    wgpu::LoadOp::Clear(wgpu::Color::BLACK)
-                                } else {
-                                    wgpu::LoadOp::Load
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let mut buffers =
+                    self.renderer
+                        .update_buffers(device, queue, &mut encoder, &jobs, &screen);
+                // The overlay's pass is timed with the frame it's drawn over; the panel's alone
+                // and empty overlay passes aren't (on Metal a drawless pass writes no
+                // stage-boundary timestamps).
+                let time = if clear || jobs.is_empty() {
+                    None
+                } else {
+                    gpu.timer
+                        .as_ref()
+                        .and_then(|t| t.pass(melee_gpu::gpu_time::Stage::Overlay))
+                };
+                {
+                    let mut pass = encoder
+                        .begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("panel"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: if clear {
+                                        wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                                    } else {
+                                        wgpu::LoadOp::Load
+                                    },
+                                    store: wgpu::StoreOp::Store,
                                 },
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        timestamp_writes: melee_gpu::gpu_time::writes(&time),
-                        ..Default::default()
-                    })
-                    .forget_lifetime();
-                self.renderer.render(&mut pass, &jobs, &screen);
-            }
-            buffers.push(encoder.finish());
+                            })],
+                            timestamp_writes: melee_gpu::gpu_time::writes(&time),
+                            ..Default::default()
+                        })
+                        .forget_lifetime();
+                    self.renderer.render(&mut pass, &jobs, &screen);
+                }
+                buffers.push(encoder.finish());
+                buffers
+            };
             let _g = melee_gpu::lost::guard(melee_gpu::lost::Op::QueueSubmit);
             queue.submit(buffers)
         });
@@ -824,16 +828,14 @@ impl Window {
         self.painter.defer_deltas(deltas);
     }
 
-    /// Draws the panel in the window over `under` (the last frame shown, else black); what
-    /// was pressed.
-    pub fn redraw(
+    /// Paints a prepared panel frame in the window over `under` (the last frame shown, else black).
+    pub fn paint_prepared(
         &mut self,
         gpu: &Gpu,
         shown: &mut Shown,
-        panel: &mut Panel,
+        out: egui::FullOutput,
         under: Option<&melee_gpu::Frame>,
-    ) -> Option<Action> {
-        let (action, out) = self.prepare(shown, panel);
+    ) {
         let mut pending = Some(out);
         let painter = &mut self.painter;
         match under {
@@ -860,7 +862,6 @@ impl Window {
         if std::mem::take(&mut self.painter.fonts_dirty) {
             shown.window.request_redraw();
         }
-        action
     }
 }
 

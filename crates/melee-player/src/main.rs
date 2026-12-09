@@ -2451,17 +2451,19 @@ impl App {
     fn start_clock(&mut self) {
         self.clock_dirty_during_load = false;
         self.display_refresh();
-        self.jit = jit::Scheduler::new(
-            self.tick_length(),
+        let tick = self.tick_length();
+        reset_clock_state(
+            &mut self.jit,
+            tick,
             self.margin,
-            self.jit.due().max(Instant::now()),
+            &mut self.frame_lead,
+            &mut self.on_screen,
+            &mut self.policy,
+            &mut self.inflight,
+            &mut self.late_inflight,
+            &mut self.pending_displays,
+            Instant::now(),
         );
-        self.frame_lead = jit::Lead::new(self.margin, self.jit.tick() / 2);
-        self.on_screen = jit::OnScreen::default();
-        self.policy = None;
-        self.inflight.clear();
-        self.late_inflight.clear();
-        self.pending_displays.clear();
     }
 
     /// Starts drawing frames as `mode` says, from the next tick.
@@ -2978,6 +2980,13 @@ impl App {
             && let Some(w) = &mut f.window
         {
             let (action, out) = w.prepare(shown, &mut f.panel);
+            if let Some(d) = f.panel.controllers.needs_baseline()
+                && d != melee_input::DeviceId::Keyboard
+                && let Some(inputs) = self.inputs.as_mut()
+            {
+                let held = inputs.active_with_config(&d, &f.panel.settings.controllers);
+                f.panel.controllers.offer(held);
+            }
             if w.take_cancel()
                 && let Some(r) = restoring
             {
@@ -3702,7 +3711,8 @@ impl App {
         self.viewer_pads.reset(&pads);
         self.inputs
             .rumble(host_rumble(self.motors, false, self.is_replay_session()));
-        if was_paused && self.viewer.as_ref().is_none_or(viewer::Viewer::plays) {
+        let viewer_plays = self.viewer.as_ref().map(viewer::Viewer::plays);
+        if should_resume_clock_after_panel(was_paused, viewer_plays) {
             self.live.reset_pacing_gap();
             self.start_clock();
             self.start_pacing(self.pacing_mode());
@@ -4248,7 +4258,17 @@ impl App {
             return;
         };
         let Some(w) = &mut f.window else { return };
-        let action = w.redraw(&self.gpu, shown, &mut f.panel, self.last_image.as_ref());
+        let (action, out) = w.prepare(shown, &mut f.panel);
+        // Seed the held-input baseline right after egui prepares the panel and BEFORE GPU paint /
+        // present so a gamepad press made while GPU work runs is never absorbed as "already held".
+        if let Some(d) = f.panel.controllers.needs_baseline()
+            && d != melee_input::DeviceId::Keyboard
+            && let Some(inputs) = self.inputs.as_mut()
+        {
+            let held = inputs.active_with_config(&d, &f.panel.settings.controllers);
+            f.panel.controllers.offer(held);
+        }
+        w.paint_prepared(&self.gpu, shown, out, self.last_image.as_ref());
         // Drain OS present-feedback completions while paused so they don't pile up.
         shown.discard_displayed();
         if w.take_cancel()
@@ -6917,6 +6937,7 @@ fn run(
 ) -> ExitCode {
     if let Some(path) = &args.settings_shot {
         let gpu = present::Gpu::new();
+        let _watchdog = present::start_watchdog(&gpu, present::saver().clone());
         let save_dir = args
             .saves
             .as_deref()
@@ -6959,6 +6980,12 @@ fn run(
                 cancelable: true,
             }
         });
+        if let Some(op) = std::env::var("MELEE_HANG_GPU_AT").ok().and_then(|v| {
+            let op = v.split_once(':').map_or(v.as_str(), |(op, _)| op);
+            melee_gpu::lost::Op::parse(op)
+        }) {
+            melee_gpu::lost::hang_next(op);
+        }
         let shot = ui::shot(
             &gpu,
             &mut panel,
@@ -7788,6 +7815,36 @@ fn run_on_first_thread(
     }))
 }
 
+/// Whether closing a settings panel should restart the tick clock and clear stale frame queues.
+/// Never restarts an already-paused or finished replay (`viewer_plays == Some(false)`).
+fn should_resume_clock_after_panel(was_paused: bool, viewer_plays: Option<bool>) -> bool {
+    was_paused && viewer_plays.unwrap_or(true)
+}
+
+/// Resets the tick scheduler and clears all pre-pause in-flight / display-feedback queues as the
+/// single implementation behind [`App::start_clock`].
+#[allow(clippy::too_many_arguments)]
+fn reset_clock_state(
+    sched: &mut jit::Scheduler,
+    tick: Duration,
+    margin: Duration,
+    frame_lead: &mut jit::Lead,
+    on_screen: &mut jit::OnScreen,
+    policy: &mut Option<jit::Policy>,
+    inflight: &mut VecDeque<InFlight>,
+    late_inflight: &mut VecDeque<LateInFlight>,
+    pending_displays: &mut jit::PendingDisplays,
+    now: Instant,
+) {
+    *sched = jit::Scheduler::new(tick, margin, sched.due().max(now));
+    *frame_lead = jit::Lead::new(margin, sched.tick() / 2);
+    *on_screen = jit::OnScreen::default();
+    *policy = None;
+    inflight.clear();
+    late_inflight.clear();
+    pending_displays.clear();
+}
+
 #[cfg(test)]
 mod unit_tests {
     use super::*;
@@ -8113,5 +8170,116 @@ mod unit_tests {
             panel_viewer_state(true, false, true, true, false),
             (true, false)
         );
+    }
+
+    /// Exercises the production `panel_should_pause` + `should_resume_clock_after_panel` +
+    /// `reset_clock_state` transition across Esc open/close cycles for both `pause_on_settings =
+    /// true` and `false`, proving that:
+    /// 1. Closing Esc over an already-paused replay never restarts the clock or steps a tick.
+    /// 2. Resuming a paused-by-panel replay rebases `due >= now` AND clears pre-pause `inflight`,
+    ///    `late_inflight`, and `pending_displays` completions so stale GPU feedback cannot steer
+    ///    post-resume pacing.
+    /// 3. With `pause_on_settings = false`, closing Esc leaves the live scheduler and queues intact.
+    #[test]
+    fn esc_open_close_cycle_preserves_paused_replay_tick_and_resets_clock_on_unpause() {
+        let tick = Duration::from_nanos(16_666_667);
+        let margin = Duration::from_millis(2);
+        let t0 = Instant::now();
+        let stale_due = t0 - Duration::from_secs(2);
+        let mut sched = jit::Scheduler::new(tick, margin, stale_due);
+        let mut frame_lead = jit::Lead::new(margin, tick / 2);
+        let mut on_screen = jit::OnScreen::default();
+        let mut policy = Some(jit::Policy::Aligned);
+        let sample_inflight = |id: u64| InFlight {
+            id,
+            start: t0 - Duration::from_millis(30),
+            target: Some(t0 - Duration::from_millis(10)),
+            paced: false,
+            number: id,
+            display_gen: 1,
+            done_at: Some(t0 - Duration::from_millis(20)),
+        };
+        let mut inflight = VecDeque::from([sample_inflight(1)]);
+        let mut late_inflight = VecDeque::from([LateInFlight {
+            frame: sample_inflight(2),
+        }]);
+        on_screen.sent(1, t0 - Duration::from_millis(10), true);
+        let deferred = on_screen
+            .ready_deferred(1, Some(Duration::from_millis(5)))
+            .expect("deferred GPU miss");
+        let mut pending_displays = jit::PendingDisplays::default();
+        pending_displays.push_gpu_miss(deferred, t0);
+
+        // Case 1: Already-paused replay -> Esc opens (`panel_should_pause = true`) and closes:
+        // production `panel_viewer_state` keeps the paused badge shown, `should_resume_clock_after_panel`
+        // returns false, and the scheduler/queues are never restarted.
+        let viewer_plays = false;
+        assert_eq!(
+            panel_viewer_state(true, viewer_plays, true, true, false),
+            (true, false)
+        );
+        let was_paused =
+            panel_should_pause(true, true, false, Some(viewer_plays), true, false, false);
+        assert!(was_paused);
+        let resumed = should_resume_clock_after_panel(was_paused, Some(viewer_plays));
+        assert!(
+            !resumed,
+            "closing Esc over an already-paused replay must not restart the tick clock"
+        );
+        assert_eq!(
+            panel_viewer_state(true, viewer_plays, false, true, false),
+            (true, false)
+        );
+        assert_eq!(sched.due(), stale_due);
+        assert_eq!(inflight.len(), 1);
+        assert_eq!(late_inflight.len(), 1);
+        assert!(!pending_displays.is_empty());
+
+        // Case 2: Playing replay with `pause_on_settings = true` -> Esc pauses playback and close
+        // runs production `reset_clock_state` (backing `App::start_clock`), rebasing `due >= now`
+        // AND clearing pre-pause `inflight`, `late_inflight`, and `pending_displays`.
+        let was_paused = panel_should_pause(true, true, false, Some(true), true, false, false);
+        assert!(was_paused);
+        assert!(should_resume_clock_after_panel(was_paused, Some(true)));
+        let now = Instant::now();
+        reset_clock_state(
+            &mut sched,
+            tick,
+            margin,
+            &mut frame_lead,
+            &mut on_screen,
+            &mut policy,
+            &mut inflight,
+            &mut late_inflight,
+            &mut pending_displays,
+            now,
+        );
+        assert!(
+            sched.due() >= now,
+            "closing Esc after pausing a playing replay must rebase due to >= now"
+        );
+        assert!(policy.is_none());
+        assert!(
+            inflight.is_empty(),
+            "start_clock reset must clear pre-pause inflight completions"
+        );
+        assert!(
+            late_inflight.is_empty(),
+            "start_clock reset must clear pre-pause late_inflight completions"
+        );
+        assert!(
+            pending_displays.is_empty(),
+            "start_clock reset must clear pre-pause pending_displays"
+        );
+
+        // Case 3: Playing replay with `pause_on_settings = false` -> panel never pauses playback
+        // and closing never resets the live scheduler or clears active frame queues.
+        inflight.push_back(sample_inflight(3));
+        let before = sched.due();
+        let was_paused = panel_should_pause(true, false, false, Some(true), true, false, false);
+        assert!(!was_paused);
+        assert!(!should_resume_clock_after_panel(was_paused, Some(true)));
+        assert_eq!(sched.due(), before);
+        assert_eq!(inflight.len(), 1);
     }
 }

@@ -497,8 +497,8 @@ impl Watch {
     /// Runs `f` while suppressing the panic hook if the device is lost (or becomes lost within
     /// `GRACE`, matching [`Watch::new`]'s uncaptured-error handler). Returns `Some(v)` on success,
     /// `None` when `self.lost()` is already true or `f` panicked due to device loss (such as
-    /// `egui-wgpu`'s `write_buffer_with` staging-buffer `.expect`), and re-unwinds any panic
-    /// unrelated to device loss.
+    /// `egui-wgpu`'s `write_buffer_with` staging-buffer `.expect`), and flushes any stashed panic
+    /// details before re-unwinding a panic unrelated to device loss.
     pub fn try_or_lost<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
         if self.lost() {
             return None;
@@ -507,12 +507,17 @@ impl Watch {
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
         QUIET.with(|q| q.set(before));
         match r {
-            Ok(v) => Some(v),
+            Ok(v) => {
+                clear_quiet_panic();
+                Some(v)
+            }
             Err(payload) => {
                 if self.inner.lost_within(GRACE) {
+                    clear_quiet_panic();
                     self.inner.ignored.fetch_add(1, Ordering::Relaxed);
                     None
                 } else {
+                    flush_quiet_panic();
                     std::panic::resume_unwind(payload);
                 }
             }
@@ -520,8 +525,31 @@ impl Watch {
     }
 }
 
+type QuietPanicFn = fn();
+
+static RETHROW_HOOK: Mutex<(Option<QuietPanicFn>, Option<QuietPanicFn>)> = Mutex::new((None, None));
+
+/// Registers callbacks invoked by [`Watch::try_or_lost`] to flush a suppressed panic before
+/// re-unwinding (on non-device-loss panics) or discard it (on device loss / success).
+pub fn set_quiet_panic_hooks(flush: QuietPanicFn, clear: QuietPanicFn) {
+    let mut g = RETHROW_HOOK.lock().unwrap_or_else(|p| p.into_inner());
+    *g = (Some(flush), Some(clear));
+}
+
+fn flush_quiet_panic() {
+    if let Some(f) = RETHROW_HOOK.lock().unwrap_or_else(|p| p.into_inner()).0 {
+        f();
+    }
+}
+
+fn clear_quiet_panic() {
+    if let Some(f) = RETHROW_HOOK.lock().unwrap_or_else(|p| p.into_inner()).1 {
+        f();
+    }
+}
+
 thread_local! {
-    /// A [`poll`] runs on this thread.
+    /// A [`poll`] or [`Watch::try_or_lost`] runs on this thread.
     static QUIET: Cell<bool> = const { Cell::new(false) };
 }
 

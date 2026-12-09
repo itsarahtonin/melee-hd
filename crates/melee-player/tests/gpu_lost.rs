@@ -206,6 +206,41 @@ fn a_wedged_main_thread_acquire_flushes_recording_and_exits() {
 }
 
 #[test]
+fn a_wedged_queue_write_flushes_recording_and_exits() {
+    assert_power_on_hang_saves_and_exits("gpu-hang-write", "write", "queue write", None);
+}
+
+/// Targets `ui::Painter::paint`'s `Op::QueueWrite` upload guard directly via `--settings-shot`
+/// (which renders only the egui panel with no game renderer / no `submit.rs` work).
+#[test]
+fn a_wedged_overlay_upload_triggers_watchdog_without_game_renderer() {
+    let settings = fresh_settings("gpu-hang-overlay-upload");
+    let shot = settings.join("shot.png");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_melee-hd"));
+    cmd.args(["--settings-shot", &shot.display().to_string(), "--mute"])
+        .env("MELEE_HANG_GPU_AT", "write:0")
+        .env("MELEE_GPU_HANG_TIMEOUT_MS", "1000")
+        .env("MELEE_HD_SETTINGS", &settings);
+    let (status, said, _) = run_player(cmd, LIMIT);
+    let Some(status) = status else {
+        panic!("watchdog did not exit on hung overlay QueueWrite within {LIMIT:?}\n{said}");
+    };
+    assert!(
+        said.contains("the GPU hung on purpose in queue write"),
+        "synthetic hang did not fire in overlay queue write\n{said}"
+    );
+    assert!(
+        said.contains("stopped responding in queue write"),
+        "watchdog did not log overlay queue write hang\n{said}"
+    );
+    assert!(
+        said.contains("The graphics device was lost, so melee-hd has to close."),
+        "watchdog did not report Text::GpuLost\n{said}"
+    );
+    assert_eq!(status.code(), Some(1), "expected exit code 1\n{said}");
+}
+
+#[test]
 fn a_wedged_gpu_done_thread_exits_cleanly() {
     if !can_run_windowed() {
         return;

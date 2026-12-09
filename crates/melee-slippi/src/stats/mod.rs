@@ -86,11 +86,16 @@ pub enum MatchRules {
         ucf: Option<&'static str>,
         frozen_ps: bool,
         player_codes: bool,
+        /// True when unrecognized/modified Gecko codes were skipped via permissive fallback so the
+        /// UI clearly distinguishes this replay from a strictly recognized unmodified Slippi match.
+        unrecognized_codes: bool,
         pal: bool,
     },
     /// Replay header Slippi version when its Gecko list didn't map to a recognized ruleset.
     SlippiVersion {
         version: [u8; 4],
+        /// True when unrecognized/modified Gecko codes were skipped during permissive parsing.
+        unrecognized_codes: bool,
         pal: bool,
     },
 }
@@ -610,9 +615,19 @@ fn header_u16(header: &[u32], offset: usize) -> u16 {
 fn summarize_rules(replay: &Replay) -> MatchRules {
     let pal = replay.is_pal != 0;
     let applied = parse_codes(&playback_codes(&replay.gecko_codes));
-    match Rules::from_codes(&applied) {
-        Ok(rules) if rules == Rules::VANILLA => MatchRules::Vanilla,
-        Ok(rules) => {
+    let (rules, unrecognized_codes) = match Rules::from_codes(&applied) {
+        Ok(rules) if rules == Rules::VANILLA => return MatchRules::Vanilla,
+        Ok(rules) => (Some(rules), false),
+        Err(_) => {
+            let (permissive, warnings) = Rules::from_codes_permissive(&applied);
+            (
+                (permissive != Rules::VANILLA).then_some(permissive),
+                !warnings.is_empty(),
+            )
+        }
+    };
+    match rules {
+        Some(rules) => {
             let slippi_version = rules.is_slippi().then_some(match rules.code_set() {
                 CodeSet::V3_20 => "3.20",
                 CodeSet::V3_19 => "3.19",
@@ -629,11 +644,13 @@ fn summarize_rules(replay: &Replay) -> MatchRules {
                 ucf,
                 frozen_ps: rules.stadium_frozen(),
                 player_codes: rules.has_player_codes(),
+                unrecognized_codes,
                 pal,
             }
         }
-        Err(_) => MatchRules::SlippiVersion {
+        None => MatchRules::SlippiVersion {
             version: replay.version,
+            unrecognized_codes,
             pal,
         },
     }
@@ -1908,6 +1925,64 @@ mod tests {
         assert_eq!(
             stats_zero.stock_losses[0].kill_move_id, None,
             "unknown move ID (0) on newer hit must clear stale Knee"
+        );
+    }
+
+    #[test]
+    fn summarize_rules_flags_unrecognized_codes_alongside_permissive_ruleset() {
+        let slippi_codes = melee_sim::game::record::Setup::slippi().codes;
+        let mut replay = Replay {
+            version: [3, 19, 0, 0],
+            gecko_codes: slippi_codes.clone(),
+            ..Default::default()
+        };
+
+        let clean = summarize_rules(&replay);
+        assert!(
+            matches!(
+                clean,
+                MatchRules::Recognized {
+                    slippi_version: Some("3.19"),
+                    unrecognized_codes: false,
+                    ..
+                }
+            ),
+            "expected strictly recognized ruleset without custom-codes flag, got {clean:?}"
+        );
+
+        // Prepend an unrecognized Gecko write (0x80123456 <- 0x60000000) so strict parsing fails
+        // and permissive parsing keeps the recognized Slippi rules while flagging custom codes.
+        let mut with_custom = vec![0x04, 0x12, 0x34, 0x56, 0x60, 0x00, 0x00, 0x00];
+        with_custom.extend_from_slice(&slippi_codes);
+        replay.gecko_codes = with_custom;
+
+        let permissive = summarize_rules(&replay);
+        assert!(
+            matches!(
+                permissive,
+                MatchRules::Recognized {
+                    slippi_version: Some("3.19"),
+                    unrecognized_codes: true,
+                    ..
+                }
+            ),
+            "expected permissive ruleset with unrecognized_codes=true, got {permissive:?}"
+        );
+
+        // Replay containing ONLY an unrecognized code (surviving rules == VANILLA) must also
+        // preserve `unrecognized_codes: true` on the SlippiVersion fallback variant.
+        let custom_only = Replay {
+            version: [3, 19, 0, 0],
+            gecko_codes: vec![0x04, 0x12, 0x34, 0x56, 0x60, 0x00, 0x00, 0x00],
+            ..Default::default()
+        };
+        assert_eq!(
+            summarize_rules(&custom_only),
+            MatchRules::SlippiVersion {
+                version: [3, 19, 0, 0],
+                unrecognized_codes: true,
+                pal: false,
+            }
         );
     }
 }

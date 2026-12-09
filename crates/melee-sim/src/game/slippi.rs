@@ -540,7 +540,7 @@ pub fn parse_codes(raw: &[u8]) -> Vec<Code> {
 
 /// What [`Rules::from_codes`] can't play, or a replay's start that needs a build melee-hd
 /// doesn't play (`vs_match::Settings::from_replay`).
-#[derive(melee_derive::CloneFrom, Debug, PartialEq, Eq, melee_derive::StateEq)]
+#[derive(melee_derive::CloneFrom, Debug, PartialEq, Eq, Hash, melee_derive::StateEq)]
 pub enum CodeError {
     /// A code no rule covers.
     Unknown { kind: u8, addr: u32 },
@@ -697,17 +697,31 @@ impl Rules {
     /// codes, and returns any non-fatal warnings so the player can warn the user instead of
     /// refusing playback.
     pub fn from_codes_permissive(codes: &[Code]) -> (Rules, Vec<CodeError>) {
+        let (rules, _, warnings) = Self::from_codes_permissive_with_ucf(codes);
+        (rules, warnings)
+    }
+
+    /// Permissive code classification that also returns the structurally validated, accepted
+    /// `UCF_PAD_BUFFER` entry (if any) so callers never parse pad data from a rejected code.
+    pub(crate) fn from_codes_permissive_with_ucf(
+        codes: &[Code],
+    ) -> (Rules, Option<super::ucf::Pads>, Vec<CodeError>) {
         if let Ok(rules) = Rules::from_codes(codes) {
-            return (rules, Vec::new());
+            let ucf = (rules.ucf() != Ucf::Off)
+                .then(|| super::ucf::Pads::from_codes(codes))
+                .flatten();
+            return (rules, ucf, Vec::new());
         }
         let mut seen = [false; KNOWN.len()];
         let mut seen_words: [Option<&[u32]>; KNOWN.len()] = [None; KNOWN.len()];
         let mut sets = ALL;
         let mut stadium_frozen = false;
+        let mut accepted_ucf_buf: Option<&Code> = None;
         let mut player = super::player_codes::Collect::new();
         let mut warnings = Vec::new();
-        let push_warn = |warnings: &mut Vec<CodeError>, w: CodeError| {
-            if !warnings.contains(&w) {
+        let mut seen_warn = std::collections::HashSet::new();
+        let mut push_warn = |w: CodeError| {
+            if seen_warn.insert(w.clone()) {
                 warnings.push(w);
             }
         };
@@ -724,33 +738,41 @@ impl Rules {
                         addr: c.addr,
                     }
                 };
-                push_warn(&mut warnings, w);
+                push_warn(w);
                 continue;
             }
             let Some((idx, k)) = KNOWN.iter().enumerate().find(|(_, k)| matches(k, c)) else {
-                push_warn(&mut warnings, CodeError::Changed { addr: c.addr });
+                push_warn(CodeError::Changed { addr: c.addr });
                 continue;
             };
-            if c.addr == STADIUM_FROZEN_CHECK {
+            let next_frozen = if c.addr == STADIUM_FROZEN_CHECK {
                 match c.words.get(2).copied() {
-                    Some(0x0000_0000) => stadium_frozen = false,
-                    Some(0x0100_0000) => stadium_frozen = true,
+                    Some(0x0000_0000) => Some(false),
+                    Some(0x0100_0000) => Some(true),
                     _ => {
-                        push_warn(&mut warnings, CodeError::Changed { addr: c.addr });
+                        push_warn(CodeError::Changed { addr: c.addr });
                         continue;
                     }
                 }
-            }
+            } else {
+                None
+            };
             let body = code_body(c);
             if let Some(prev) = seen_words[idx] {
                 if prev != body {
-                    push_warn(&mut warnings, CodeError::Changed { addr: c.addr });
+                    push_warn(CodeError::Changed { addr: c.addr });
                 }
                 continue;
             }
             if sets & k.sets == 0 {
-                push_warn(&mut warnings, CodeError::Mixed);
+                push_warn(CodeError::Mixed);
                 continue;
+            }
+            if let Some(f) = next_frozen {
+                stadium_frozen = f;
+            }
+            if c.addr == UCF_PAD_BUFFER {
+                accepted_ucf_buf = Some(c);
             }
             sets &= k.sets;
             seen[idx] = true;
@@ -758,7 +780,7 @@ impl Rules {
         }
         let (player, player_warnings) = player.finish_permissive();
         for w in player_warnings {
-            push_warn(&mut warnings, w);
+            push_warn(w);
         }
         // Only playback's own init codes were recognized (e.g. a Vanilla replay plus an unknown
         // cosmetic/bot code): keep Vanilla rules without a spurious partial-determinism warning.
@@ -768,23 +790,33 @@ impl Rules {
             .filter(|&(_, &s)| s)
             .all(|(idx, _)| PLAYBACK_INIT.contains(&KNOWN[idx].addr))
         {
-            return (Rules::default().with_player(player), warnings);
+            return (Rules::default().with_player(player), None, warnings);
         }
         let candidates: Vec<CodeSet> = CodeSet::ALL
             .into_iter()
             .filter(|s| sets & s.bit() != 0)
             .collect();
-        for &set in &candidates {
-            if let Ok(rules) = Rules::from_rules(&seen, set, stadium_frozen) {
-                return (rules.with_player(player), warnings);
+        let rules = if let Some(rules) = candidates
+            .iter()
+            .find_map(|&set| Rules::from_rules(&seen, set, stadium_frozen).ok())
+        {
+            rules.with_player(player)
+        } else {
+            let set = candidates.first().copied().unwrap_or(CodeSet::V3_19);
+            let (rules, rule_warnings) = Rules::from_rules_permissive(&seen, set, stadium_frozen);
+            for w in rule_warnings {
+                push_warn(w);
             }
-        }
-        let set = candidates.first().copied().unwrap_or(CodeSet::V3_19);
-        let (rules, rule_warnings) = Rules::from_rules_permissive(&seen, set, stadium_frozen);
-        for w in rule_warnings {
-            push_warn(&mut warnings, w);
-        }
-        (rules.with_player(player), warnings)
+            rules.with_player(player)
+        };
+        let ucf = if rules.ucf() != Ucf::Off {
+            accepted_ucf_buf
+                .and_then(|c| c.words.get(1..13))
+                .map(super::ucf::Pads::from_code_words)
+        } else {
+            None
+        };
+        (rules, ucf, warnings)
     }
 
     /// The rules `seen` (keyed by index into `KNOWN`) make in version `set`, each rule needing
@@ -1005,10 +1037,17 @@ impl super::ucf::Pads {
         Some(super::ucf::Pads::from_code_words(&words))
     }
 
-    /// The pad buffer's data as a code list holds it, if the list has UCF.
+    /// The pad buffer's data as a code list holds it, if the list has a structurally valid UCF
+    /// pad buffer code.
     pub fn from_codes(codes: &[Code]) -> Option<super::ucf::Pads> {
-        let buffer = codes.iter().find(|c| c.addr == UCF_PAD_BUFFER)?;
-        Some(super::ucf::Pads::from_code_words(&buffer.words[1..13]))
+        let buffer = codes.iter().find(|c| {
+            c.addr == UCF_PAD_BUFFER
+                && KNOWN
+                    .iter()
+                    .any(|k| k.addr == UCF_PAD_BUFFER && matches(k, c))
+        })?;
+        let words = buffer.words.get(1..13)?;
+        Some(super::ucf::Pads::from_code_words(words))
     }
 }
 
@@ -1441,5 +1480,67 @@ mod tests {
                 addr: 0x8012_3456,
             }]
         );
+    }
+
+    #[test]
+    fn permissive_validation_rejects_short_ucf_and_conflicting_stadium_codes() {
+        // Short/malformed UCF pad buffer must never panic and must not seed UCF pad state.
+        let malformed_ucf = Code {
+            kind: 0xC2,
+            addr: UCF_PAD_BUFFER,
+            first: 1,
+            words: vec![0x6000_0000, 0x0000_0000],
+        };
+        assert!(
+            super::super::ucf::Pads::from_codes(std::slice::from_ref(&malformed_ucf)).is_none()
+        );
+        let (rules, ucf, warnings) = Rules::from_codes_permissive_with_ucf(&[malformed_ucf]);
+        assert_eq!(rules.ucf(), Ucf::Off);
+        assert!(ucf.is_none());
+        assert_eq!(
+            warnings,
+            vec![CodeError::Changed {
+                addr: UCF_PAD_BUFFER
+            }]
+        );
+
+        // Conflicting second Stadium frozen check must be skipped without overwriting the first.
+        let ruleset_bytes: Vec<u8> = include_str!("slippi-ruleset-3.19.1.txt")
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let mut parts = line.split_whitespace();
+                let a = u32::from_str_radix(parts.next()?, 16).ok()?;
+                let b = u32::from_str_radix(parts.next()?, 16).ok()?;
+                Some([a, b])
+            })
+            .flatten()
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        let mut codes: Vec<Code> = parse_codes(&ruleset_bytes)
+            .into_iter()
+            .filter(|c| KNOWN.iter().any(|k| k.addr == c.addr && k.kind == c.kind))
+            .collect();
+        let mut flipped = codes
+            .iter()
+            .find(|c| c.addr == STADIUM_FROZEN_CHECK)
+            .expect("3.19.1 stadium check")
+            .clone();
+        let initial_frozen = flipped.words[2] == 0x0100_0000;
+        flipped.words[2] = if initial_frozen {
+            0x0000_0000
+        } else {
+            0x0100_0000
+        };
+        codes.push(flipped);
+        let (rules, warnings) = Rules::from_codes_permissive(&codes);
+        assert_eq!(
+            rules.stadium_frozen(),
+            initial_frozen,
+            "skipped conflicting Stadium code must not overwrite stadium_frozen"
+        );
+        assert!(warnings.contains(&CodeError::Changed {
+            addr: STADIUM_FROZEN_CHECK
+        }));
     }
 }

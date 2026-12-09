@@ -315,7 +315,7 @@ impl Settings {
         let mut s = Settings::from_game_info(&info, r.seed);
         retail_kinds(&s.start)?;
         s.game_mode = GameMode::DebugVs.id();
-        let (rules, mut warnings) = Rules::from_codes_permissive(&codes);
+        let (rules, ucf, mut warnings) = Rules::from_codes_permissive_with_ucf(&codes);
         s.rules = rules;
         if s.rules.marth_trail()
             && s.start
@@ -331,7 +331,7 @@ impl Settings {
                 warnings.push(w);
             }
         }
-        let ucf = ucf::Pads::from_codes(&codes).unwrap_or_default();
+        let ucf = ucf.unwrap_or_default();
         if ucf.0.iter().any(|p| p.index > 3) {
             let w = CodeError::Changed {
                 addr: slippi::UCF_PAD_BUFFER,

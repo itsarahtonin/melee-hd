@@ -362,6 +362,10 @@ impl Capture {
         }
     }
 
+    fn expired(&self) -> bool {
+        self.since.elapsed() >= WAIT
+    }
+
     fn remaining_secs(&self) -> u32 {
         WAIT.saturating_sub(self.since.elapsed())
             .as_secs_f32()
@@ -374,6 +378,15 @@ impl Controllers {
     /// The device currently awaiting a rebind press, if any.
     pub fn capturing(&self) -> Option<&DeviceId> {
         self.capture.as_ref().map(|c| &c.device)
+    }
+
+    /// Returns the device currently capturing if it has not yet recorded its initial held-input
+    /// baseline, so the caller can snapshot held inputs immediately on the click frame.
+    pub fn needs_baseline(&self) -> Option<DeviceId> {
+        self.capture
+            .as_ref()
+            .filter(|c| c.held.is_none())
+            .map(|c| c.device.clone())
     }
 
     /// Whether live GameCube stick diagnostics are currently visible on an expanded port, so
@@ -398,15 +411,20 @@ impl Controllers {
     /// the target clicked. What was already held when capture started binds nothing.
     pub fn offer(&mut self, held: Vec<Source>) {
         let Some(c) = &mut self.capture else { return };
+        if c.pressed.is_some() {
+            return;
+        }
+        if c.expired() {
+            self.capture = None;
+            return;
+        }
         if let Some(before) = &c.held {
             let new: Vec<Source> = held
                 .iter()
                 .filter(|s| !before.contains(s))
                 .cloned()
                 .collect();
-            if c.pressed.is_none()
-                && let CaptureTarget::Standard(target) = c.target
-            {
+            if let CaptureTarget::Standard(target) = c.target {
                 c.pressed = bindings::pick(target, &new);
             }
         }
@@ -417,9 +435,13 @@ impl Controllers {
     /// keyboard is being rebound. True when it was taken.
     pub fn key(&mut self, name: &str) -> bool {
         match &mut self.capture {
+            Some(c) if c.pressed.is_some() => false,
+            Some(c) if c.expired() => {
+                self.capture = None;
+                false
+            }
             Some(c) if c.device == DeviceId::Keyboard => {
-                c.pressed
-                    .get_or_insert_with(|| Source::Key(name.to_owned()));
+                c.pressed = Some(Source::Key(name.to_owned()));
                 true
             }
             _ => false,
@@ -520,7 +542,7 @@ impl Controllers {
                 }
             }
             self.capture = None;
-        } else if c.since.elapsed() >= WAIT {
+        } else if c.expired() {
             self.capture = None;
         }
     }
@@ -832,8 +854,9 @@ impl Controllers {
             });
 
         // Also allow clicking the card's outer padding around the header (or anywhere on a
-        // collapsed card outside the device dropdown) to expand/collapse.
-        if !toggled && has_assigned && !ui.ctx().any_popup_open() {
+        // collapsed card outside the device dropdown) to expand/collapse, honoring clip rects,
+        // disabled state, and foreground layer occlusion.
+        if !toggled && has_assigned && ui.is_enabled() && !ui.ctx().any_popup_open() {
             let header_band = if is_open {
                 egui::Rect::from_min_max(
                     frame_resp.response.rect.min,
@@ -845,13 +868,15 @@ impl Controllers {
             } else {
                 frame_resp.response.rect
             };
-            let clicked_padding = ui.input(|inp| {
-                inp.pointer.primary_clicked()
-                    && inp
-                        .pointer
-                        .interact_pos()
-                        .is_some_and(|pos| header_band.contains(pos) && !combo_rect.contains(pos))
-            });
+            let visible_band = header_band.intersect(ui.clip_rect());
+            let clicked_padding = visible_band.is_positive()
+                && ui.rect_contains_pointer(visible_band)
+                && ui.input(|inp| {
+                    inp.pointer.primary_clicked()
+                        && inp.pointer.interact_pos().is_some_and(|pos| {
+                            visible_band.contains(pos) && !combo_rect.contains(pos)
+                        })
+                });
             if clicked_padding {
                 toggled = true;
             }
@@ -1317,8 +1342,9 @@ impl Controllers {
             });
 
         // Allow clicking anywhere on the Bindings header bar (outside Reset to default) to
-        // expand/collapse the interactive binding table.
-        if !toggled && !ui.ctx().any_popup_open() {
+        // expand/collapse the interactive binding table, honoring clip rects, disabled state, and
+        // foreground layer occlusion.
+        if !toggled && ui.is_enabled() && !ui.ctx().any_popup_open() {
             let header_band = if open {
                 egui::Rect::from_min_max(
                     frame_resp.response.rect.min,
@@ -1330,13 +1356,15 @@ impl Controllers {
             } else {
                 frame_resp.response.rect
             };
-            let clicked_bar = ui.input(|inp| {
-                inp.pointer.primary_clicked()
-                    && inp
-                        .pointer
-                        .interact_pos()
-                        .is_some_and(|pos| header_band.contains(pos) && !reset_rect.contains(pos))
-            });
+            let visible_band = header_band.intersect(ui.clip_rect());
+            let clicked_bar = visible_band.is_positive()
+                && ui.rect_contains_pointer(visible_band)
+                && ui.input(|inp| {
+                    inp.pointer.primary_clicked()
+                        && inp.pointer.interact_pos().is_some_and(|pos| {
+                            visible_band.contains(pos) && !reset_rect.contains(pos)
+                        })
+                });
             if clicked_bar {
                 toggled = true;
             }
@@ -2080,5 +2108,193 @@ mod tests {
                 "right-column keycaps must share an exact x edge: {right_xs:?}"
             );
         }
+    }
+
+    /// Rebind inputs arriving after the 3-second deadline are rejected instead of binding.
+    #[test]
+    fn rebind_rejects_input_after_three_second_deadline() {
+        let mut config = Config::default();
+        let mut c = Controllers {
+            devices: vec![keyboard()],
+            ..Controllers::default()
+        };
+        let mut cap = Capture::new(DeviceId::Keyboard, CaptureTarget::Standard(Target::A));
+        cap.since = Instant::now() - WAIT - Duration::from_millis(10);
+        c.capture = Some(cap);
+
+        assert!(!c.key("KeyQ"), "expired capture must not take a key press");
+        assert!(c.capturing().is_none());
+        c.take(&mut config);
+        assert!(config.bindings.is_empty());
+
+        // Same check for gamepad offer after deadline.
+        let pad = DeviceInfo {
+            id: DeviceId::Gamepad {
+                uuid: [1; 16],
+                nth: 0,
+            },
+            name: "Pad".into(),
+            connected: true,
+            port: Some(0),
+        };
+        c.devices = vec![pad.clone()];
+        let mut cap = Capture::new(pad.id.clone(), CaptureTarget::Standard(Target::A));
+        cap.held = Some(Vec::new());
+        cap.since = Instant::now() - WAIT - Duration::from_millis(10);
+        c.capture = Some(cap);
+        c.offer(vec![Source::Button(melee_input::gilrs::Button::East)]);
+        assert!(c.capturing().is_none());
+        c.take(&mut config);
+        assert!(config.bindings.is_empty());
+
+        // Conversely, a press accepted BEFORE the deadline must still commit even if `offer()` /
+        // `key()` and `take()` run after `WAIT` elapsed.
+        c.devices = vec![keyboard()];
+        c.capture = Some(Capture::new(
+            DeviceId::Keyboard,
+            CaptureTarget::Standard(Target::A),
+        ));
+        assert!(c.key("KeyP"));
+        c.capture.as_mut().unwrap().since = Instant::now() - WAIT - Duration::from_millis(10);
+        // Post-deadline `key()` and `offer()` must not drop the already-accepted press.
+        assert!(!c.key("KeyX"));
+        c.offer(Vec::new());
+        c.take(&mut config);
+        assert!(c.capturing().is_none());
+        assert_eq!(
+            config.bindings(&DeviceId::Keyboard).get(Target::A),
+            Some(&Source::Key("KeyP".into()))
+        );
+
+        // Same for a gamepad press accepted before the deadline followed by a post-deadline poll.
+        c.devices = vec![pad.clone()];
+        let mut cap = Capture::new(pad.id.clone(), CaptureTarget::Standard(Target::A));
+        cap.held = Some(Vec::new());
+        c.capture = Some(cap);
+        c.offer(vec![Source::Button(melee_input::gilrs::Button::West)]);
+        c.capture.as_mut().unwrap().since = Instant::now() - WAIT - Duration::from_millis(10);
+        c.offer(Vec::new());
+        c.take(&mut config);
+        assert!(c.capturing().is_none());
+        assert_eq!(
+            config.bindings(&pad.id).get(Target::A),
+            Some(&Source::Button(melee_input::gilrs::Button::West))
+        );
+
+        // Seeding the held baseline immediately on activation lets the very first new gamepad
+        // press bind without waiting a full extra poll cycle.
+        c.devices = vec![pad.clone()];
+        c.capture = Some(Capture::new(
+            pad.id.clone(),
+            CaptureTarget::Standard(Target::B),
+        ));
+        assert_eq!(c.needs_baseline(), Some(pad.id.clone()));
+        c.offer(Vec::new());
+        assert_eq!(c.needs_baseline(), None);
+        c.offer(vec![Source::Button(melee_input::gilrs::Button::North)]);
+        c.take(&mut config);
+        assert_eq!(
+            config.bindings(&pad.id).get(Target::B),
+            Some(&Source::Button(melee_input::gilrs::Button::North))
+        );
+    }
+
+    /// A disabled or clipped Controllers port card header must ignore clicks so a docked footer
+    /// or modal dialog never toggles a hidden card behind it.
+    #[test]
+    fn disabled_or_clipped_port_header_ignores_clicks() {
+        let mut c = Controllers {
+            devices: vec![keyboard()],
+            initialized_expand: true,
+            ..Controllers::default()
+        };
+        let mut config = Config::default();
+        let mut phob = PhobPanel::default();
+        let ctx = crate::ui::context();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(540.0, 600.0));
+
+        let click_at = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        // Measure Port 1 header y-center when enabled.
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    c.show(ui, &mut config, &mut phob);
+                });
+            },
+        );
+        let p1_rect = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == "P1" => {
+                    Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            })
+            .expect("P1 label painted");
+        let header_mid = egui::pos2(200.0, p1_rect.center().y);
+
+        // Disabled UI must ignore the click on the header padding.
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: click_at(header_mid),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.add_enabled_ui(false, |ui| {
+                        c.show(ui, &mut config, &mut phob);
+                    });
+                });
+            },
+        );
+        assert_eq!(
+            c.expanded_port, None,
+            "disabled port header must not expand on click"
+        );
+
+        // Clipped UI (clip rect ends above the header) must ignore the click too.
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: click_at(header_mid),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.set_clip_rect(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(540.0, (p1_rect.top() - 4.0).max(1.0)),
+                    ));
+                    c.show(ui, &mut config, &mut phob);
+                });
+            },
+        );
+        assert_eq!(
+            c.expanded_port, None,
+            "clipped port header must not expand on click"
+        );
     }
 }

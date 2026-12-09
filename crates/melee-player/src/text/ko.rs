@@ -515,6 +515,7 @@ pub static TEXTS: &[(Text, &str)] = table! {
     StatsRulesUcf = "UCF {ucf}";
     StatsRulesFrozenPs = "고정 PS";
     StatsRulesPlayerCodes = "+플레이어 코드";
+    StatsRulesUnrecognizedCodes = "코드 건너뜀";
     StatsRulesPal = "PAL";
     StatsCpuLevel = "CPU {level}";
     ViewerShortcutController = "컨트롤러";

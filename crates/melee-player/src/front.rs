@@ -4756,6 +4756,7 @@ mod tests {
                         ucf: Some("0.84"),
                         frozen_ps: false,
                         player_codes: false,
+                        unrecognized_codes: false,
                         pal: false,
                     },
                     first_frame: -123,
@@ -4764,8 +4765,39 @@ mod tests {
                     end_method: EndMethod::Game,
                     lras_initiator: None,
                     game_complete: true,
-                    players,
-                    stocks: Vec::new(),
+                    players: players.clone(),
+                    stocks: vec![
+                        melee_slippi::stats::Stock {
+                            victim_port: 0,
+                            killer_port: Some(1),
+                            start_frame: -123,
+                            end_frame: Some(1800),
+                            start_percent: 0.0,
+                            end_percent: Some(124.5),
+                            current_percent: 124.5,
+                            count: 4,
+                            stocks_left: 3,
+                            death_animation: Some(3),
+                            kill_direction: Some(melee_slippi::stats::KillDirection::Up),
+                            kill_move_id: Some(15),
+                            self_destruct: false,
+                        },
+                        melee_slippi::stats::Stock {
+                            victim_port: 2,
+                            killer_port: Some(3),
+                            start_frame: -123,
+                            end_frame: Some(3600),
+                            start_percent: 0.0,
+                            end_percent: Some(98.0),
+                            current_percent: 98.0,
+                            count: 4,
+                            stocks_left: 3,
+                            death_animation: Some(1),
+                            kill_direction: Some(melee_slippi::stats::KillDirection::Left),
+                            kill_move_id: Some(14),
+                            self_destruct: false,
+                        },
+                    ],
                     stock_losses: Vec::new(),
                     conversions: Vec::new(),
                     combos: Vec::new(),
@@ -4777,70 +4809,80 @@ mod tests {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical)),
                 ..Default::default()
             };
-            let mut out = egui::FullOutput::default();
-            for _ in 0..3 {
-                out = ctx.run_ui(input.clone(), |ui| {
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        let _ = panel.show(ui);
-                    });
-                });
-            }
             let col_w = panel.column_width().min(logical.x);
-            let (scroll_rect, _) = panel.last_layout.expect("layout recorded");
-            assert!(
-                scroll_rect.max.x <= col_w + 1.0,
-                "4p Replays scroll_rect max.x {:.1} exceeded panel column {:.1}",
-                scroll_rect.max.x,
-                col_w
-            );
-            // Check that every painted shape (clipped to its clip_rect) stays inside the panel
-            // column rather than bleeding past the dark backdrop onto the game viewport.
-            let max_visible_x = out
-                .shapes
-                .iter()
-                .filter_map(|cs| {
-                    let b = cs.shape.visual_bounding_rect();
-                    if !b.is_positive() {
-                        return None;
-                    }
-                    // Ignore the full-screen CentralPanel fill background rect.
-                    if (b.width() - logical.x).abs() < 2.0 && (b.height() - logical.y).abs() < 2.0 {
-                        return None;
-                    }
-                    let visible = b.intersect(cs.clip_rect);
-                    visible.is_positive().then_some(visible.max.x)
-                })
-                .fold(0.0f32, f32::max);
-            assert!(
-                max_visible_x <= col_w + 1.0,
-                "Replays painted element max_x {:.1} spilled past left panel column {:.1}",
-                max_visible_x,
-                col_w
-            );
-            // Striped stats rows should fill the stats card width cleanly without leaving a wide
-            // dead gap on the right side (in both 2P and 4P).
-            let widest_stripe = out
-                .shapes
-                .iter()
-                .filter_map(|cs| match &cs.shape {
-                    egui::epaint::Shape::Rect(r)
-                        if r.rect.height() >= 14.0
-                            && r.rect.height() <= 40.0
-                            && r.fill != egui::Color32::TRANSPARENT
-                            && r.stroke == egui::Stroke::NONE =>
-                    {
-                        Some(r.rect.width())
-                    }
-                    _ => None,
-                })
-                .fold(0.0f32, f32::max);
-            let expected_inner = (panel.tab_width() - 14.0 - 22.0) - 8.0;
-            assert!(
-                widest_stripe >= expected_inner,
-                "stats grid stripes ({:.1} pt) left dead space inside card (expected >= {:.1} pt)",
-                widest_stripe,
-                expected_inner
-            );
+            for stats_tab in [
+                crate::recordings::StatsTab::Overall,
+                crate::recordings::StatsTab::Kills,
+                crate::recordings::StatsTab::Openings,
+            ] {
+                panel.recordings.stats_tab = stats_tab;
+                let mut out = egui::FullOutput::default();
+                for _ in 0..3 {
+                    out = ctx.run_ui(input.clone(), |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let _ = panel.show(ui);
+                        });
+                    });
+                }
+                let (scroll_rect, _) = panel.last_layout.expect("layout recorded");
+                assert!(
+                    scroll_rect.max.x <= col_w + 1.0,
+                    "4p Replays ({stats_tab:?}) scroll_rect max.x {:.1} exceeded panel column {:.1}",
+                    scroll_rect.max.x,
+                    col_w
+                );
+                // Check unclipped painted bounds (not just clip-intersected bounds) so columns
+                // cannot silently clip past the 540 pt panel edge.
+                let max_unclipped_x = out
+                    .shapes
+                    .iter()
+                    .filter_map(|cs| {
+                        let b = cs.shape.visual_bounding_rect();
+                        if !b.is_positive() {
+                            return None;
+                        }
+                        // Ignore the full-screen CentralPanel fill background rect.
+                        if (b.width() - logical.x).abs() < 2.0
+                            && (b.height() - logical.y).abs() < 2.0
+                        {
+                            return None;
+                        }
+                        Some(b.max.x)
+                    })
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_unclipped_x <= col_w + 1.0,
+                    "Replays ({stats_tab:?}) unclipped painted max_x {:.1} spilled past left panel column {:.1}",
+                    max_unclipped_x,
+                    col_w
+                );
+                if stats_tab == crate::recordings::StatsTab::Overall {
+                    // Striped stats rows should fill the stats card width cleanly without leaving
+                    // a wide dead gap on the right side (in both 2P and 4P).
+                    let widest_stripe = out
+                        .shapes
+                        .iter()
+                        .filter_map(|cs| match &cs.shape {
+                            egui::epaint::Shape::Rect(r)
+                                if r.rect.height() >= 14.0
+                                    && r.rect.height() <= 40.0
+                                    && r.fill != egui::Color32::TRANSPARENT
+                                    && r.stroke == egui::Stroke::NONE =>
+                            {
+                                Some(r.rect.width())
+                            }
+                            _ => None,
+                        })
+                        .fold(0.0f32, f32::max);
+                    let expected_inner = (panel.tab_width() - 14.0 - 22.0) - 8.0;
+                    assert!(
+                        widest_stripe >= expected_inner,
+                        "stats grid stripes ({:.1} pt) left dead space inside card (expected >= {:.1} pt)",
+                        widest_stripe,
+                        expected_inner
+                    );
+                }
+            }
         }
     }
 

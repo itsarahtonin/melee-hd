@@ -29,17 +29,37 @@ pub struct Stop {
 thread_local! {
     /// The last panic on this thread, as the hook saw it.
     static LAST: RefCell<Option<Stop>> = const { RefCell::new(None) };
+    /// A panic stashed while `melee_gpu::lost::quiet()` was set: discarded if the device was
+    /// lost, or flushed to [`LAST`] and stderr if `try_or_lost` re-unwinds a genuine panic.
+    static QUIET_LAST: RefCell<Option<Stop>> = const { RefCell::new(None) };
+}
+
+fn flush_quiet_panic() {
+    let stashed = QUIET_LAST
+        .try_with(|l| l.borrow_mut().take())
+        .ok()
+        .flatten();
+    if let Some(stop) = stashed {
+        match &stop.at {
+            Some(at) => eprintln!("thread panicked at {at}:\n{}", stop.why),
+            None => eprintln!("thread panicked:\n{}", stop.why),
+        }
+        let _ = LAST.try_with(|l| *l.borrow_mut() = Some(stop));
+    }
+}
+
+fn clear_quiet_panic() {
+    let _ = QUIET_LAST.try_with(|l| *l.borrow_mut() = None);
 }
 
 /// Keeps each panic's message and place for [`take_last`], then reports it as before (the
 /// default hook's line goes to the console or the log). wgpu's panic on a lost device, which
-/// `melee_gpu::lost::poll` catches, is neither kept nor said.
+/// `melee_gpu::lost::poll` / `Watch::try_or_lost` catches, is stashed quietly and discarded if
+/// the device was lost, or flushed before re-unwinding if the panic was unrelated to device loss.
 pub fn install_hook() {
+    melee_gpu::lost::set_quiet_panic_hooks(flush_quiet_panic, clear_quiet_panic);
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if melee_gpu::lost::quiet() {
-            return;
-        }
         let p = info.payload();
         let why = p
             .downcast_ref::<String>()
@@ -47,6 +67,10 @@ pub fn install_hook() {
             .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
             .unwrap_or_else(|| "a panic".into());
         let at = info.location().map(|l| l.to_string());
+        if melee_gpu::lost::quiet() {
+            let _ = QUIET_LAST.try_with(|l| *l.borrow_mut() = Some(Stop { why, at }));
+            return;
+        }
         let _ = LAST.try_with(|l| *l.borrow_mut() = Some(Stop { why, at }));
         default(info);
     }));
@@ -1396,5 +1420,38 @@ mod tests {
         assert_eq!(std::fs::read(&fresh).unwrap(), b"new-body");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A genuine (non-device-loss) panic inside `Watch::try_or_lost` must still flush its message
+    /// and location to `report::take_last()` before re-unwinding, while a succeeding `try_or_lost`
+    /// clears any stashed quiet panic. Uses `Watch::default()` so this test runs without a GPU and
+    /// never consumes `melee_gpu::testing::device_to_lose()`, which belongs to the lost-device
+    /// painter test.
+    #[test]
+    fn try_or_lost_preserves_stop_reason_for_non_device_loss_panics() {
+        static HOOK: std::sync::Once = std::sync::Once::new();
+        HOOK.call_once(install_hook);
+        let watch = melee_gpu::lost::Watch::default();
+        let _ = take_last();
+
+        // Real panic inside `try_or_lost` on a live watch: re-unwinds AND populates `take_last`.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            watch.try_or_lost(|| panic!("unexpected egui bug"))
+        }));
+        assert!(res.is_err(), "non-device-loss panic must re-unwind");
+        let stop = take_last().expect("flushed quiet panic must populate take_last");
+        assert_eq!(stop.why, "unexpected egui bug");
+        assert!(stop.at.is_some());
+
+        // A clean `try_or_lost` call clears any stashed quiet panic and leaves `take_last` empty.
+        let _ = QUIET_LAST.try_with(|l| {
+            *l.borrow_mut() = Some(Stop {
+                why: "stale".into(),
+                at: None,
+            })
+        });
+        assert_eq!(watch.try_or_lost(|| 42), Some(42));
+        flush_quiet_panic();
+        assert!(take_last().is_none());
     }
 }

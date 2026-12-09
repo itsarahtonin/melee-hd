@@ -253,85 +253,43 @@ impl Reader<'_> {
 }
 
 /// Decodes a NUL-terminated Slippi display name byte slice (`GAME_START.display_names`, up to 31
-/// bytes), supporting UTF-8/ASCII as well as Shift-JIS full-width ASCII/punctuation and Japanese
-/// Kana.
+/// bytes), supporting UTF-8/ASCII as well as full Shift-JIS (including kanji, kana, and
+/// full-width ASCII/punctuation normalized to half-width ASCII).
 pub fn decode_display_name(raw: &[u8]) -> String {
+    decode_display_name_exact(raw).0
+}
+
+/// Decodes a Slippi display name byte slice and reports whether Shift-JIS decoding encountered
+/// invalid byte sequences (`had_errors`), so callers can prefer an intact UTF-8 metadata name over
+/// replacement characters.
+fn decode_display_name_exact(raw: &[u8]) -> (String, bool) {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
     let slice = &raw[..end];
     if slice.is_empty() {
-        return String::new();
+        return (String::new(), false);
     }
     if let Ok(s) = std::str::from_utf8(slice) {
-        return s.trim().to_owned();
+        return (s.trim().to_owned(), false);
     }
-    let mut out = String::new();
-    let mut i = 0;
-    while i < slice.len() {
-        let b = slice[i];
-        if b < 0x80 {
-            if b >= 0x20 {
-                out.push(b as char);
+    let (decoded, had_errors) = encoding_rs::SHIFT_JIS.decode_without_bom_handling(slice);
+    let mut out = String::with_capacity(decoded.len());
+    for ch in decoded.chars() {
+        match ch {
+            '\u{3000}' => out.push(' '),
+            '\u{FF01}'..='\u{FF5E}' => {
+                if let Some(ascii) = char::from_u32(ch as u32 - 0xFEE0) {
+                    out.push(ascii);
+                }
             }
-            i += 1;
-        } else if (0xA1..=0xDF).contains(&b) {
-            if let Some(c) = char::from_u32(0xFF61 + u32::from(b - 0xA1)) {
-                out.push(c);
-            }
-            i += 1;
-        } else if i + 1 < slice.len() {
-            let next = slice[i + 1];
-            let mapped = match (b, next) {
-                (0x81, 0x40) => Some(' '),
-                (0x81, 0x43) => Some(','),
-                (0x81, 0x44) => Some('.'),
-                (0x81, 0x46) => Some(':'),
-                (0x81, 0x47) => Some(';'),
-                (0x81, 0x48) => Some('?'),
-                (0x81, 0x49) => Some('!'),
-                (0x81, 0x4F) => Some('^'),
-                (0x81, 0x51) => Some('_'),
-                (0x81, 0x5B) => Some('ー'),
-                (0x81, 0x5E) => Some('/'),
-                (0x81, 0x5F) => Some('\\'),
-                (0x81, 0x60) => Some('~'),
-                (0x81, 0x62) => Some('|'),
-                (0x81, 0x65) => Some('`'),
-                (0x81, 0x66) => Some('\''),
-                (0x81, 0x67 | 0x68) => Some('"'),
-                (0x81, 0x69) => Some('('),
-                (0x81, 0x6A) => Some(')'),
-                (0x81, 0x6D) => Some('['),
-                (0x81, 0x6E) => Some(']'),
-                (0x81, 0x6F) => Some('{'),
-                (0x81, 0x70) => Some('}'),
-                (0x81, 0x7B) => Some('+'),
-                (0x81, 0x7C) => Some('-'),
-                (0x81, 0x81) => Some('='),
-                (0x81, 0x83) => Some('<'),
-                (0x81, 0x84) => Some('>'),
-                (0x81, 0x90) => Some('$'),
-                (0x81, 0x93) => Some('%'),
-                (0x81, 0x94) => Some('#'),
-                (0x81, 0x95) => Some('&'),
-                (0x81, 0x96) => Some('*'),
-                (0x81, 0x97) => Some('@'),
-                (0x82, 0x4F..=0x58) => Some((b'0' + (next - 0x4F)) as char),
-                (0x82, 0x60..=0x79) => Some((b'A' + (next - 0x60)) as char),
-                (0x82, 0x81..=0x9A) => Some((b'a' + (next - 0x81)) as char),
-                (0x82, 0x9F..=0xF1) => char::from_u32(0x3041 + u32::from(next - 0x9F)),
-                (0x83, 0x40..=0x7E) => char::from_u32(0x30A1 + u32::from(next - 0x40)),
-                (0x83, 0x80..=0x96) => char::from_u32(0x30A1 + u32::from(next - 0x41)),
-                _ => None,
-            };
-            if let Some(c) = mapped {
-                out.push(c);
-            }
-            i += 2;
-        } else {
-            break;
+            // Full-width minus / hyphen-minus variants used in Shift-JIS tags.
+            '\u{2212}' => out.push('-'),
+            '\u{2018}' | '\u{2019}' => out.push('\''),
+            '\u{201C}' | '\u{201D}' => out.push('"'),
+            c if !c.is_control() => out.push(c),
+            _ => {}
         }
     }
-    out.trim().to_owned()
+    (out.trim().to_owned(), had_errors)
 }
 
 /// The raw event stream inside a `.slp` file.
@@ -1478,20 +1436,25 @@ impl Replay {
     }
 
     /// Display name for controller `port` (`0..4`), preferring `GAME_START`'s `display_names`
-    /// (Slippi 3.9+) and falling back to UBJSON `metadata.players["0".."3"].names.netplay`
-    /// (pre-3.9 Slippi Online). Returns `None` when neither carries a non-empty name.
+    /// (Slippi 3.9+) when decoded faithfully, and falling back to UBJSON
+    /// `metadata.players["0".."3"].names.netplay` when empty or when Shift-JIS decoding dropped
+    /// unmapped characters (such as kanji). Returns `None` when neither carries a non-empty name.
     pub fn player_display_name(&self, port: usize) -> Option<String> {
         let raw = self.display_names.get(port)?;
-        let decoded = decode_display_name(raw);
-        if !decoded.is_empty() {
+        let (decoded, lossy) = decode_display_name_exact(raw);
+        if !decoded.is_empty() && !lossy {
             return Some(decoded);
         }
-        self.metadata_names
+        if let Some(meta) = self
+            .metadata_names
             .get(port)
             .and_then(|n| n.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+        {
+            return Some(meta.to_owned());
+        }
+        (!decoded.is_empty()).then_some(decoded)
     }
 
     fn frame_mut(&mut self, frame: i32, limit: usize) -> Result<&mut Frame, ReplayError> {
@@ -3287,5 +3250,18 @@ mod tests {
         assert_eq!(r.player_display_name(2), None);
         assert_eq!(r.player_display_name(3), None);
         assert_eq!(r.player_display_name(4), None);
+
+        // Full Shift-JIS kanji ("田中123": 93 63 92 86 + ASCII "123") decodes faithfully directly
+        // from GAME_START even when metadata is absent.
+        let sjis_mixed = [0x93, 0x63, 0x92, 0x86, b'1', b'2', b'3', 0x00];
+        r.display_names[3][..sjis_mixed.len()].copy_from_slice(&sjis_mixed);
+        assert_eq!(r.player_display_name(3).as_deref(), Some("田中123"));
+
+        // Genuinely invalid Shift-JIS bytes fall back to intact UTF-8 metadata.
+        let invalid_sjis = [0xFF, 0xFE, b'1', b'2', b'3', 0x00];
+        r.display_names[3] = [0; 31];
+        r.display_names[3][..invalid_sjis.len()].copy_from_slice(&invalid_sjis);
+        r.metadata_names[3] = Some("FallbackTag".to_owned());
+        assert_eq!(r.player_display_name(3).as_deref(), Some("FallbackTag"));
     }
 }
