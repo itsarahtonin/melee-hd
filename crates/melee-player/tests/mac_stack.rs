@@ -3,7 +3,9 @@
 //! from the executable's `LC_MAIN` command. Read back from the built executable with a small
 //! Mach-O reader, and the executable started, which a stack the kernel won't give would stop.
 
-/// main.rs's `GAME_STACK`.
+#![cfg(feature = "bin-resources")]
+
+/// `lib.rs`'s `GAME_STACK`.
 const GAME_STACK: u64 = 512 << 20;
 
 /// `LC_MAIN`: the entry point and the first thread's stack size.

@@ -352,7 +352,8 @@ fn fallback_logs(folder: &Path, exclude: Option<&Path>) -> Vec<PathBuf> {
         rd.flatten()
             .filter_map(|e| {
                 let name = e.file_name().into_string().ok()?;
-                if !name.starts_with("melee-hd") || !name.ends_with(".log") {
+                let stem = &crate::ext::brand().log_stem;
+                if !name.starts_with(stem.as_str()) || !name.ends_with(".log") {
                     return None;
                 }
                 let path = e.path();
@@ -371,7 +372,7 @@ fn fallback_logs(folder: &Path, exclude: Option<&Path>) -> Vec<PathBuf> {
     .unwrap_or_default();
     found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     let mut out: Vec<PathBuf> = found.into_iter().map(|(_, p)| p).collect();
-    let legacy = folder.join("melee-hd.log");
+    let legacy = folder.join(format!("{}.log", crate::ext::brand().log_stem));
     if exclude.is_none_or(|ex| ex != legacy)
         && std::fs::symlink_metadata(&legacy).is_ok_and(|sm| !is_link(&sm) && sm.is_file())
     {

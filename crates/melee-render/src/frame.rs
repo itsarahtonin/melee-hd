@@ -1176,8 +1176,9 @@ impl Ctx<'_> {
     /// `HSD_VICopyXFBAsync` for the screen pass: the EFB copied to the XFB and cleared.
     fn copy_xfb(&mut self) {
         // The current render mode's vertical filter: the deflicker filter's unless the game
-        // set a mode without it (the opening movie's, `gmMainLib_8015F588(0)`).
-        let deflicker = self.game.main_lib.video.is_none_or(|(_, d)| d);
+        // set a mode without it (the opening movie's, `gmMainLib_8015F588(0)`), or a
+        // presentation-only override (`hsd.no_deflicker`) disabled the 480i blur.
+        let deflicker = !self.hsd.no_deflicker && self.game.main_lib.video.is_none_or(|(_, d)| d);
         let vfilter = if deflicker { &VFILTER } else { &VFILTER_NONE };
         let gx = &mut *self.gx;
         gx.set_copy_filter(GX_FALSE, &[[6, 6]; 12], GX_TRUE, vfilter);
@@ -1786,5 +1787,33 @@ mod tests {
         }];
         let mut frames = Frames::new();
         let _ = frames.frame(&game, &data, &draws);
+    }
+
+    #[test]
+    fn no_deflicker_overrides_copy_filter_without_mutating_game_state() {
+        let data = Archives::default();
+        let mut game_on = Game::default();
+        game_on.main_lib.video = Some((false, true));
+        let mut game_off = Game::default();
+        game_off.main_lib.video = Some((false, false));
+
+        let mut f_on = Frames::new();
+        let fifo_on = f_on.frame(&game_on, &data, &[]);
+
+        let mut f_off = Frames::new();
+        let fifo_off = f_off.frame(&game_off, &data, &[]);
+        assert_ne!(
+            fifo_on, fifo_off,
+            "retail deflicker on vs off must emit different GX vertical filter weights"
+        );
+
+        let mut f_override = Frames::new();
+        f_override.hsd.no_deflicker = true;
+        let fifo_override = f_override.frame(&game_on, &data, &[]);
+        assert_eq!(
+            fifo_override, fifo_off,
+            "hsd.no_deflicker must emit VFILTER_NONE even when game.main_lib.video enables deflicker"
+        );
+        assert_eq!(game_on.main_lib.video, Some((false, true)));
     }
 }

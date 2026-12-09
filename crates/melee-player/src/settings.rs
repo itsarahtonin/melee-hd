@@ -34,7 +34,8 @@ pub const MAC: bool = cfg!(target_os = "macos");
 /// The settings folder of a build of `channel`, on macOS if `mac`, with `var` the environment:
 /// the dev build's is `melee-hd-dev` (`channel`).
 fn folder_of(channel: Channel, mac: bool, var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
-    if let Some(dir) = var("MELEE_HD_SETTINGS") {
+    let env_var = &crate::ext::brand().settings_env_var;
+    if let Some(dir) = var(env_var) {
         return dir.into();
     }
     if mac {
@@ -182,7 +183,7 @@ pub fn error_box(text: &str) {
 pub fn error_box_for(parent: Option<&winit::window::Window>, text: &str) {
     let mut dialog = MessageDialog::new()
         .set_level(MessageLevel::Error)
-        .set_title("melee-hd")
+        .set_title(&crate::ext::brand().name)
         .set_description(text)
         .set_buttons(MessageButtons::Ok);
     if let Some(p) = parent {
@@ -205,7 +206,7 @@ fn welcome(note: &str) -> Welcome {
     let browse = Text::Browse.get();
     let result = MessageDialog::new()
         .set_level(MessageLevel::Info)
-        .set_title("melee-hd")
+        .set_title(&crate::ext::brand().name)
         .set_description(Text::Welcome.with(&[
             ("note", &note),
             ("game_id", &GAME_ID),

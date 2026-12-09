@@ -50,6 +50,11 @@ jobs:
       - name: Build the player
         run: cargo build --locked --release -p melee-player
 
+      - name: Verify melee-player library consumer build
+        run: |
+          cargo clippy --locked --release -p melee-player --no-default-features --lib --test ext_api -- -D warnings
+          cargo test --locked --release -p melee-player --no-default-features --lib --test ext_api
+
       # The ledger reads ssbm-rs's symbol table from the git dependency, not the disc; the
       # regenerated files must match the committed ones.
       - name: Port ledger

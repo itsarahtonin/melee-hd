@@ -574,6 +574,11 @@ impl Sound {
         self.streamed
     }
 
+    /// Direct read-only view of the active mixer (for zero-allocation rollback snapshot reuse).
+    pub fn mixer(&self) -> &Mixer {
+        &self.mixer
+    }
+
     /// The mixer as it stands, to go on from later ([`Sound::restore`]).
     pub fn keep(&self) -> Mixer {
         self.mixer.clone()
@@ -588,6 +593,20 @@ impl Sound {
             out.discard_queued();
         }
         self.fade_in();
+    }
+
+    /// Restores the mixer from a rollback snapshot (`kept`), bridging smoothly across the
+    /// discontinuity via [`Mixer::rollback_restore`] without flushing the live output ring.
+    pub fn rollback_restore(&mut self, kept: &Mixer, audio: &mut melee_sim::audio::Audio) {
+        self.mixer.rollback_restore(kept, audio);
+        self.pending_handoff.clear();
+    }
+
+    /// Advances the mixer silently across a replayed historical rollback tick (`T0..T_now`) so
+    /// ARAM, ADPCM predictors, depop sums, and aux effects catch up without emitting PCM or
+    /// spending the rollback crossfade seam.
+    pub fn mix_silent(&mut self, audio: &mut melee_sim::audio::Audio, data: &Archives) {
+        self.mixer.mix_silent(audio, data);
     }
 
     /// Switches quiet mixing on or off: entering quiet mode abandons queued PCM so stale audio

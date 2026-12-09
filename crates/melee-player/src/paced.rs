@@ -264,6 +264,14 @@ impl Paced {
         self.toward.clear();
     }
 
+    /// Freezes both interpolation and extrapolation on the latest authoritative tick (used while
+    /// a tick extension stalls so neither Interpolate nor Extrapolate drifts past the stalled
+    /// tick).
+    pub fn hold_still(&mut self) {
+        self.before.clear();
+        self.toward.clear();
+    }
+
     /// Whether the frames blend toward a prediction.
     #[cfg(test)]
     pub fn predicted(&self) -> bool {
@@ -545,6 +553,20 @@ mod tests {
             p.landed(Mode::Interpolate, &game, frame(), due);
             assert!(p.interpolated());
             assert!(!p.predicted());
+
+            // Stalling freezes Interpolate (clears `before`) and Extrapolate (clears `toward`).
+            p.hold_still();
+            assert!(
+                !p.interpolated(),
+                "hold_still must freeze Interpolate blend"
+            );
+            assert!(!p.predicted());
+            p.back.toward.fill(&game, &frame().draws);
+            p.landed(Mode::Extrapolate, &game, frame(), due);
+            assert!(p.predicted());
+            p.hold_still();
+            assert!(!p.predicted(), "hold_still must freeze Extrapolate blend");
+            assert!(!p.interpolated());
         });
     }
 }

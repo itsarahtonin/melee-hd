@@ -52,6 +52,15 @@ impl Delay {
         self.frames
     }
 
+    /// The controllers [`Delay::apply`] would return for `pads`, without advancing the queue
+    /// (used when a tick extension may stall instead of advancing).
+    pub fn peek(&self, pads: [PadStatus; 4]) -> [PadStatus; 4] {
+        if self.frames == 0 {
+            return pads;
+        }
+        self.queue.front().copied().unwrap_or(pads)
+    }
+
     /// The controllers to apply this tick, given this tick's read: the read `frames` ticks
     /// ago, or the first read until there have been that many.
     pub fn apply(&mut self, pads: [PadStatus; 4]) -> [PadStatus; 4] {
@@ -128,5 +137,27 @@ mod tests {
         assert_eq!(d.apply(neutral), neutral);
         assert_eq!(d.apply(neutral), neutral);
         assert_eq!(d.apply(neutral), neutral);
+    }
+
+    #[test]
+    fn peek_matches_apply_without_advancing_queue_across_stalls() {
+        let mut d0 = Delay::new(0);
+        assert_eq!(d0.peek(pads(7)), pads(7));
+        assert_eq!(d0.apply(pads(7)), pads(7));
+
+        let mut d = Delay::new(2);
+        // Empty queue peeks the incoming sample and leaves the queue unseeded.
+        assert_eq!(d.peek(pads(1)), pads(1));
+        assert_eq!(d.next(), None);
+        assert_eq!(d.apply(pads(1)), pads(1));
+        assert_eq!(d.apply(pads(2)), pads(1));
+        // Repeated stalls calling `peek` must not advance the queue or drop queued samples.
+        assert_eq!(d.peek(pads(99)), pads(1));
+        assert_eq!(d.peek(pads(100)), pads(1));
+        assert_eq!(d.next(), Some(pads(1)));
+        assert_eq!(d.apply(pads(3)), pads(1));
+        assert_eq!(d.peek(pads(101)), pads(2));
+        assert_eq!(d.apply(pads(4)), pads(2));
+        assert_eq!(d.apply(pads(5)), pads(3));
     }
 }

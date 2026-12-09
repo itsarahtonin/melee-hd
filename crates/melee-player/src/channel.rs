@@ -37,9 +37,10 @@ impl Channel {
 
     /// The name of the channel's settings and cache folders: the dev build's are its own.
     pub fn folder(self) -> &'static str {
+        let b = crate::ext::brand();
         match self {
-            Channel::Dev => "melee-hd-dev",
-            Channel::Stable | Channel::Local => "melee-hd",
+            Channel::Dev => &b.dev_settings_dir,
+            Channel::Stable | Channel::Local => &b.settings_dir,
         }
     }
 }
@@ -63,9 +64,10 @@ pub fn commit() -> &'static str {
 /// The window's title: the dev build's says so with its commit, stable's keeps the commit
 /// quieter, and a local build says it's local.
 fn title_of(channel: Channel, commit: &str) -> String {
+    let name = &crate::ext::brand().name;
     match channel {
-        Channel::Stable => format!("melee-hd ({commit})"),
-        Channel::Dev | Channel::Local => format!("melee-hd {} {commit}", channel.name()),
+        Channel::Stable => format!("{name} ({commit})"),
+        Channel::Dev | Channel::Local => format!("{name} {} {commit}", channel.name()),
     }
 }
 
@@ -75,7 +77,12 @@ pub fn title() -> String {
 
 /// The build in a line, for the startup line and the captures: `melee-hd dev build 3cbfe08a`.
 pub fn stamp() -> String {
-    format!("melee-hd {} build {}", channel().name(), commit())
+    format!(
+        "{} {} build {}",
+        crate::ext::brand().name,
+        channel().name(),
+        commit()
+    )
 }
 
 /// An environment of `vars`, for the folders' tests.

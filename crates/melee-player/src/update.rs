@@ -24,10 +24,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::channel::Channel;
 
-/// The running version.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// The repository's page (the workspace's `repository`), whose releases are asked for.
-const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+/// The crate's own version (used by tests verifying default `Brand::melee_hd()` update checks).
+#[cfg(test)]
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The settings folder's file that keeps the last ask.
 const FILE: &str = "update.txt";
 /// Exclusive lockfile preventing concurrent player instances from duplicating the daily ask.
@@ -53,13 +52,22 @@ impl Release {
 
     /// The panel's line about it.
     pub fn notice(&self) -> String {
-        crate::text::Text::UpdateNotice.with(&[("version", &self.version())])
+        let b = crate::ext::brand();
+        if b.name == "melee-hd" {
+            crate::text::Text::UpdateNotice.with(&[("version", &self.version())])
+        } else {
+            format!("{} {} is out.", b.name, self.version())
+        }
     }
 
     /// The release's page on GitHub, made from the repository and the tag (checked by
     /// [`valid_tag`]), not taken from the answer.
     pub fn page(&self) -> String {
-        format!("{REPOSITORY}/releases/tag/{}", self.tag)
+        format!(
+            "{}/releases/tag/{}",
+            crate::ext::brand().repository_url,
+            self.tag
+        )
     }
 }
 
@@ -69,6 +77,14 @@ pub type Notice = Arc<OnceLock<Release>>;
 /// Whether a build of `channel` asks, with the setting `on`: release builds only.
 pub fn asks(channel: Channel, on: bool) -> bool {
     on && channel == Channel::Stable
+}
+
+/// Whether the active branded build asks, honoring [`crate::ext::Brand::allow_update_check`].
+pub fn asks_for_brand(channel: Channel, on: bool) -> bool {
+    match crate::ext::brand().allow_update_check {
+        Some(allow) => on && allow,
+        None => asks(channel, on),
+    }
 }
 
 /// Attempts to acquire an exclusive lock on `folder/update.lock`, waiting up to `wait` when a
@@ -158,7 +174,7 @@ fn run_serialized(
 /// fills when there's a newer release.
 pub fn start(on: bool) -> Notice {
     let notice = Notice::default();
-    if !asks(crate::channel::channel(), on) {
+    if !asks_for_brand(crate::channel::channel(), on) {
         return notice;
     }
     let filled = notice.clone();
@@ -166,6 +182,7 @@ pub fn start(on: bool) -> Notice {
         .name("update check".into())
         .spawn(move || {
             let folder = crate::settings::folder();
+            let running = &crate::ext::brand().version;
             let out = run_serialized(
                 &folder,
                 || {
@@ -173,7 +190,7 @@ pub fn start(on: bool) -> Notice {
                         .duration_since(UNIX_EPOCH)
                         .map_or(0, |d| d.as_secs())
                 },
-                VERSION,
+                running,
                 Duration::from_secs(5),
                 || fetch(&agent(true), &api_url()),
             );
@@ -192,15 +209,17 @@ pub fn start(on: bool) -> Notice {
 
 /// The API's address for the repository's latest release (drafts and pre-releases aren't).
 fn api_url() -> String {
-    let repo = REPOSITORY
+    let url = &crate::ext::brand().repository_url;
+    let repo = url
         .strip_prefix("https://github.com/")
-        .unwrap_or(REPOSITORY);
+        .unwrap_or(url.as_str());
     format!("https://api.github.com/repos/{repo}/releases/latest")
 }
 
-/// The User-Agent: melee-hd and its version, nothing else.
+/// The User-Agent: app name and its version, nothing else.
 fn user_agent() -> String {
-    format!("melee-hd/{VERSION}")
+    let b = crate::ext::brand();
+    format!("{}/{}", b.name, b.version)
 }
 
 /// The agent the ask is made with: HTTPS only (`https`; the tests' local server is plain

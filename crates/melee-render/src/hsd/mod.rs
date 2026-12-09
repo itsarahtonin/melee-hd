@@ -125,6 +125,9 @@ pub struct Hsd {
     /// them.
     pub no_screen_shake: bool,
     pub pal_stock_icons: bool,
+    /// Presentation-only override disabling Melee's 480i GX vertical deflicker copy filter
+    /// without altering game/save state (`false` by default = follow `game.main_lib.video`).
+    pub no_deflicker: bool,
     /// The current camera's shake, which no screen shake leaves out of it and of the views
     /// the pass derived from it.
     pub unshake: Option<crate::cosmetic::Unshake>,

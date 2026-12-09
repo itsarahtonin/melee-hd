@@ -21,7 +21,7 @@ fn with_parent(dialog: FileDialog, parent: Option<&Window>) -> FileDialog {
 pub fn confirm_for(parent: Option<&Window>, question: &str, yes: &str) -> bool {
     let mut dialog = MessageDialog::new()
         .set_level(MessageLevel::Warning)
-        .set_title("melee-hd")
+        .set_title(&crate::ext::brand().name)
         .set_description(question)
         .set_buttons(MessageButtons::OkCancelCustom(
             yes.to_owned(),

@@ -194,6 +194,7 @@ fn ring(ctx: &egui::Context) {
 /// with the focus ringed and kept in view (`ring_it`), and a wait's meter over it, which keeps the
 /// panel from being used meanwhile: what was pressed, whether the meter's Cancel was, and what to
 /// paint.
+#[allow(clippy::too_many_arguments)]
 fn run_panel(
     ctx: &egui::Context,
     panel: &mut Panel,
@@ -202,6 +203,7 @@ fn run_panel(
     ring_it: bool,
     pad_mode: bool,
     wait: Option<&View>,
+    ext: &mut dyn crate::ext::Extension,
 ) -> (Option<Action>, bool, egui::FullOutput) {
     let mut action = None;
     let mut cancel = false;
@@ -229,7 +231,7 @@ fn run_panel(
         }
         egui::CentralPanel::default()
             .frame(frame)
-            .show(ui, |ui| action = panel.show(ui));
+            .show(ui, |ui| action = panel.show_with_ext(ui, ext));
         if let Some(w) = wait {
             cancel = crate::progress::show(ui.ctx(), w);
         }
@@ -319,6 +321,17 @@ impl Painter {
         panel: &mut Panel,
         input: egui::RawInput,
     ) -> (Option<Action>, egui::FullOutput) {
+        let mut noop = crate::ext::NoopExtension;
+        self.run_with_ext(panel, input, &mut noop)
+    }
+
+    /// [`Painter::run`] with extra tabs and hooks supplied by `ext`.
+    pub fn run_with_ext(
+        &mut self,
+        panel: &mut Panel,
+        input: egui::RawInput,
+        ext: &mut dyn crate::ext::Extension,
+    ) -> (Option<Action>, egui::FullOutput) {
         if self.system_fonts {
             crate::fonts::sync(&self.ctx, &mut self.fonts);
         }
@@ -331,6 +344,7 @@ impl Painter {
             self.focus_ring,
             self.pad_active,
             wait,
+            ext,
         );
         self.cancel = cancel;
         if self.system_fonts {
@@ -558,6 +572,22 @@ impl PadKeys {
     /// The moves queued for `ctx`'s next frame; what the panel then does (B with no drop-down
     /// open, and Start, resume unless Melee stopped, `halted`).
     fn queue(&mut self, ctx: &egui::Context, navs: &[Nav], halted: bool) -> Option<Action> {
+        self.queue_inner(ctx, navs, halted, false)
+    }
+
+    /// Controller navigation for interactive HUD overlays: `Back` / `Close` (with no open popup)
+    /// delivers `egui::Key::Escape` to the HUD instead of emitting a panel `Action::Resume`.
+    fn queue_hud(&mut self, ctx: &egui::Context, navs: &[Nav]) {
+        let _ = self.queue_inner(ctx, navs, false, true);
+    }
+
+    fn queue_inner(
+        &mut self,
+        ctx: &egui::Context,
+        navs: &[Nav],
+        halted: bool,
+        hud: bool,
+    ) -> Option<Action> {
         let focused = ctx.memory(egui::Memory::focused);
         let popup = egui::Popup::is_any_open(ctx);
         // A number's box or a text box keeps the arrows to itself: there left and right step the
@@ -587,6 +617,7 @@ impl PadKeys {
                     self.close_popup = true;
                     continue;
                 }
+                Nav::Back | Nav::Close if hud => (egui::Key::Escape, egui::Modifiers::NONE),
                 Nav::Back | Nav::Close => {
                     if !halted {
                         // Discard any keys queued earlier in this same poll (e.g. A+Start) so
@@ -599,15 +630,16 @@ impl PadKeys {
             };
             // With nothing focused, a direction focuses the first widget (egui moves the focus by
             // the arrows only from a widget that has it).
-            let (key, modifiers) = if focused.is_none() && key != egui::Key::Enter {
-                if tabbed {
-                    continue;
-                }
-                tabbed = true;
-                (egui::Key::Tab, egui::Modifiers::NONE)
-            } else {
-                (key, modifiers)
-            };
+            let (key, modifiers) =
+                if focused.is_none() && !matches!(key, egui::Key::Enter | egui::Key::Escape) {
+                    if tabbed {
+                        continue;
+                    }
+                    tabbed = true;
+                    (egui::Key::Tab, egui::Modifiers::NONE)
+                } else {
+                    (key, modifiers)
+                };
             for pressed in [true, false] {
                 self.pending.push(egui::Event::Key {
                     key,
@@ -731,6 +763,18 @@ impl Window {
         action
     }
 
+    /// Routes controller navigation into an interactive HUD window, turning `Back` / `Close` into
+    /// `egui::Key::Escape` when no popup is open.
+    pub fn pad_hud(&mut self, shown: &Shown, navs: &[Nav]) {
+        if navs.is_empty() {
+            return;
+        }
+        self.keys.queue_hud(&self.painter.ctx, navs);
+        self.painter.focus_ring = true;
+        self.painter.pad_active = true;
+        shown.window.request_redraw();
+    }
+
     /// A wait's meter to draw from the next frame on, over the panel or over black.
     pub fn set_wait(&mut self, wait: Option<View>) {
         self.painter.wait = wait;
@@ -777,18 +821,19 @@ impl Window {
         self.keys.clear();
     }
 
-    /// Runs one egui frame for `panel` and returns `(action, output)` without presenting yet,
-    /// so live unpaused gameplay can composite the panel over the live game frame in a single
-    /// swapchain present.
-    pub fn prepare(
+    /// Runs one egui frame for `panel` with extra tabs and hooks supplied by `ext` and returns
+    /// `(action, output)` without presenting yet, so live unpaused gameplay can composite the
+    /// panel over the live game frame in a single swapchain present.
+    pub fn prepare_with_ext(
         &mut self,
         shown: &Shown,
         panel: &mut Panel,
+        ext: &mut dyn crate::ext::Extension,
     ) -> (Option<Action>, egui::FullOutput) {
         let mut input = self.state.take_egui_input(&shown.window);
         let padded = self.keys.any();
         input.events.append(&mut self.keys.pending);
-        let (action, mut out) = self.painter.run(panel, input);
+        let (action, mut out) = self.painter.run_with_ext(panel, input, ext);
         self.keys.after(&self.painter.ctx);
         if padded || std::mem::take(&mut self.painter.fonts_dirty) {
             // The frame after a move scrolls the newly focused widget into view; a font change
@@ -808,6 +853,54 @@ impl Window {
         }
         self.repaint_at = repaint_at;
         (action, out)
+    }
+
+    /// Runs one interactive egui HUD frame (`Extension::paint_hud`) with full window keyboard,
+    /// clipboard, pointer, and controller-navigation input, returning `(output, wants_keyboard,
+    /// wants_pointer)` so the caller can composite it over Melee and keep consumed keyboard/pad
+    /// input out of the simulation.
+    pub fn prepare_hud(
+        &mut self,
+        shown: &Shown,
+        mut draw: impl FnMut(&egui::Context),
+    ) -> (egui::FullOutput, bool, bool) {
+        if self.painter.system_fonts {
+            crate::fonts::sync(&self.painter.ctx, &mut self.painter.fonts);
+        }
+        let mut input = self.state.take_egui_input(&shown.window);
+        let padded = self.keys.any();
+        input.events.append(&mut self.keys.pending);
+        let ring_it = self.painter.focus_ring;
+        let pad_mode = self.painter.pad_active;
+        self.painter.ctx.data_mut(|d| {
+            d.insert_temp(follow_id(), ring_it);
+            d.insert_temp(pad_active_id(), pad_mode);
+        });
+        let mut out = self.painter.ctx.run_ui(input, |ui| {
+            draw(ui.ctx());
+            if ring_it {
+                ring(ui.ctx());
+            }
+        });
+        self.keys.after(&self.painter.ctx);
+        if padded || std::mem::take(&mut self.painter.fonts_dirty) {
+            shown.window.request_redraw();
+        }
+        let platform = std::mem::take(&mut out.platform_output);
+        self.state.handle_platform_output(&shown.window, platform);
+        let wants_keyboard = self.painter.ctx.egui_wants_keyboard_input();
+        let wants_pointer = self.painter.ctx.egui_wants_pointer_input();
+        let delay = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map_or(Duration::MAX, |v| v.repaint_delay);
+        let (immediate, repaint_at) =
+            next_repaint_at(Instant::now(), delay, self.painter.font_wakeup_at);
+        if immediate {
+            shown.window.request_redraw();
+        }
+        self.repaint_at = repaint_at;
+        (out, wants_keyboard, wants_pointer)
     }
 
     /// Paints a prepared egui output (`Window::prepare`) over an existing swapchain `view`.
@@ -1101,8 +1194,16 @@ mod tests {
                 ..Default::default()
             };
             input.events.append(&mut self.keys.pending);
-            let (action, _, out) =
-                run_panel(&self.ctx, &mut self.panel, input, true, true, true, None);
+            let (action, _, out) = run_panel(
+                &self.ctx,
+                &mut self.panel,
+                input,
+                true,
+                true,
+                true,
+                None,
+                &mut crate::ext::NoopExtension,
+            );
             self.keys.after(&self.ctx);
             if let Some(u) = out.platform_output.accesskit_update {
                 self.nodes = u.nodes.into_iter().map(|(id, n)| (id.0, n)).collect();
@@ -1695,7 +1796,17 @@ mod tests {
         };
 
         // Keyboard arrow navigation: focus ring ON, pad mode OFF -> KB+M footer stays shown.
-        let (_, _, kb_out) = run_panel(&ctx, &mut panel, input.clone(), true, true, false, None);
+        let mut noop = crate::ext::NoopExtension;
+        let (_, _, kb_out) = run_panel(
+            &ctx,
+            &mut panel,
+            input.clone(),
+            true,
+            true,
+            false,
+            None,
+            &mut noop,
+        );
         assert!(focus_ring(&ctx));
         assert!(!pad_active(&ctx));
         let kb_text = collect_text(&kb_out);
@@ -1703,7 +1814,7 @@ mod tests {
         assert!(!kb_text.contains(crate::text::Text::PadKeys.get()));
 
         // Controller navigation: focus ring ON, pad mode ON -> Controller footer shows.
-        let (_, _, pad_out) = run_panel(&ctx, &mut panel, input, true, true, true, None);
+        let (_, _, pad_out) = run_panel(&ctx, &mut panel, input, true, true, true, None, &mut noop);
         assert!(focus_ring(&ctx));
         assert!(pad_active(&ctx));
         let pad_text = collect_text(&pad_out);
@@ -1722,5 +1833,20 @@ mod tests {
             },
         );
         assert!(!ring && !pad);
+    }
+
+    #[test]
+    fn hud_pad_back_and_close_deliver_escape_key_events() {
+        let ctx = context();
+        let mut keys = PadKeys::default();
+        keys.queue_hud(&ctx, &[Nav::Back, Nav::Close]);
+        assert_eq!(keys.pending.len(), 4);
+        assert!(keys.pending.iter().all(|e| matches!(
+            e,
+            egui::Event::Key {
+                key: egui::Key::Escape,
+                ..
+            }
+        )));
     }
 }

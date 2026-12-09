@@ -44,7 +44,9 @@ use melee_sim::game::gm::machine::Phase;
 use melee_sim::game::mn::main as mn;
 use melee_sim::game::state::Game;
 use melee_sim::input::controller::PadData;
-use melee_sim::input::pad::{PadStatus, TRIGGER_Z};
+use melee_sim::input::pad::{BUTTON_A, BUTTON_B, BUTTON_START, PadStatus, TRIGGER_Z};
+
+use crate::ext::{MenuAction, MenuIntercept, MenuPlace};
 
 /// How long Z is held in the main menu's lists before the panel opens: a second.
 pub const HOLD_TICKS: u32 = 60;
@@ -82,12 +84,12 @@ pub enum Place {
 }
 
 /// Where the game is: which list's think runs in the main menu's scene, if one does.
-pub fn place(game: &Game) -> Place {
+pub fn menu_place(game: &Game) -> MenuPlace {
     let Phase::Scene { mode, .. } = game.machine.phase else {
-        return Place::Elsewhere;
+        return MenuPlace::Elsewhere;
     };
     if mode != GameMode::Menu {
-        return Place::Elsewhere;
+        return MenuPlace::Elsewhere;
     }
     let w = &game.world;
     let mut g = w.first_in(THINK_LINK);
@@ -95,16 +97,28 @@ pub fn place(game: &Game) -> Place {
         let o = w.gobj(id);
         if let Some(p) = o.proc {
             let f = w.proc(p).on_invoke.0;
+            if f == mn::THINK_MAIN {
+                return MenuPlace::Main;
+            }
             if f == mn::THINK_SETTINGS {
-                return Place::Options;
+                return MenuPlace::Options;
             }
             if LISTS.contains(&f) {
-                return Place::List;
+                return MenuPlace::OtherList;
             }
         }
         g = o.next;
     }
-    Place::Elsewhere
+    MenuPlace::Elsewhere
+}
+
+/// Where the game is: which list's think runs in the main menu's scene, if one does.
+pub fn place(game: &Game) -> Place {
+    match menu_place(game) {
+        MenuPlace::Options => Place::Options,
+        MenuPlace::Main | MenuPlace::OtherList => Place::List,
+        MenuPlace::Elsewhere => Place::Elsewhere,
+    }
 }
 
 /// Whether the held route works at the game's debug level (below the debug ROM's).
@@ -132,6 +146,12 @@ pub struct Hooks {
     close_masked_fresh: bool,
     /// Z held at the last read, as the controller holds it.
     z_before: [bool; 4],
+    /// `A` held at the last read, tracked independently from `Start`.
+    a_before: [bool; 4],
+    /// `Start` held at the last read, tracked independently from `A`.
+    start_before: [bool; 4],
+    /// Back (`B`) held at the last read, for extension menu edge detection.
+    back_before: [bool; 4],
     /// Reads Z has been held in the lists.
     z_ticks: [u32; 4],
     /// A controller asked for the settings; the player opens the panel and clears it.
@@ -141,25 +161,124 @@ pub struct Hooks {
 impl Hooks {
     /// The controllers the game is handed in the state `game` is in.
     pub fn apply(&mut self, game: &Game, pads: PadData) -> PadData {
-        self.apply_at(place(game), holding_works(game), pads)
+        self.apply_with_ext(game, pads, |_, _| MenuIntercept::Pass)
+    }
+
+    /// [`Hooks::apply`], first offering fresh menu button edges to an extension hook.
+    pub fn apply_with_ext(
+        &mut self,
+        game: &Game,
+        pads: PadData,
+        on_action: impl FnMut(MenuPlace, MenuAction) -> MenuIntercept,
+    ) -> PadData {
+        let mp = menu_place(game);
+        let hovered = game.menu.flow.hovered_selection;
+        let ready = game.menu.cooldown == 0;
+        self.apply_at_ext(mp, hovered, ready, holding_works(game), pads, on_action)
     }
 
     /// [`Hooks::apply`] at `place`, with the held route on or off.
-    fn apply_at(&mut self, place: Place, holding: bool, mut pads: PadData) -> PadData {
+    #[cfg(test)]
+    fn apply_at(&mut self, place: Place, holding: bool, pads: PadData) -> PadData {
+        let mp = match place {
+            Place::Options => MenuPlace::Options,
+            Place::List => MenuPlace::OtherList,
+            Place::Elsewhere => MenuPlace::Elsewhere,
+        };
+        self.apply_at_ext(mp, 0, true, holding, pads, |_, _| MenuIntercept::Pass)
+    }
+
+    fn apply_at_ext(
+        &mut self,
+        mp: MenuPlace,
+        hovered: u16,
+        ready: bool,
+        holding: bool,
+        mut pads: PadData,
+        mut on_action: impl FnMut(MenuPlace, MenuAction) -> MenuIntercept,
+    ) -> PadData {
+        let place = match mp {
+            MenuPlace::Options => Place::Options,
+            MenuPlace::Main | MenuPlace::OtherList => Place::List,
+            MenuPlace::Elsewhere => Place::Elsewhere,
+        };
         let masked_fresh = std::mem::take(&mut self.close_masked_fresh);
         for (i, p) in pads.iter_mut().enumerate() {
             let z = p.button & TRIGGER_Z != 0;
+            let a_now = p.button & BUTTON_A != 0;
+            let start_now = p.button & BUTTON_START != 0;
+            let back_now = p.button & BUTTON_B != 0;
             let pressed = z && !self.z_before[i];
+            let a_pressed = a_now && !self.a_before[i];
+            let start_pressed = start_now && !self.start_before[i];
+            let back_pressed = back_now && !self.back_before[i];
             self.z_before[i] = z;
-            let back = (self.held[i] | self.close_held[i]) & TRIGGER_Z != 0;
-            if place == Place::Options && pressed {
-                self.held[i] |= TRIGGER_Z;
-                self.ask("Z on the Options list", i);
-            } else if place != Place::Elsewhere && holding && z && !back {
-                self.z_ticks[i] += 1;
-                if self.z_ticks[i] >= HOLD_TICKS {
+            self.a_before[i] = a_now;
+            self.start_before[i] = start_now;
+            self.back_before[i] = back_now;
+            let blocked = self.held[i] | self.close_held[i];
+            let back = blocked & TRIGGER_Z != 0;
+            let mut ext_handled_z = false;
+            if mp != MenuPlace::Elsewhere && ready {
+                let a_edge = a_pressed && (blocked & BUTTON_A == 0);
+                let start_edge = start_pressed && (blocked & BUTTON_START == 0);
+                let confirm_edge = a_edge || start_edge;
+                let back_edge = back_pressed && (blocked & BUTTON_B == 0);
+                let z_edge = pressed && !back;
+                if confirm_edge || back_edge || z_edge {
+                    let action = MenuAction {
+                        port: i,
+                        confirm: confirm_edge,
+                        back: back_edge,
+                        z: z_edge,
+                        hovered_selection: hovered,
+                    };
+                    match on_action(mp, action) {
+                        MenuIntercept::Pass => {}
+                        MenuIntercept::OpenSettings => {
+                            if a_edge {
+                                self.held[i] |= BUTTON_A;
+                            }
+                            if start_edge {
+                                self.held[i] |= BUTTON_START;
+                            }
+                            if back_edge {
+                                self.held[i] |= BUTTON_B;
+                            }
+                            if z_edge {
+                                self.held[i] |= TRIGGER_Z;
+                                ext_handled_z = true;
+                            }
+                            self.ask("extension menu hook", i);
+                        }
+                        MenuIntercept::Consume => {
+                            if a_edge {
+                                self.held[i] |= BUTTON_A;
+                            }
+                            if start_edge {
+                                self.held[i] |= BUTTON_START;
+                            }
+                            if back_edge {
+                                self.held[i] |= BUTTON_B;
+                            }
+                            if z_edge {
+                                self.held[i] |= TRIGGER_Z;
+                                ext_handled_z = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !ext_handled_z {
+                if place == Place::Options && pressed {
                     self.held[i] |= TRIGGER_Z;
-                    self.ask("Z held in the main menu", i);
+                    self.ask("Z on the Options list", i);
+                } else if place != Place::Elsewhere && holding && z && !back {
+                    self.z_ticks[i] += 1;
+                    if self.z_ticks[i] >= HOLD_TICKS {
+                        self.held[i] |= TRIGGER_Z;
+                        self.ask("Z held in the main menu", i);
+                    }
                 }
             }
             if !z
@@ -490,5 +609,92 @@ mod tests {
         h.mask_held(&mut live_fresh);
         assert_eq!(live_fresh[0].button, BUTTON_B);
         assert_eq!(live_fresh[0].stick_x, 90);
+    }
+
+    #[test]
+    fn extension_menu_intercept_opens_settings_and_masks_confirm_until_release() {
+        let mut h = Hooks::default();
+        // Simulate confirming slot 2 (Deflicker) in Options: extension returns OpenSettings.
+        let out = h.apply_at_ext(
+            MenuPlace::Options,
+            2,
+            true,
+            true,
+            pressing(0, BUTTON_A),
+            |place, action| {
+                assert_eq!(place, MenuPlace::Options);
+                assert!(action.confirm);
+                assert_eq!(action.hovered_selection, 2);
+                MenuIntercept::OpenSettings
+            },
+        );
+        assert!(h.asked);
+        assert_eq!(
+            out[0].button, 0,
+            "A must be held back so Deflicker does not open"
+        );
+
+        // Holding A continues to be masked until release.
+        h.asked = false;
+        let held = h.apply_at_ext(
+            MenuPlace::Options,
+            2,
+            true,
+            true,
+            pressing(0, BUTTON_A),
+            |_, _| panic!("held A is not a fresh edge"),
+        );
+        assert_eq!(held[0].button, 0);
+        assert!(!h.asked);
+
+        // Pressing Start while A is still held fires a fresh confirm edge and masks Start too.
+        let both = h.apply_at_ext(
+            MenuPlace::Options,
+            2,
+            true,
+            true,
+            pressing(0, BUTTON_A | BUTTON_START),
+            |place, action| {
+                assert_eq!(place, MenuPlace::Options);
+                assert!(action.confirm);
+                MenuIntercept::Consume
+            },
+        );
+        assert_eq!(both[0].button, 0);
+        assert!(!h.asked);
+
+        // When the menu is on cooldown (`ready == false`), extension hooks do not fire.
+        let _ = h.apply_at_ext(MenuPlace::Main, 0, true, true, pressing(0, 0), |_, _| {
+            MenuIntercept::Pass
+        });
+        let during_cooldown = h.apply_at_ext(
+            MenuPlace::Options,
+            2,
+            false,
+            true,
+            pressing(0, BUTTON_A),
+            |_, _| panic!("extension hook must not fire while game.menu.cooldown > 0"),
+        );
+        assert_eq!(during_cooldown[0].button, BUTTON_A);
+        assert!(!h.asked);
+
+        // Release re-arms, and MenuIntercept::Consume masks without setting `asked`.
+        let _ = h.apply_at_ext(MenuPlace::Main, 0, true, true, pressing(0, 0), |_, _| {
+            MenuIntercept::Pass
+        });
+        let consumed = h.apply_at_ext(
+            MenuPlace::Main,
+            0,
+            true,
+            true,
+            pressing(0, BUTTON_A),
+            |p, a| {
+                assert_eq!(p, MenuPlace::Main);
+                assert!(a.confirm);
+                MenuIntercept::Consume
+            },
+        );
+        assert_eq!(consumed[0].button, 0);
+        assert!(!h.asked);
     }
 }

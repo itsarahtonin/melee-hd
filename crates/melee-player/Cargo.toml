@@ -8,6 +8,17 @@ repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+default = ["bin-resources"]
+# Embeds melee-hd's Windows icon/manifest/GPU exports and macOS 512 MiB main-thread stack flag.
+# Downstream binaries depending on `melee-player` as a library should pass `default-features = false`
+# and embed their own binary resources.
+bin-resources = []
+
+[lib]
+name = "melee_player"
+path = "src/lib.rs"
+
 [[bin]]
 name = "melee-hd"
 path = "src/main.rs"
@@ -61,7 +72,7 @@ libc = "0.2"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
 
-# The first thread's stack (main.rs's `run_on_first_thread`) and the log's file (console.rs);
+# The first thread's stack (lib.rs's `run_on_first_thread`) and the log's file (console.rs);
 # the refresh times' display link (feedback/apple.rs); the system's languages (text.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

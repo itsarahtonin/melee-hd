@@ -3,7 +3,11 @@
 //! laptop drivers read from the export table to run the program on the discrete GPU. Read
 //! back from the built executable's export table with a small PE reader.
 
-#![cfg(all(windows, target_env = "msvc"))]
+#![cfg(all(feature = "bin-resources", windows, target_env = "msvc"))]
+
+/// PE32+ `IMAGE_SUBSYSTEM_WINDOWS_GUI` (no console window on double-click).
+#[cfg(not(debug_assertions))]
+const IMAGE_SUBSYSTEM_WINDOWS_GUI: u16 = 2;
 
 /// The executable's bytes and its sections (virtual address, virtual size, file offset, size
 /// in the file).
@@ -11,6 +15,7 @@ struct Pe {
     bytes: Vec<u8>,
     sections: Vec<(u32, u32, u32, u32)>,
     exports: (u32, u32),
+    subsystem: u16,
 }
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
@@ -32,6 +37,8 @@ impl Pe {
         let optional = coff + 20;
         let optional_size = usize::from(u16_at(&bytes, coff + 16));
         assert_eq!(u16_at(&bytes, optional), 0x20B, "a PE32+ image");
+        // PE32+'s Subsystem field sits 68 bytes into the optional header.
+        let subsystem = u16_at(&bytes, optional + 68);
         // PE32+'s data directories start 112 bytes in; the export table is the first.
         let exports = (
             u32_at(&bytes, optional + 112),
@@ -53,6 +60,7 @@ impl Pe {
             bytes,
             sections,
             exports,
+            subsystem,
         }
     }
 
@@ -111,4 +119,11 @@ fn the_executable_asks_for_the_discrete_gpu() {
         let at = pe.offset(rva);
         assert_eq!(u32_at(&pe.bytes, at), 1, "{name}'s value");
     }
+    #[cfg(not(debug_assertions))]
+    assert_eq!(
+        pe.subsystem, IMAGE_SUBSYSTEM_WINDOWS_GUI,
+        "release melee-hd.exe must use the Windows GUI subsystem"
+    );
+    #[cfg(debug_assertions)]
+    let _ = pe.subsystem;
 }

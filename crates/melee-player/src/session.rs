@@ -48,9 +48,21 @@ pub(crate) fn engine_tick(game: &melee_sim::game::state::Game) -> Duration {
     )
 }
 
+/// Monotonic per-process identifier assigned to each [`Session`] instance so rollback snapshots
+/// cannot be restored across different sessions.
+pub(crate) fn next_session_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// What the player runs and what drives it: the console from power-on with the controllers
 /// ([`power`]), or a match (a replay's recorded inputs, or the command line's for developers).
 pub(crate) struct Session {
+    /// Unique identifier for this session instance.
+    pub(crate) id: u64,
+    /// Monotonic counter incremented whenever a committed tick crosses a scene or live-match
+    /// boundary, binding rollback snapshots to one scene instance even across identical `Phase`s.
+    pub(crate) scene_gen: u64,
     pub(crate) run: power::Run,
     /// The game's executable, whose static data the renderer reads (the default font): shared
     /// with the paced frames, which draw beside a tick ([`SceneRest`]).
@@ -306,6 +318,7 @@ impl Platform {
         &mut self,
         s: &mut melee_sim::game::session::Session,
         pads: melee_sim::input::controller::PadData,
+        menu_hook: Option<&mut dyn crate::ext::TickExtension>,
     ) -> melee_sim::game::vs_match::Frame {
         // A live match whose scene ended hands back in this tick, its game let go: its replay
         // is saved first, however it ended. A non-live scene that started recording without
@@ -317,7 +330,12 @@ impl Platform {
             Some(_) => pads,
             None => {
                 let pads = self.gates.apply(&s.game, pads);
-                self.hooks.apply(&s.game, pads)
+                match menu_hook {
+                    Some(ext) => self.hooks.apply_with_ext(&s.game, pads, |place, action| {
+                        ext.on_menu_action(place, action)
+                    }),
+                    None => self.hooks.apply(&s.game, pads),
+                }
             }
         };
         let (f, next) = {
@@ -635,6 +653,8 @@ impl Session {
         }
         let fp = s.setup.ruleset.fp_mode();
         let mut session = Session {
+            id: next_session_id(),
+            scene_gen: 0,
             run: power::Run::Console(Box::new(s)),
             dol,
             replay: None,
@@ -945,6 +965,8 @@ impl Session {
             );
         }
         Ok(Session {
+            id: next_session_id(),
+            scene_gen: 0,
             run: power::Run::Match(Box::new(m)),
             dol: disc
                 .dol()
@@ -974,6 +996,8 @@ impl Session {
         let mut run = self.run.clone();
         run.game_mut().audio.mix = None;
         Some(Session {
+            id: next_session_id(),
+            scene_gen: 0,
             run,
             dol: self.dol.clone(),
             replay: self.replay.clone(),
@@ -1049,20 +1073,121 @@ impl Session {
         &mut self,
         pads: [melee_sim::input::pad::PadStatus; 4],
     ) -> melee_sim::game::vs_match::Frame {
-        self.tick_with_sink(pads, None)
+        self.tick_inner(pads, None, None)
+    }
+
+    pub(crate) fn tick_with_menu_hook(
+        &mut self,
+        pads: [melee_sim::input::pad::PadStatus; 4],
+        menu_hook: Option<&mut dyn crate::ext::TickExtension>,
+    ) -> melee_sim::game::vs_match::Frame {
+        self.tick_inner(pads, None, menu_hook)
+    }
+
+    /// Whether a legacy non-rollback recorder (`.inputs` session recording or in-game `.slp`
+    /// `Game::recorder`) is attached to this session.
+    pub(crate) fn has_legacy_recorder(&self) -> bool {
+        self.game().recorder.is_some() || self.console.as_ref().is_some_and(|p| p.rec.is_some())
+    }
+
+    fn bump_scene_gen(
+        &mut self,
+        prev_live: bool,
+        prev_phase: melee_sim::game::gm::machine::Phase,
+        prev_ending: i32,
+    ) {
+        if prev_ending != 0
+            || self.in_live_match() != prev_live
+            || self.game().machine.phase != prev_phase
+        {
+            self.scene_gen = self.scene_gen.wrapping_add(1);
+        }
+    }
+
+    /// Replays one simulation tick during rollback without recording session reads, running menu
+    /// gates/hooks, or committing legacy `.slp` replays. When `silent` is `true` (historical
+    /// catch-up ticks `T0..T_now`), audio advances via [`sound::Sound::mix_silent`] without
+    /// queuing PCM or consuming the rollback crossfade seam; when `silent` is `false` (present
+    /// tick `T_now`), memory-card updates commit, `scene_gen` tracks scene transitions, and audio
+    /// is emitted normally with the armed rollback crossfade.
+    pub(crate) fn step_rollback_replay(
+        &mut self,
+        pads: [melee_sim::input::pad::PadStatus; 4],
+        silent: bool,
+    ) -> melee_sim::game::vs_match::Frame {
+        melee_sim::gekko_fp::set_fp_mode(self.fp);
+        let prev_live = self.in_live_match();
+        let prev_phase = self.game().machine.phase;
+        let prev_ending = self.game().scene.ending;
+        let before = self.timeline();
+        let tick = engine_tick(self.game());
+        if !silent && let Some(snd) = &mut self.sound {
+            snd.begin_tick();
+        }
+        let f = match (&mut self.run, &mut self.console) {
+            (power::Run::Console(s), Some(p)) => {
+                let mut live =
+                    power::Live::with_prefetch(&p.disc, &mut p.prefetch, power::Source::Now(pads));
+                let f = power::step(s, &mut live);
+                if !silent
+                    && let (Some(k), Some(card)) =
+                        (&mut p.kept, s.card.as_ref().and_then(|c| c.card()))
+                {
+                    for name in k.update_card(card) {
+                        eprintln!("saved {name}");
+                    }
+                }
+                f
+            }
+            (power::Run::Match(m), _) => m.step(pads),
+            (power::Run::Console(_), None) => unreachable!("a console without its platform"),
+        };
+        self.length = before.zip(self.timeline()).map(|(b, a)| melee_time(b, a));
+        let long = self.length.is_some_and(|l| jit::is_long(l, tick));
+        if let Some(snd) = &mut self.sound {
+            let (game, data) = match &mut self.run {
+                power::Run::Console(s) => (&mut s.game, &s.data),
+                power::Run::Match(m) => (&mut *m.game, &m.data),
+            };
+            if silent {
+                snd.mix_silent(&mut game.audio, data);
+            } else {
+                snd.finish_tick(&mut game.audio, data, long);
+            }
+        }
+        if matches!(self.run, power::Run::Match(_)) {
+            self.ended |= f.ended;
+        }
+        if !silent {
+            self.bump_scene_gen(prev_live, prev_phase, prev_ending);
+        }
+        f
     }
 
     /// [`Session::tick`], optionally forwarding each streamed mid-tick audio chunk to `sink`
     /// (used by real-time audio-hitch tests driving `melee_audio::Simulated`).
+    #[cfg(test)]
     pub(crate) fn tick_with_sink(
         &mut self,
         pads: [melee_sim::input::pad::PadStatus; 4],
+        sink: Option<sound::ChunkSink<'_>>,
+    ) -> melee_sim::game::vs_match::Frame {
+        self.tick_inner(pads, sink, None)
+    }
+
+    fn tick_inner(
+        &mut self,
+        pads: [melee_sim::input::pad::PadStatus; 4],
         mut sink: Option<sound::ChunkSink<'_>>,
+        menu_hook: Option<&mut dyn crate::ext::TickExtension>,
     ) -> melee_sim::game::vs_match::Frame {
         melee_sim::gekko_fp::set_fp_mode(self.fp);
+        let prev_live = self.in_live_match();
+        let prev_phase = self.game().machine.phase;
+        let prev_ending = self.game().scene.ending;
         let before = self.timeline();
         let tick = engine_tick(self.game());
-        let scene_ending = self.game().scene.ending != 0;
+        let scene_ending = prev_ending != 0;
         if let Some(snd) = &mut self.sound {
             snd.begin_tick();
         }
@@ -1088,9 +1213,9 @@ impl Session {
                                 has_sink.then_some(&mut forward as &mut dyn FnMut(&[[i16; 2]])),
                             );
                         };
-                    melee_sim::audio::mix::with_frame_hook(&mut hook, || p.step(s, pads))
+                    melee_sim::audio::mix::with_frame_hook(&mut hook, || p.step(s, pads, menu_hook))
                 } else {
-                    p.step(s, pads)
+                    p.step(s, pads, menu_hook)
                 };
                 // A scene's end isn't the session's; a played-back session's is its last read.
                 if p.feed.as_ref().is_some_and(|(r, n)| *n >= r.len()) {
@@ -1126,6 +1251,7 @@ impl Session {
         if matches!(self.run, power::Run::Match(_)) {
             self.ended |= f.ended;
         }
+        self.bump_scene_gen(prev_live, prev_phase, prev_ending);
         f
     }
 
@@ -1411,6 +1537,7 @@ pub(crate) fn scale_for(
 /// Presentation frame settings the command line or the settings turned on, to the frames, which
 /// do them (`melee_render::cosmetic`, corner-copy resolutions).
 pub(crate) fn cosmetic_frames(frames: &mut Frames, args: &Args) {
+    frames.hsd.no_deflicker = !crate::ext::brand().default_deflicker;
     frames.hsd.no_screen_shake = args.no_screen_shake;
     frames.hsd.pal_stock_icons = args.pal_stock_icons;
     frames.hsd.fod_reflection_ratio = args.fod_reflection_ratio;

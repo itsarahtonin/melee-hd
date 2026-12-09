@@ -3847,6 +3847,8 @@ mod tests {
         cli: Option<Box<crate::comm::Player>>,
     ) -> Session {
         Session {
+            id: crate::session::next_session_id(),
+            scene_gen: 0,
             run: dummy(),
             dol: std::sync::Arc::from([]),
             replay: Some(std::sync::Arc::new(replay)),

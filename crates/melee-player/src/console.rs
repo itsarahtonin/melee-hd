@@ -52,8 +52,9 @@ fn prune_old_logs(folder: &Path, keep: Option<&Path>, now: std::time::SystemTime
                         return None;
                     }
                     let name = e.file_name().into_string().ok()?;
+                    let prefix = format!("{}-", crate::ext::brand().log_stem);
                     let pid = name
-                        .strip_prefix("melee-hd-")
+                        .strip_prefix(&prefix)
                         .and_then(|s| s.strip_suffix(".log"))?;
                     if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
                         return None;
@@ -135,7 +136,7 @@ fn log_file() -> std::io::Result<std::fs::File> {
     let folder = crate::settings::folder().join("logs");
     std::fs::create_dir_all(&folder)?;
     let pid = std::process::id();
-    let path = folder.join(format!("melee-hd-{pid}.log"));
+    let path = folder.join(format!("{}-{pid}.log", crate::ext::brand().log_stem));
     let file = create_locked_log(&path)?;
     #[cfg(target_os = "macos")]
     if let Ok(cloned) = file.try_clone() {

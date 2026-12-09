@@ -1546,6 +1546,8 @@ pub enum Tab {
     Advanced,
     #[allow(dead_code)]
     QuickMatch,
+    /// A custom top-level tab registered by an [`crate::ext::Extension`].
+    Extension(&'static str),
 }
 
 impl Tab {
@@ -1738,6 +1740,9 @@ pub struct Panel {
     saves_dir: std::path::PathBuf,
     /// Pending in-panel confirmation prompt (Restart, Unlock All, Import Save, Change Disc).
     pub confirm: Option<Confirm>,
+    /// True when an active [`crate::ext::TickExtension`] declares `drives_rollback() == true`,
+    /// opting the session out of built-in non-rollback `.slp` and `.inputs` recorders.
+    pub recording_disabled_by_rollback: bool,
     /// Measured `(scroll_rect, footer_rect)` from the last [`Panel::show`] call, for layout tests.
     #[cfg(test)]
     last_layout: Option<(egui::Rect, egui::Rect)>,
@@ -1803,6 +1808,7 @@ impl Panel {
             latency_telemetry: crate::crt_feel::Telemetry::default(),
             saves_dir,
             confirm: None,
+            recording_disabled_by_rollback: false,
             #[cfg(test)]
             last_layout: None,
         };
@@ -2061,12 +2067,15 @@ impl Panel {
         }
     }
 
-    /// The open tab's width, in egui's points: uniform 540 pt across all five settings tabs.
+    /// The open tab's width, in egui's points: uniform 540 pt across all settings tabs.
     fn tab_width(&self) -> f32 {
         match self.tab {
-            Tab::Display | Tab::AudioGame | Tab::Controllers | Tab::Recordings | Tab::Advanced => {
-                540.0
-            }
+            Tab::Display
+            | Tab::AudioGame
+            | Tab::Controllers
+            | Tab::Recordings
+            | Tab::Advanced
+            | Tab::Extension(_) => 540.0,
             Tab::QuickMatch => 640.0,
         }
     }
@@ -2079,7 +2088,18 @@ impl Panel {
     }
 
     /// Lays the panel out; what was pressed, if anything.
+    #[cfg(test)]
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        let mut noop = crate::ext::NoopExtension;
+        self.show_with_ext(ui, &mut noop)
+    }
+
+    /// Lays the panel out, including any extra tabs provided by `ext`.
+    pub fn show_with_ext(
+        &mut self,
+        ui: &mut egui::Ui,
+        ext: &mut dyn crate::ext::Extension,
+    ) -> Option<Action> {
         self.poll_background_scans(ui.ctx());
         clear_context_help(ui.ctx());
         let mut action = None;
@@ -2105,12 +2125,21 @@ impl Panel {
                 ui.set_max_width(width);
                 ui.add_space(12.0);
                 // Top tab bar.
+                let extra_tabs: Vec<crate::ext::TabSpec> = ext.extra_tabs().to_vec();
                 ui.horizontal_wrapped(|ui| {
                     for (tab, name) in Tab::ALL {
                         ui.selectable_value(
                             &mut self.tab,
                             tab,
                             egui::RichText::new(name.get()).heading(),
+                        );
+                        ui.add_space(6.0);
+                    }
+                    for spec in &extra_tabs {
+                        ui.selectable_value(
+                            &mut self.tab,
+                            Tab::Extension(spec.id),
+                            egui::RichText::new(spec.title).heading(),
                         );
                         ui.add_space(6.0);
                     }
@@ -2163,6 +2192,22 @@ impl Panel {
                             Tab::QuickMatch => {
                                 self.quick.show(ui);
                                 None
+                            }
+                            Tab::Extension(id) => {
+                                let mut pctx =
+                                    crate::ext::PanelContext::new(&self.disc, ext.online_locked());
+                                ext.show_tab(ui, id, &mut pctx);
+                                if let Some((msg, ok)) = pctx.message {
+                                    self.message = Some(msg);
+                                    self.message_ok = ok;
+                                }
+                                if pctx.request_restart {
+                                    Some(Action::Restart)
+                                } else if pctx.close_panel {
+                                    Some(Action::Resume)
+                                } else {
+                                    None
+                                }
                             }
                         };
                         if tab.is_some() {
@@ -2224,8 +2269,13 @@ impl Panel {
                     {
                         action = Some(Action::Restart);
                     }
+                    let quit_label = if crate::ext::brand().name == "melee-hd" {
+                        Text::QuitMeleeHd.get().to_owned()
+                    } else {
+                        format!("Quit {}", crate::ext::brand().name)
+                    };
                     if ui
-                        .add(egui::Button::new(Text::QuitMeleeHd.get()).min_size(size))
+                        .add(egui::Button::new(quit_label).min_size(size))
                         .clicked()
                     {
                         action = Some(Action::Quit);
@@ -2267,7 +2317,7 @@ impl Panel {
                 });
             let mut cancel = false;
             let mut accept = false;
-            egui::Window::new("melee-hd")
+            egui::Window::new(&crate::ext::brand().name)
                 .id(egui::Id::new("confirm-modal"))
                 .order(egui::Order::Foreground)
                 .title_bar(false)
@@ -2995,7 +3045,10 @@ impl Panel {
         }
 
         // Replays.
-        let (saves, replays_help, replays_note) = replays_box(self.settings.ruleset, self.running);
+        let (ruleset_saves, replays_help, replays_note) =
+            replays_box(self.settings.ruleset, self.running);
+        let rollback_disables = self.recording_disabled_by_rollback;
+        let saves = ruleset_saves && !rollback_disables;
         {
             let s = &mut self.settings;
             section(ui, Text::SectionReplays.get());
@@ -3058,7 +3111,12 @@ impl Panel {
                     with_help(ui, r, Text::ShowPlayerNamesHelp.get());
                     ui.end_row();
                 });
-            if !saves {
+            if rollback_disables {
+                ui.add_space(4.0);
+                ui.weak(
+                    "Built-in replay recording is disabled while a rollback extension is active.",
+                );
+            } else if !ruleset_saves {
                 ui.add_space(4.0);
                 ui.colored_label(ui.visuals().warn_fg_color, Text::ReplaysVanilla.get());
             }
@@ -3208,7 +3266,11 @@ impl Panel {
                     Text::RecordSessions.get(),
                     Text::RecordSessionsHelp.get(),
                 );
-                let r = ui.checkbox(&mut s.record_sessions, "");
+                let r = if !self.recording_disabled_by_rollback {
+                    ui.checkbox(&mut s.record_sessions, "")
+                } else {
+                    ui.add_enabled(false, egui::Checkbox::new(&mut false, ""))
+                };
                 with_help(ui, r, Text::RecordSessionsHelp.get());
                 ui.end_row();
 
@@ -5111,5 +5173,69 @@ mod tests {
         let taken = panel.take_confirm().expect("confirm payload");
         assert!(matches!(taken.kind, ConfirmKind::ChangeDisc(ref p) if p == "melee.iso"));
         assert!(panel.take_confirm().is_none());
+    }
+
+    #[test]
+    fn extension_tab_renders_at_uniform_width_and_propagates_panel_context() {
+        struct TestExt {
+            tabs: [crate::ext::TabSpec; 1],
+            shown: bool,
+            close: bool,
+        }
+        impl crate::ext::Extension for TestExt {
+            fn extra_tabs(&self) -> &[crate::ext::TabSpec] {
+                &self.tabs
+            }
+            fn show_tab(
+                &mut self,
+                ui: &mut egui::Ui,
+                tab_id: &str,
+                ctx: &mut crate::ext::PanelContext<'_>,
+            ) {
+                assert_eq!(tab_id, "online");
+                assert!(ctx.online_locked());
+                assert_eq!(ctx.disc_path(), "test.iso");
+                ui.label("Online tab body");
+                ctx.set_message("Slippi ready", true);
+                if self.close {
+                    ctx.close_panel();
+                }
+                self.shown = true;
+            }
+            fn online_locked(&self) -> bool {
+                true
+            }
+        }
+
+        let mut panel = Panel::new(Settings::default(), "test.iso".to_owned());
+        panel.open = true;
+        panel.tab = Tab::Extension("online");
+        assert_eq!(panel.tab_width(), 540.0);
+
+        let mut ext = TestExt {
+            tabs: [crate::ext::TabSpec {
+                id: "online",
+                title: "Online",
+            }],
+            shown: false,
+            close: true,
+        };
+        let ctx = crate::ui::context();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut action = None;
+        let mut out = ctx.run_ui(raw, |ui| {
+            action = panel.show_with_ext(ui, &mut ext);
+        });
+        out.textures_delta.clear();
+        assert!(ext.shown);
+        assert_eq!(panel.message.as_deref(), Some("Slippi ready"));
+        assert!(panel.message_ok);
+        assert!(matches!(action, Some(Action::Resume)));
     }
 }
