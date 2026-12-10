@@ -2,9 +2,10 @@
 //! downstream crate with custom [`Brand`], [`Extension`], and [`TickExtension`] implementations.
 
 use melee_player::{
-    Brand, CosmeticOverrides, Extension, FriendlyIndicator, FriendlyKind, GAME_STACK, HudContext,
-    MenuAction, MenuIntercept, MenuPlace, NoopExtension, OnlineMatchConfig, OnlinePlayer,
-    PanelContext, SnapshotError, TabSpec, TickContext, TickExtension, TickOutcome, brand, egui,
+    Brand, CosmeticOverrides, Extension, FriendlyIndicator, FriendlyKind, GAME_STACK,
+    HeadlessConsoleSession, HeadlessStep, HudContext, MenuAction, MenuIntercept, MenuPlace,
+    NoopExtension, OnlineMatchConfig, OnlinePlayer, PanelContext, SnapshotError, TabSpec,
+    TickContext, TickExtension, TickOutcome, brand, egui,
 };
 
 struct DemoTick {
@@ -46,7 +47,13 @@ impl Extension for DemoExt {
 
     fn paint_hud(&mut self, ctx: &egui::Context, hud: &mut HudContext<'_>) {
         self.hud_calls += 1;
-        let _ = (ctx, hud.menu_place, hud.aspect, hud.tick);
+        let _ = (
+            ctx,
+            hud.menu_place,
+            hud.aspect,
+            hud.tick,
+            hud.settings_dir(),
+        );
     }
 
     fn extra_tabs(&self) -> &[TabSpec] {
@@ -189,6 +196,7 @@ fn library_extension_surface_compiles_and_exposes_defaults() {
         stocks: 4,
         minutes: 8,
         teams: false,
+        pause_allowed: true,
         rng_seed: 0x1234_5678,
         frozen_ps: true,
         match_id: "mode.direct-test".to_owned(),
@@ -197,6 +205,18 @@ fn library_extension_surface_compiles_and_exposes_defaults() {
         record_slp: true,
     };
     assert_eq!(sample_cfg.players.len(), 2);
+    assert!(sample_cfg.pause_allowed);
+    let _headless_boot: fn(
+        &std::path::Path,
+        melee_player::melee_sim::game::ruleset::Ruleset,
+    ) -> Result<HeadlessConsoleSession, String> = HeadlessConsoleSession::boot;
+    let _headless_step: fn(
+        &mut HeadlessConsoleSession,
+        &mut dyn TickExtension,
+        [melee_player::melee_sim::input::pad::PadStatus; 4],
+        bool,
+    ) -> HeadlessStep = HeadlessConsoleSession::step_with;
+    NoopExtension.init(std::path::PathBuf::new());
     assert_ne!(
         SnapshotError::SessionKindMismatch,
         SnapshotError::SceneBoundaryCrossed

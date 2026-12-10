@@ -194,9 +194,10 @@ pub(crate) use session::{bench_follow, replay_fp};
 
 pub use egui;
 pub use ext::{
-    Brand, CosmeticOverrides, Extension, FriendlyIndicator, FriendlyKind, HudContext, MenuAction,
-    MenuIntercept, MenuPlace, NoopExtension, OnlineMatchConfig, OnlinePlayer, PanelContext,
-    Snapshot, SnapshotError, TabSpec, TickContext, TickExtension, TickOutcome, brand,
+    Brand, CosmeticOverrides, Extension, FriendlyIndicator, FriendlyKind, HeadlessConsoleSession,
+    HeadlessStep, HudContext, MenuAction, MenuIntercept, MenuPlace, NoopExtension,
+    OnlineMatchConfig, OnlinePlayer, PanelContext, Snapshot, SnapshotError, TabSpec, TickContext,
+    TickExtension, TickOutcome, brand,
 };
 pub use melee_input;
 pub use melee_render;
@@ -7415,6 +7416,7 @@ fn run_inner(
     mut opened_disc: Option<Disc>,
     mut ext: Box<dyn ext::Extension>,
 ) -> ExitCode {
+    ext.init(settings::folder());
     if let Some(path) = &args.settings_shot {
         let gpu = present::Gpu::new();
         let _watchdog = present::start_watchdog(&gpu, present::saver().clone());

@@ -198,6 +198,8 @@ pub struct OnlineMatchConfig {
     pub minutes: u8,
     /// Whether Teams mode (2v2) is enabled.
     pub teams: bool,
+    /// Whether in-game pausing is permitted (`false` for Ranked/Unranked, `true` for Direct).
+    pub pause_allowed: bool,
     /// Synchronized initial RNG seed agreed over Slippi netplay.
     pub rng_seed: u32,
     /// Whether Slippi's Frozen Pokémon Stadium toggle is enabled.
@@ -277,6 +279,11 @@ impl<'a> HudContext<'a> {
     pub fn open_tab(&mut self, tab_id: &'static str) {
         self.open_panel = true;
         self.open_tab = Some(tab_id);
+    }
+
+    /// Active settings directory for the current [`Brand`] and build channel.
+    pub fn settings_dir(&self) -> PathBuf {
+        crate::settings::folder()
     }
 
     pub(crate) fn take_open_request(&mut self) -> (bool, Option<&'static str>) {
@@ -636,7 +643,7 @@ impl<'a> TickContext<'a> {
             })
             .collect();
         let mut rules = melee_sim::game::gm::vs_mode::GameRules::vs(cfg.stocks, cfg.minutes);
-        rules.pause = 0;
+        rules.pause = u8::from(cfg.pause_allowed);
         rules.friendly_fire = u8::from(cfg.teams);
         let prefs = melee_sim::game::gm::vs_mode::GamePrefs {
             item_freq: 0xFF,
@@ -698,21 +705,158 @@ impl<'a> TickContext<'a> {
 
     /// Exits an active live match started via [`TickContext::start_online_match`] and restores
     /// the saved menus session and its ruleset FP mode cleanly. Returns `true` if a live match
-    /// was exited.
+    /// was exited; always resyncs `Session::fp` / `gekko_fp` to the active console FP mode even
+    /// if the live match had already handed back naturally.
     pub fn exit_online_match(&mut self) -> bool {
-        let restored_fp = {
+        let (exited, active_fp) = {
             let Run::Console(s) = &mut self.session.run else {
                 return false;
             };
-            if !s.exit_online_match() {
-                return false;
-            }
-            s.setup.ruleset.fp_mode()
+            let exited = s.exit_online_match();
+            (exited, s.active_fp_mode())
         };
-        self.session.fp = restored_fp;
-        melee_sim::gekko_fp::set_fp_mode(restored_fp);
-        self.session.scene_gen = self.session.scene_gen.wrapping_add(1);
-        true
+        self.session.fp = active_fp;
+        melee_sim::gekko_fp::set_fp_mode(active_fp);
+        if exited {
+            self.session.scene_gen = self.session.scene_gen.wrapping_add(1);
+        }
+        exited
+    }
+}
+
+/// Result of one [`HeadlessConsoleSession::step_with`] call, reporting whether a simulation
+/// frame ran (vs stalled) alongside the [`TickContext`] flags set by the [`TickExtension`].
+pub struct HeadlessStep {
+    /// Produced simulation frame, or `None` when [`TickExtension::step`] returned
+    /// [`TickOutcome::Stall`].
+    pub frame: Option<Frame>,
+    /// Whether the extension rolled back during this tick.
+    pub rolled_back: bool,
+    /// Whether the extension requested opening the Settings overlay.
+    pub open_panel: bool,
+}
+
+/// Minimal headless console session wrapper for downstream integration tests that drive a real
+/// [`TickExtension`] through [`TickContext`] (`start_online_match`, rollback snapshots, silent/
+/// present replays, `TickOutcome::Stall`, and `exit_online_match`) without opening a window.
+///
+/// Must be booted and stepped on a thread with at least [`crate::GAME_STACK`] bytes of stack on
+/// Windows and Linux (Melee's simulation recursion depth).
+pub struct HeadlessConsoleSession {
+    session: Session,
+    delay: melee_input::Delay,
+    tick: u64,
+}
+
+impl HeadlessConsoleSession {
+    /// Boots a headless console session from `disc_path` with `ruleset` (mute audio, no legacy
+    /// session or `.slp` recording).
+    pub fn boot(
+        disc_path: &std::path::Path,
+        ruleset: melee_sim::game::ruleset::Ruleset,
+    ) -> Result<Self, String> {
+        let disc = melee_data::disc::Disc::open(disc_path).map_err(|e| format!("disc: {e}"))?;
+        let ruleset_arg = match ruleset {
+            melee_sim::game::ruleset::Ruleset::Vanilla => "vanilla",
+            melee_sim::game::ruleset::Ruleset::Slippi => "slippi",
+        };
+        let args = crate::cli::parse_args_os(
+            [
+                "--power-on",
+                "--mute",
+                "--no-session-record",
+                "--no-record",
+                "--ruleset",
+                ruleset_arg,
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect(),
+        )?;
+        let session = Session::open_with_disc(&args, Some(disc))?;
+        Ok(Self {
+            session,
+            delay: melee_input::Delay::new(0),
+            tick: 0,
+        })
+    }
+
+    /// Drives one simulation tick through `ext` using the same [`TickContext`] and [`TickOutcome`]
+    /// dispatch as the live player loop (`Run` advances `delay` and calls `tick_with_menu_hook`;
+    /// `Handled` advances `delay` with the extension's frame; `Stall` leaves `delay` and `tick`
+    /// unadvanced).
+    pub fn step_with(
+        &mut self,
+        ext: &mut dyn TickExtension,
+        raw_pads: [PadStatus; 4],
+        panel_open: bool,
+    ) -> HeadlessStep {
+        let peeked = self.delay.peek(raw_pads);
+        let mut ctx = TickContext::new(&mut self.session, raw_pads, peeked, panel_open, self.tick);
+        let outcome = ext.step(&mut ctx);
+        let rolled_back = ctx.rolled_back;
+        let open_panel = ctx.open_panel;
+        match outcome {
+            TickOutcome::Run(p) => {
+                let _ = self.delay.apply(raw_pads);
+                let frame = self.session.tick_with_menu_hook(p, Some(ext));
+                self.tick += 1;
+                HeadlessStep {
+                    frame: Some(frame),
+                    rolled_back,
+                    open_panel,
+                }
+            }
+            TickOutcome::Handled(frame) => {
+                let _ = self.delay.apply(raw_pads);
+                self.tick += 1;
+                HeadlessStep {
+                    frame: Some(frame),
+                    rolled_back,
+                    open_panel,
+                }
+            }
+            TickOutcome::Stall => HeadlessStep {
+                frame: None,
+                rolled_back,
+                open_panel,
+            },
+        }
+    }
+
+    /// Recycles a [`Frame`]'s buffers back into the underlying session.
+    pub fn recycle(&mut self, frame: Frame) {
+        self.session.recycle(frame);
+    }
+
+    /// Shared view of the live simulation state.
+    pub fn game(&self) -> &Game {
+        self.session.game()
+    }
+
+    /// Mutable access to the live simulation state.
+    pub fn game_mut(&mut self) -> &mut Game {
+        self.session.game_mut()
+    }
+
+    /// Whether a live match (such as an online match) is currently active.
+    pub fn in_live_match(&self) -> bool {
+        self.session.in_live_match()
+    }
+
+    /// Active `gekko_fp` rounding mode tracked by the session.
+    pub fn fp_mode(&self) -> melee_sim::gekko_fp::FpMode {
+        self.session.fp
+    }
+
+    /// Total non-stalled ticks advanced so far.
+    pub fn tick_count(&self) -> u64 {
+        self.tick
+    }
+
+    /// Monotonic scene generation counter tracked for rollback invariants.
+    pub fn scene_gen(&self) -> u64 {
+        self.session.scene_gen
     }
 }
 
@@ -748,6 +892,11 @@ pub trait TickExtension: Send {
 /// `Send` is required so [`crate::run`] can spawn the 512 MiB simulation stack thread on Windows
 /// and Linux before entering the event loop.
 pub trait Extension: Send {
+    /// Called once on startup with the resolved settings directory for the active [`Brand`] and
+    /// build channel, before [`Extension::take_tick_extension`], `--settings-shot`, or the first
+    /// rendered frame.
+    fn init(&mut self, _settings_dir: PathBuf) {}
+
     /// Optional tick-thread hook taken when the player starts. Return `None` for zero tick-path
     /// overhead (the default).
     fn take_tick_extension(&mut self) -> Option<Box<dyn TickExtension>> {
@@ -1140,6 +1289,7 @@ mod tests {
                 stocks: 4,
                 minutes: 8,
                 teams: false,
+                pause_allowed: false,
                 rng_seed: 0xCAFE_BABE,
                 frozen_ps: true,
                 match_id: "mode.direct-test-1".to_owned(),
@@ -1211,32 +1361,58 @@ mod tests {
     fn online_match_forces_slippi_fp_and_restores_on_exit() {
         crate::on_game_stack(|| {
             use melee_sim::game::roster;
+            use melee_sim::game::ruleset::Ruleset;
+            use melee_sim::gekko_fp::FpMode;
 
-            let Some(disc) = crate::predict_tests::disc() else {
+            let Some(disc_path) = std::env::var_os("SSBM_DISC").map(PathBuf::from) else {
                 return;
             };
-            let args = crate::parse_args_from(
-                [
-                    "--power-on",
-                    "--mute",
-                    "--no-session-record",
-                    "--no-record",
-                    "--ruleset",
-                    "vanilla",
-                ]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-            )
-            .expect("args");
-            let mut session = Session::open_with_disc(&args, Some(disc)).expect("console boot");
+            let mut headless =
+                HeadlessConsoleSession::boot(&disc_path, Ruleset::Vanilla).expect("vanilla boot");
             let neutral = [PadStatus::default(); 4];
-            let _ = session.tick(neutral);
-            assert_eq!(session.fp, melee_sim::gekko_fp::FpMode::Hardware);
-            assert_eq!(
-                melee_sim::gekko_fp::fp_mode(),
-                melee_sim::gekko_fp::FpMode::Hardware
-            );
+
+            struct OnlineHarnessExt {
+                cfg: OnlineMatchConfig,
+                step_idx: u32,
+                saw_stall: bool,
+                checked_pause: bool,
+            }
+            impl TickExtension for OnlineHarnessExt {
+                fn drives_rollback(&self) -> bool {
+                    true
+                }
+                fn step(&mut self, ctx: &mut TickContext<'_>) -> TickOutcome {
+                    self.step_idx += 1;
+                    match self.step_idx {
+                        1 => TickOutcome::Run(ctx.pads()),
+                        2 => {
+                            ctx.start_online_match(&self.cfg)
+                                .expect("start online match from vanilla");
+                            assert_eq!(melee_sim::gekko_fp::fp_mode(), FpMode::Slippi);
+                            assert!(!ctx.game().vs.start.disable_pausing);
+                            self.checked_pause = true;
+                            TickOutcome::Run(ctx.pads())
+                        }
+                        3 => {
+                            self.saw_stall = true;
+                            TickOutcome::Stall
+                        }
+                        4 => {
+                            let frame = ctx.step_replay_present(ctx.pads()).expect("present step");
+                            TickOutcome::Handled(frame)
+                        }
+                        5 => {
+                            assert!(ctx.exit_online_match());
+                            assert_eq!(melee_sim::gekko_fp::fp_mode(), FpMode::Hardware);
+                            // A second call after the match has already ended still keeps FP synced.
+                            assert!(!ctx.exit_online_match());
+                            assert_eq!(melee_sim::gekko_fp::fp_mode(), FpMode::Hardware);
+                            TickOutcome::Run(ctx.pads())
+                        }
+                        _ => TickOutcome::Run(ctx.pads()),
+                    }
+                }
+            }
 
             let cfg = OnlineMatchConfig {
                 stage: roster::stage("fd").expect("fd").vs_kind(),
@@ -1269,6 +1445,7 @@ mod tests {
                 stocks: 4,
                 minutes: 8,
                 teams: false,
+                pause_allowed: true,
                 rng_seed: 0xDEAD_BEEF,
                 frozen_ps: true,
                 match_id: "mode.direct-fp-test".to_owned(),
@@ -1277,30 +1454,58 @@ mod tests {
                 record_slp: false,
             };
 
-            {
-                let mut ctx = TickContext::new(&mut session, neutral, neutral, false, 1);
-                ctx.start_online_match(&cfg).expect("start online match");
-                assert_eq!(
-                    melee_sim::gekko_fp::fp_mode(),
-                    melee_sim::gekko_fp::FpMode::Slippi
-                );
-            }
-            assert_eq!(session.fp, melee_sim::gekko_fp::FpMode::Slippi);
-            let _ = session.tick(neutral);
-            assert_eq!(
-                melee_sim::gekko_fp::fp_mode(),
-                melee_sim::gekko_fp::FpMode::Slippi
-            );
+            let mut ext = OnlineHarnessExt {
+                cfg,
+                step_idx: 0,
+                saw_stall: false,
+                checked_pause: false,
+            };
 
-            {
-                let mut ctx = TickContext::new(&mut session, neutral, neutral, false, 2);
-                assert!(ctx.exit_online_match());
-                assert_eq!(
-                    melee_sim::gekko_fp::fp_mode(),
-                    melee_sim::gekko_fp::FpMode::Hardware
-                );
+            // Step 1: offline vanilla tick runs in Hardware FP.
+            let s1 = headless.step_with(&mut ext, neutral, false);
+            assert!(s1.frame.is_some());
+            headless.recycle(s1.frame.unwrap());
+            assert_eq!(headless.fp_mode(), FpMode::Hardware);
+            assert_eq!(headless.tick_count(), 1);
+
+            // Step 2: start_online_match + live tick inside melee-sim must enforce Slippi FP
+            // even though the console's offline ruleset is Vanilla.
+            let s2 = headless.step_with(&mut ext, neutral, false);
+            assert!(s2.frame.is_some());
+            headless.recycle(s2.frame.unwrap());
+            assert!(headless.in_live_match());
+            assert_eq!(headless.fp_mode(), FpMode::Slippi);
+            assert_eq!(headless.tick_count(), 2);
+            if let Run::Console(s) = &headless.session.run {
+                assert_eq!(s.active_fp_mode(), FpMode::Slippi);
+                let _g = s.fp_guard();
+                assert_eq!(melee_sim::gekko_fp::fp_mode(), FpMode::Slippi);
+            } else {
+                panic!("expected console session");
             }
-            assert_eq!(session.fp, melee_sim::gekko_fp::FpMode::Hardware);
+
+            // Step 3: Stall does not advance tick_count.
+            let s3 = headless.step_with(&mut ext, neutral, false);
+            assert!(s3.frame.is_none());
+            assert!(ext.saw_stall);
+            assert_eq!(headless.tick_count(), 2);
+
+            // Step 4: Handled rollback-present step runs in Slippi FP.
+            let s4 = headless.step_with(&mut ext, neutral, false);
+            assert!(s4.frame.is_some());
+            headless.recycle(s4.frame.unwrap());
+            assert_eq!(headless.fp_mode(), FpMode::Slippi);
+            assert_eq!(headless.tick_count(), 3);
+
+            // Step 5: exit_online_match restores Hardware FP.
+            let s5 = headless.step_with(&mut ext, neutral, false);
+            assert!(s5.frame.is_some());
+            headless.recycle(s5.frame.unwrap());
+            assert!(ext.checked_pause);
+            assert!(!headless.in_live_match());
+            assert_eq!(headless.fp_mode(), FpMode::Hardware);
+            assert_eq!(melee_sim::gekko_fp::fp_mode(), FpMode::Hardware);
+            assert_eq!(headless.tick_count(), 4);
         });
     }
 

@@ -824,13 +824,15 @@ impl Session {
     /// ([`Session::render`]). When the last tick ended its scene, the modes' loops first run
     /// to the next scene.
     pub fn step_tick(&mut self, console: &mut dyn Console) -> (Frame, bool) {
-        let _fp = super::vs_match::FpModeGuard::enter(self.setup.ruleset.fp_mode());
         if self.aside.is_some() {
             if self.game.scene.ending == 0 {
+                let _fp = super::vs_match::FpModeGuard::enter(self.active_fp_mode());
                 return self.live_tick(console);
             }
+            let _fp = super::vs_match::FpModeGuard::enter(self.active_fp_mode());
             self.hand_back();
         }
+        let _fp = super::vs_match::FpModeGuard::enter(self.setup.ruleset.fp_mode());
         let stepped = self.with_card(|s| {
             if s.game.scene.ending != 0 {
                 s.enter_next_scene(console);
@@ -857,6 +859,7 @@ impl Session {
         });
         let Some((t, render)) = stepped else {
             // The scene entered is a live match's: its first tick is the match's.
+            let _fp = super::vs_match::FpModeGuard::enter(self.active_fp_mode());
             return self.live_tick(console);
         };
         // A song a scene started mid-scene (the sound test's): its reads come after the tick.
@@ -2902,6 +2905,7 @@ impl Session {
             game: &self.game,
             skip_tail_check: !self.live_model,
         };
+        let _fp = super::vs_match::FpModeGuard::enter(gekko_fp::FpMode::Slippi);
         let console = std::cell::RefCell::new(console);
         let mut m = super::vs_match::Match::start_reusing(
             &settings,
@@ -2951,10 +2955,22 @@ impl Session {
         true
     }
 
-    /// Enters this session's `gekko_fp` mode for direct simulation calls outside `boot`/`step_tick`/`render`,
-    /// restoring the caller's prior mode when the guard drops.
+    /// The `gekko_fp` rounding mode that applies to the currently running scene: `FpMode::Slippi`
+    /// while an active Slippi live match is running in `self.aside` (even when the console's
+    /// offline settings selected `Ruleset::Vanilla`), otherwise `self.setup.ruleset.fp_mode()`.
+    #[inline]
+    pub fn active_fp_mode(&self) -> gekko_fp::FpMode {
+        if self.aside.is_some() && self.game.rules.is_slippi() {
+            gekko_fp::FpMode::Slippi
+        } else {
+            self.setup.ruleset.fp_mode()
+        }
+    }
+
+    /// Enters this session's active `gekko_fp` mode for direct simulation calls outside
+    /// `boot`/`step_tick`/`render`, restoring the caller's prior mode when the guard drops.
     pub fn fp_guard(&self) -> super::vs_match::FpModeGuard {
-        super::vs_match::FpModeGuard::enter(self.setup.ruleset.fp_mode())
+        super::vs_match::FpModeGuard::enter(self.active_fp_mode())
     }
 
     /// Takes a frame's buffers back once the frontend is done with it, so later frames fill
@@ -2979,7 +2995,7 @@ impl Session {
 
     /// The frame's display pass after [`Session::step_tick`]: its draw commands.
     pub fn render(&mut self) -> Vec<crate::hsd::display::Draw> {
-        let _fp = super::vs_match::FpModeGuard::enter(self.setup.ruleset.fp_mode());
+        let _fp = super::vs_match::FpModeGuard::enter(self.active_fp_mode());
         if self.aside.is_some() {
             // A live match's, as playback's match renders ([`super::vs_match::Match::render`]);
             // the pass's wait can take the pad alarm.

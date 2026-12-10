@@ -1120,6 +1120,16 @@ impl Session {
             || self.console.as_ref().is_some_and(|p| p.rec.is_some())
     }
 
+    fn sync_console_fp(&mut self) {
+        if let power::Run::Console(s) = &self.run {
+            let active = s.active_fp_mode();
+            if self.fp != active {
+                self.fp = active;
+                melee_sim::gekko_fp::set_fp_mode(active);
+            }
+        }
+    }
+
     fn bump_scene_gen(
         &mut self,
         prev_live: bool,
@@ -1132,6 +1142,7 @@ impl Session {
         {
             self.scene_gen = self.scene_gen.wrapping_add(1);
         }
+        self.sync_console_fp();
     }
 
     /// Replays one simulation tick during rollback without recording session reads, running menu
@@ -1145,6 +1156,7 @@ impl Session {
         pads: [melee_sim::input::pad::PadStatus; 4],
         silent: bool,
     ) -> melee_sim::game::vs_match::Frame {
+        self.sync_console_fp();
         melee_sim::gekko_fp::set_fp_mode(self.fp);
         let prev_live = self.in_live_match();
         let prev_phase = self.game().machine.phase;
@@ -1211,6 +1223,7 @@ impl Session {
         mut sink: Option<sound::ChunkSink<'_>>,
         menu_hook: Option<&mut dyn crate::ext::TickExtension>,
     ) -> melee_sim::game::vs_match::Frame {
+        self.sync_console_fp();
         melee_sim::gekko_fp::set_fp_mode(self.fp);
         let prev_live = self.in_live_match();
         let prev_phase = self.game().machine.phase;
