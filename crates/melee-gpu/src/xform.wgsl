@@ -502,7 +502,7 @@ fn transform(v: u32) -> Output {
     let mv = out.mv;
     let p = 0x1020u;
     if reg(p + 6u) == 0u {
-        // Each component opaque to the adds it feeds (`screen`, the depth word's z + w).
+        // Each component opaque to the adds it feeds (`screen`).
         out.clip = vec4<f32>(
             o(o(f(reg(p)) * mv.x) + o(f(reg(p + 1u)) * mv.z)),
             o(o(f(reg(p + 2u)) * mv.y) + o(f(reg(p + 3u)) * mv.z)),
@@ -623,7 +623,8 @@ fn gpu_position(vp: Viewport, clip: vec4<f32>, at: vec3<f32>) -> vec4<f32> {
         x = o(clip.x * vp.wd) / 320.0;
         y = o(-clip.y * vp.ht) / 264.0;
     }
-    return vec4<f32>(x, y, clip.z + w, w);
+    // Reversed-Z (`-clip.z / w` in [0, 1], near = 1, far = 0) avoids `clip.z + w` cancellation.
+    return vec4<f32>(x, y, -clip.z, w);
 }
 
 fn le_word(c: vec4<u32>) -> u32 {

@@ -204,8 +204,8 @@ pub(crate) struct PipelineKey {
     pub(crate) write_alpha: bool,
     pub(crate) depth_compare: Option<u32>,
     pub(crate) depth_write: bool,
-    /// The fragment shader promises a depth no nearer than the rasterized one
-    /// (`early_depth_test(greater_equal)`), so the GPU can drop fragments its depth test would
+    /// The fragment shader promises a reversed depth no nearer than the rasterized one
+    /// (`early_depth_test(less_equal)`), so the GPU can drop fragments its depth test would
     /// fail before shading them.
     pub(crate) early_z: bool,
     pub(crate) vertices: Vertices,
@@ -616,16 +616,17 @@ pub(crate) fn make_pipeline(
     })
 }
 
+/// Reversed-Z depth compare for GX's BP 0x40 compare function (larger depth buffer value = nearer).
 fn compare_function(func: u32) -> wgpu::CompareFunction {
     use wgpu::CompareFunction as C;
     match func {
         0 => C::Never,
-        1 => C::Less,
+        1 => C::Greater,
         2 => C::Equal,
-        3 => C::LessEqual,
-        4 => C::Greater,
+        3 => C::GreaterEqual,
+        4 => C::Less,
         5 => C::NotEqual,
-        6 => C::GreaterEqual,
+        6 => C::LessEqual,
         _ => C::Always,
     }
 }

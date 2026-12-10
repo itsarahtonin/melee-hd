@@ -31,8 +31,13 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
     let px = (x * p.width / 640u + (x + 1u) * p.width / 640u) / 2u;
     let py = y * p.scale + p.scale / 2u;
     let d = textureLoad(depth, vec2<i32>(i32(px), i32(py)), 0);
-    // The depth buffer holds z as (z + 1.5) / 2^24 below 2^23 - 1 and (z + 1) / 2^24 from
-    // there (gx.wgsl's `efb_depth`), exactly, so this is z.
-    let z = u32(clamp(floor(d * 16777216.0 - 1.0), 0.0, 16777215.0));
+    // Reversed depth: r = 0xFFFFFF - z is stored as 0 at r = 0, (r - 0.5) / 2^24 below 2^23,
+    // and (r - 1) / 2^24 from there (gx.wgsl's `efb_depth`), exactly, so this recovers z.
+    let r = select(
+        u32(clamp(floor(d * 16777216.0) + 1.0, 0.0, 16777215.0)),
+        0u,
+        d <= 0.0,
+    );
+    let z = 16777215u - r;
     return vec4<u32>(z >> 16u, (z >> 8u) & 0xFFu, z & 0xFFu, 255u);
 }

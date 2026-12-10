@@ -529,7 +529,7 @@ pub(crate) fn generate(
     if mode == crate::MODE_CLEAR {
         s.push_str("@fragment\n");
         if early_z {
-            s.push_str("@early_depth_test(greater_equal)\n");
+            s.push_str("@early_depth_test(less_equal)\n");
         }
         s.push_str("fn fs_main(in: Varyings) -> Out {\n");
         s.push_str("    var out: Out;\n");
@@ -726,11 +726,11 @@ pub(crate) fn generate(
     // Fragment entry point.
     s.push_str("@fragment\n");
     if early_z {
-        s.push_str("@early_depth_test(greater_equal)\n");
+        s.push_str("@early_depth_test(less_equal)\n");
     }
     s.push_str("fn fs_main(in: Varyings) -> Out {\n");
     s.push_str("    var out: Out;\n");
-    s.push_str("    let screen_z = st.depth.y + opaque(st.depth.x * (in.pos.z - 1.0));\n");
+    s.push_str("    let screen_z = st.depth.y - opaque(st.depth.x * in.pos.z);\n");
     if zop != 0 {
         s.push_str("    var z = i32(clamp(screen_z, 0.0, 16777215.0));\n");
         s.push_str("    let raster_z = z;\n");

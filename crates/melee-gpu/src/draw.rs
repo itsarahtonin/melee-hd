@@ -618,7 +618,9 @@ impl Renderer {
         } else {
             (clip[0] * vp.wd / hw, -clip[1] * vp.ht / hh)
         };
-        [x, y, clip[2] + w, w]
+        // Reversed-Z (`-clip.z / w` in [0, 1], near = 1, far = 0) avoids the f32 cancellation
+        // `clip.z + w` suffers at far distances (e.g. Dream Land 64 Star KO camera, w > 512).
+        [x, y, -clip[2], w]
     }
 
     /// Draws what's batched into the EFB, after the pending clear, resolving the multisampled EFB

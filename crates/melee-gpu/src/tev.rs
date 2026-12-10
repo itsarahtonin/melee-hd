@@ -368,7 +368,7 @@ pub(crate) struct Maker {
     /// gx.wgsl's module, the uber shader's pipelines' (`UBER` jobs) and every specialized
     /// pipeline's vertex stage.
     pub uber: wgpu::ShaderModule,
-    /// gx.wgsl with its fragment shader promising depth_greater, for the early z pipelines:
+    /// gx.wgsl with its fragment shader promising depth_less, for the early z pipelines:
     /// where the device has `SHADER_EARLY_DEPTH_TEST` (Vulkan), the EFB has one sample a pixel
     /// and `MELEE_EARLY_Z` isn't 0.
     pub uber_early: Option<wgpu::ShaderModule>,
@@ -2393,7 +2393,7 @@ mod tests {
     }
 
     /// Specialized fragment WGSL omits the vertex entry points and compiles cleanly to SPIR-V
-    /// both with and without `@early_depth_test(greater_equal)` and anisotropy, omitting runtime
+    /// both with and without `@early_depth_test(less_equal)` and anisotropy, omitting runtime
     /// bounds/div checks when `ShaderRuntimeChecks::unchecked()` is passed.
     #[test]
     fn specialized_fragment_compiles_to_spirv() {

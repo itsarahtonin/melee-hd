@@ -654,7 +654,7 @@ impl Renderer {
             assert_eq!(source.matches("\nfn fs_main(").count(), 1);
             let source = source.replace(
                 "\nfn fs_main(",
-                "\n@early_depth_test(greater_equal)\nfn fs_main(",
+                "\n@early_depth_test(less_equal)\nfn fs_main(",
             );
             // SAFETY: as `module`'s.
             unsafe {

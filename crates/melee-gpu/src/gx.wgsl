@@ -101,13 +101,18 @@ struct Out {
     @builtin(frag_depth) depth: f32,
 }
 
-/// The EFB's 24-bit depth `z` as the depth buffer holds it: (z + 1.5) / 2^24 below 2^23 - 1,
-/// (z + 1) / 2^24 from there. Exact in f32, strictly increasing and at most 1, so every depth
-/// test compares as the EFB's integers do; and never below the rasterized depth the shader
+/// The EFB's 24-bit depth `z` as the reversed depth buffer holds it: with `r = 0xFFFFFF - z`,
+/// 0 at r = 0 (far), (r - 0.5) / 2^24 below 2^23, and (r - 1) / 2^24 from there. Exact in f32,
+/// strictly decreasing in `z` and in [0, 1], so every reversed depth test compares as the EFB's
+/// integers do; and never above (nearer than) the reversed rasterized depth `in.pos.z` the shader
 /// computes `z` from (with GXSetViewport's z range 0 to 1, checked for every f32 depth, the
-/// multiply-add fused or not), which lets the early z pipelines promise depth_greater.
+/// multiply-add fused or not), which lets the early z pipelines promise depth_less.
 fn efb_depth(z: i32) -> f32 {
-    return (f32(z) + select(1.0, 1.5, z < 8388607)) / 16777216.0;
+    let r = 16777215 - z;
+    if r == 0 {
+        return 0.0;
+    }
+    return (f32(r) - select(1.0, 0.5, r < 8388608)) / 16777216.0;
 }
 
 fn bp(i: u32) -> u32 {
@@ -549,10 +554,11 @@ fn fs_main(in: Varyings) -> Out {
     // it the EFB's width for the console's 640).
     let ex = i32(in.pos.x) * 640 / i32(max(st.mode.w >> 4u, 1u));
     let ey = i32(in.pos.y) / i32(max(st.mode.w & 15u, 1u));
-    // Screen z from the GPU's, then as the EFB holds it. The product is kept apart from the add
-    // (`opaque`): NVIDIA's Vulkan compiler fused them, a depth unit off the CPU's in places, and
-    // Metal's fast maths may too (depth_tests' `the_gpu_writes_the_cpu_s_depth`).
-    let screen_z = st.depth.y + opaque(st.depth.x * (in.pos.z - 1.0));
+    // Screen z from the GPU's reversed depth (`in.pos.z = -clip.z / w`), then as the EFB holds
+    // it. The product is kept apart from the sub (`opaque`): NVIDIA's Vulkan compiler fused them,
+    // a depth unit off the CPU's in places, and Metal's fast maths may too (depth_tests'
+    // `the_gpu_writes_the_cpu_s_depth`).
+    let screen_z = st.depth.y - opaque(st.depth.x * in.pos.z);
     var z = i32(clamp(screen_z, 0.0, 16777215.0));
     let raster_z = z;
     if st.mode.x == 3u {

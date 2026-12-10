@@ -23,9 +23,13 @@ pub fn initial_clear_state() -> State {
     s
 }
 
-/// The EFB's 24-bit depth `z` as the depth buffer holds it, as gx.wgsl's `efb_depth`.
+/// The EFB's 24-bit depth `z` as the reversed depth buffer holds it, as gx.wgsl's `efb_depth`.
 pub(crate) fn efb_depth(z: u32) -> f32 {
-    (z as f32 + if z < 0x7F_FFFF { 1.5 } else { 1.0 }) / 16_777_216.0
+    let r = 0xFF_FFFFu32.saturating_sub(z);
+    if r == 0 {
+        return 0.0;
+    }
+    (r as f32 - if r < 0x80_0000 { 0.5 } else { 1.0 }) / 16_777_216.0
 }
 
 /// One value the EFB holds everywhere outside a rectangle drawn in since it was cleared whole.
@@ -79,7 +83,8 @@ impl Known {
         Known {
             color: Outside::new([0; 4]),
             alpha: Some(0),
-            depth: Outside::new(0),
+            // New depth targets hold 0.0, which in reversed-Z is `efb_depth(0xFF_FFFF)`.
+            depth: Outside::new(0xFF_FFFF),
         }
     }
 }

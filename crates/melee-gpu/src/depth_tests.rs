@@ -1,7 +1,7 @@
-//! The depth buffer's encoding of the EFB's depth (`efb_depth`, as gx.wgsl's): exact and
-//! strictly increasing, so depth tests compare as the EFB's integers do, and never nearer than
-//! the rasterized depth gx.wgsl computes it from, which the early z pipelines promise the GPU
-//! (`early_depth_test(greater_equal)`).
+//! The reversed depth buffer's encoding of the EFB's depth (`efb_depth`, as gx.wgsl's): exact and
+//! strictly decreasing in `z`, so reversed depth tests compare as the EFB's integers do, and never
+//! nearer (greater) than the reversed rasterized depth gx.wgsl computes it from, which the early z
+//! pipelines promise the GPU (`early_depth_test(less_equal)`).
 
 use super::efb_depth;
 
@@ -10,24 +10,32 @@ use super::efb_depth;
 const Z_RANGE: f32 = 16_777_215.0;
 const FAR_Z: f32 = 16_777_215.0;
 
-/// What gx.wgsl writes for the rasterized depth `p`: unfused, or with the multiply-add fused,
-/// as the GPU's compiler may make it.
+/// What gx.wgsl writes for the reversed rasterized depth `p` (`-clip.z / w` in `[0, 1]`): unfused,
+/// or with the multiply-add fused, as the GPU's compiler may make it.
 fn written(p: f32, fused: bool) -> f32 {
     let screen_z = if fused {
-        Z_RANGE.mul_add(p - 1.0, FAR_Z)
+        (-Z_RANGE).mul_add(p, FAR_Z)
     } else {
-        FAR_Z + Z_RANGE * (p - 1.0)
+        FAR_Z - Z_RANGE * p
     };
     efb_depth(screen_z.clamp(0.0, 16_777_215.0) as u32)
 }
 
 #[test]
-fn encoding_is_exact_and_increasing() {
-    let mut last = -1.0f32;
+fn encoding_is_exact_and_decreasing() {
+    let mut last = 2.0f32;
     for z in 0..1u32 << 24 {
         let d = efb_depth(z);
-        let exact = (f64::from(z) + if z < 0x7F_FFFF { 1.5 } else { 1.0 }) / 16_777_216.0;
-        assert!(f64::from(d) == exact && d > last && d <= 1.0, "z {z:#x}");
+        let r = 0xFF_FFFFu32 - z;
+        let exact = if r == 0 {
+            0.0
+        } else {
+            (f64::from(r) - if r < 0x80_0000 { 0.5 } else { 1.0 }) / 16_777_216.0
+        };
+        assert!(
+            f64::from(d) == exact && d < last && (0.0..=1.0).contains(&d),
+            "z {z:#x}"
+        );
         last = d;
     }
 }
@@ -36,7 +44,7 @@ fn check_depths(step: usize) {
     for bits in (0..=1.0f32.to_bits()).step_by(step) {
         let p = f32::from_bits(bits);
         for fused in [false, true] {
-            assert!(written(p, fused) >= p, "depth {p:e} (fused {fused})");
+            assert!(written(p, fused) <= p, "depth {p:e} (fused {fused})");
         }
     }
 }
@@ -46,10 +54,58 @@ fn written_depth_is_never_nearer_than_rasterized() {
     check_depths(61);
 }
 
-/// What gx.wgsl writes, on the GPU, for flat quads at random rasterized depths with random z
-/// ranges and far z: the CPU's depth, unfused, bit for bit. gx.wgsl keeps the product apart from
-/// the add (`opaque`), so no compiler fuses it, and Metal's fast maths (which may also reorder)
-/// is checked on CI's macOS runner. Skips without a GPU adapter, or on a software one.
+/// At Star KO distances (`w > 512`, `near = 0.1`, `far = 16384.0`), two surfaces separated by only
+/// ~0.05 world units (Dream Land 64's foreground ponds at Y = 0.068509 above the grass at
+/// Y = 0.015625) stay strictly ordered in `gpu_position` (`-clip.z / w`) instead of suffering
+/// `clip.z + w` f32 cancellation.
+#[test]
+fn reversed_z_preserves_far_near_coplanar_order() {
+    use melee_gx::xform::Viewport;
+    use crate::Renderer;
+
+    let near = 0.1f32;
+    let far = 16_384.0f32;
+    let p4 = -near / (far - near);
+    let p5 = -far * near / (far - near);
+    let vp = Viewport {
+        wd: 320.0,
+        ht: -240.0,
+        z_range: Z_RANGE,
+        x_orig: 662.0,
+        y_orig: 582.0,
+        far_z: FAR_Z,
+    };
+    let off = (342.0, 342.0);
+    // Eye-space separation ~0.02 world units across w = 512..600 (straddling 2^9 where `clip.z + w`
+    // loses a full bit of precision and flips 24-bit Z order).
+    for step in 0..90 {
+        let w_grass = 512.0 + step as f32;
+        let w_pond = w_grass - 0.02;
+        let to_z = |w: f32| {
+            let cz = (p4 * (-w) + p5) * f32::from_bits(0x3F7F_FFFE);
+            let clip = [0.0, 0.0, cz, w];
+            let pos = Renderer::gpu_position(clip, vp.screen(clip), off, &vp);
+            let ndc_z = pos[2] / pos[3];
+            let screen_z = FAR_Z - Z_RANGE * ndc_z;
+            screen_z.clamp(0.0, Z_RANGE) as u32
+        };
+        let z_grass = to_z(w_grass);
+        let z_pond = to_z(w_pond);
+        assert!(
+            z_pond <= z_grass,
+            "w={w_grass}: nearer pond z={z_pond} fell behind grass z={z_grass}"
+        );
+        assert!(
+            efb_depth(z_pond) >= efb_depth(z_grass),
+            "w={w_grass}: reversed depth order inverted"
+        );
+    }
+}
+
+/// What gx.wgsl writes, on the GPU, for flat quads at random reversed rasterized depths with
+/// random z ranges and far z: the CPU's depth, unfused, bit for bit. gx.wgsl keeps the product
+/// apart from the sub (`opaque`), so no compiler fuses it, and Metal's fast maths (which may also
+/// reorder) is checked on CI's macOS runner. Skips without a GPU adapter, or on a software one.
 #[test]
 fn the_gpu_writes_the_cpu_s_depth() {
     use crate::tev_tests::{Rng, read_depth, renderer};
@@ -121,7 +177,7 @@ fn the_gpu_writes_the_cpu_s_depth() {
                 count: 6,
                 scissor: [0, 0, EFB_WIDTH, EFB_HEIGHT],
             });
-            let z = (far + range * (p - 1.0)).clamp(0.0, 16_777_215.0) as u32;
+            let z = (far - range * p).clamp(0.0, 16_777_215.0) as u32;
             want.push(((cx * CELL + 5, cy * CELL + 5), p, range, far, efb_depth(z)));
         }
         r.flush();
