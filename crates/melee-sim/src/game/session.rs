@@ -2921,6 +2921,14 @@ impl Session {
         );
         m.game.objs.display.state_only = self.game.objs.display.state_only;
         m.game.cosmetic = self.game.cosmetic.clone();
+        if let Some(c) = m.game.audio.clock.as_mut() {
+            c.online_1to1 = true;
+            c.pads = 0;
+            c.ticks_left = 0;
+        }
+        m.game
+            .pads
+            .flush_queue(crate::input::controller::Flush::Throwaway);
         let cache = self.game.audio.dvd.clone();
         let cache_clock = self.game.audio.clock.clone();
         let console_at = super::live::ConsoleAt::of(&self.game);

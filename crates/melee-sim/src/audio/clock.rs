@@ -301,6 +301,11 @@ pub struct Clock {
     /// Ticks left in the scene loop's current round (it ticks once per sample it found
     /// queued).
     pub ticks_left: u32,
+    /// Slippi online 1:1 mode (`Session::start_online_match`): every engine tick takes exactly
+    /// one caller-supplied `[PadStatus; 4]` and renders once per VI round, never letting the
+    /// simulated 60.000 Hz hardware pad alarm lap 59.940 Hz VI to double-tick or pre-queue stale
+    /// duplicate polls. Always `false` for offline console sessions, replays, and oracle checks.
+    pub online_1to1: bool,
     /// The scene loop sleeps until a retrace wakes it.
     pub woken: bool,
     /// HSD's two frame buffers (`HSD_VIStatus`'s `xfb`): how many copied frames wait to show
@@ -1082,11 +1087,16 @@ impl Clock {
             while self.pads == 0 {
                 self.lb_wait(f);
             }
-            self.ticks_left = self.pads.min(PAD_QUEUE);
+            if self.online_1to1 {
+                self.ticks_left = 1;
+                self.pads = 1;
+            } else {
+                self.ticks_left = self.pads.min(PAD_QUEUE);
+            }
             self.lb_wait(f);
         }
         self.ticks_left -= 1;
-        self.pads -= 1;
+        self.pads = if self.online_1to1 { 0 } else { self.pads - 1 };
         // `HSD_PerfSetStartTime`.
         self.perf_start = self.now;
         self.read(TICK_READ, f);
@@ -1418,6 +1428,9 @@ impl Clock {
         // `HSD_PerfSetCPUTime`.
         self.perf_current[0] = self.perf_time();
         self.read(TICK_READ, f);
+        if self.online_1to1 {
+            self.pads = 0;
+        }
     }
 }
 

@@ -303,6 +303,9 @@ fn queue_alarm_polls(r: &mut Running, taking: u32, polls: &mut dyn FnMut() -> Pa
     let Some(c) = r.game.audio.clock.as_ref() else {
         return;
     };
+    if c.online_1to1 {
+        return;
+    }
     let want = c.pads + taking;
     let fired = want.saturating_sub(u32::from(r.game.pads.lib.qcount));
     for _ in 0..fired {
@@ -329,6 +332,9 @@ pub fn alarm_rumble_catch_up(game: &mut Game, data: &melee_data::archive::Archiv
     let Some(c) = game.audio.clock.as_ref() else {
         return;
     };
+    if c.online_1to1 {
+        return;
+    }
     let p = &mut game.pads;
     let due = c.pads.saturating_sub(u32::from(p.lib.qcount));
     for _ in p.rumble_ahead..due {

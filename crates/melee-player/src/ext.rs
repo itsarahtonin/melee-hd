@@ -1714,6 +1714,245 @@ mod tests {
     }
 
     #[test]
+    fn online_match_keeps_1to1_pads_renders_and_rollback_across_2100_ticks() {
+        crate::on_game_stack(|| {
+            use melee_sim::game::roster;
+            use melee_sim::game::ruleset::Ruleset;
+            use melee_sim::state_eq::StateEq as _;
+
+            let Some(disc_path) = std::env::var_os("SSBM_DISC").map(PathBuf::from) else {
+                return;
+            };
+            let mut headless =
+                HeadlessConsoleSession::boot(&disc_path, Ruleset::Vanilla).expect("vanilla boot");
+
+            let cfg = OnlineMatchConfig {
+                stage: roster::stage("fd").expect("fd").vs_kind(),
+                players: vec![
+                    OnlinePlayer {
+                        port: 0,
+                        character: roster::character("fox").expect("fox").vs_kind(),
+                        costume: 0,
+                        kind: 0,
+                        cpu_level: 0,
+                        team: 0,
+                        nametag: [0; 8],
+                        display_name: "Fox".to_owned(),
+                        connect_code: "FOX#001".to_owned(),
+                        slippi_uid: String::new(),
+                    },
+                    OnlinePlayer {
+                        port: 1,
+                        character: roster::character("marth").expect("marth").vs_kind(),
+                        costume: 0,
+                        kind: 0,
+                        cpu_level: 0,
+                        team: 1,
+                        nametag: [0; 8],
+                        display_name: "Marth".to_owned(),
+                        connect_code: "MRT#002".to_owned(),
+                        slippi_uid: String::new(),
+                    },
+                ],
+                stocks: 4,
+                minutes: 8,
+                teams: false,
+                pause_allowed: false,
+                rng_seed: 0x2468_ACE0,
+                frozen_ps: true,
+                match_id: "mode.direct-1to1-test".to_owned(),
+                game_number: 1,
+                tiebreak_number: 0,
+                record_slp: true,
+            };
+
+            fn pads_for_tick(t: u32) -> [PadStatus; 4] {
+                let mut pads = [PadStatus::default(); 4];
+                // Bounded inside Melee's radius-80 circle clamp (`clamp_stick_min = 0`) so
+                // `master[p].stick_x`/`stick_y` equal the exact raw inputs on every tick, while
+                // oscillating around 0 so neither fighter walks off FD over 2,100 ticks.
+                let x = ((t % 61) as i8) - 30;
+                let y = (((t / 61) % 31) as i8) - 15;
+                pads[0].stick_x = x;
+                pads[0].stick_y = y;
+                pads[1].stick_x = -x;
+                pads[1].stick_y = -y;
+                pads
+            }
+
+            enum Action {
+                Present([PadStatus; 4]),
+                RollbackAcrossLap {
+                    snap: Box<Snapshot>,
+                    snap_frame: i32,
+                    true_seq: Vec<[PadStatus; 4]>,
+                },
+            }
+
+            struct Online1to1Ext {
+                cfg: OnlineMatchConfig,
+                started: bool,
+                action: Option<Action>,
+            }
+            impl TickExtension for Online1to1Ext {
+                fn drives_rollback(&self) -> bool {
+                    true
+                }
+                fn step(&mut self, ctx: &mut TickContext<'_>) -> TickOutcome {
+                    if !self.started {
+                        ctx.start_online_match(&self.cfg)
+                            .expect("start online match");
+                        self.started = true;
+                    }
+                    match self.action.take().expect("action queued") {
+                        Action::Present(pads) => {
+                            let frame = ctx.step_replay_present(pads).expect("present online tick");
+                            TickOutcome::Handled(frame)
+                        }
+                        Action::RollbackAcrossLap {
+                            snap,
+                            snap_frame,
+                            true_seq,
+                        } => {
+                            ctx.restore_snapshot(&snap)
+                                .expect("restore before mispredict");
+                            assert!(
+                                ctx.game_mut()
+                                    .recorder
+                                    .as_deref_mut()
+                                    .expect("rollback recorder")
+                                    .rollback_to(snap_frame + 1, false)
+                            );
+                            let mut wrong = [PadStatus::default(); 4];
+                            wrong[0].stick_x = 70;
+                            wrong[1].stick_x = -70;
+                            for _ in 0..6 {
+                                ctx.step_replay_silent(wrong).expect("mispredict tick");
+                            }
+
+                            ctx.restore_snapshot(&snap)
+                                .expect("restore for true replay");
+                            assert!(
+                                ctx.game_mut()
+                                    .recorder
+                                    .as_deref_mut()
+                                    .expect("rollback recorder")
+                                    .rollback_to(snap_frame + 1, false)
+                            );
+                            for &pads in &true_seq[..true_seq.len() - 1] {
+                                ctx.step_replay_silent(pads).expect("silent replay tick");
+                            }
+                            let frame = ctx
+                                .step_replay_present(*true_seq.last().expect("last true pad"))
+                                .expect("present replay tick");
+                            TickOutcome::Handled(frame)
+                        }
+                    }
+                }
+            }
+
+            let mut ext = Online1to1Ext {
+                cfg,
+                started: false,
+                action: None,
+            };
+
+            let neutral = [PadStatus::default(); 4];
+            let mut nonzero_pcm_around_1941 = 0usize;
+            let mut snap_1938: Option<(Snapshot, i32)> = None;
+
+            for t in 0..2100u32 {
+                if t == 1938 {
+                    let rec_frame = headless
+                        .game()
+                        .recorder
+                        .as_deref()
+                        .expect("recorder")
+                        .frame();
+                    snap_1938 = Some((Snapshot::capture(&headless.session), rec_frame));
+                }
+
+                let expected = pads_for_tick(t);
+                ext.action = Some(Action::Present(expected));
+                let step = headless.step_with(&mut ext, neutral, false);
+                let frame = step.frame.expect("online frame");
+                assert!(
+                    !frame.draws.is_empty(),
+                    "online tick {t} skipped render (empty draws)"
+                );
+                headless.recycle(frame);
+
+                assert!(
+                    headless.in_live_match(),
+                    "online match ended unexpectedly at tick {t}"
+                );
+                let game = headless.game();
+                assert_eq!(
+                    game.pads.lib.qcount, 0,
+                    "tick {t} left stale queued polls in pad queue"
+                );
+                assert_eq!(
+                    game.pads.rumble_ahead, 0,
+                    "tick {t} advanced rumble_ahead out of 1:1 sync"
+                );
+                for (port, exp) in expected.iter().enumerate().take(2) {
+                    assert_eq!(
+                        game.pads.master[port].stick_x, exp.stick_x,
+                        "tick {t} port {port} stick_x mismatch (stale/duplicate pad?)"
+                    );
+                    assert_eq!(
+                        game.pads.master[port].stick_y, exp.stick_y,
+                        "tick {t} port {port} stick_y mismatch (stale/duplicate pad?)"
+                    );
+                }
+                let clock = game.audio.clock.as_ref().expect("online audio clock");
+                assert!(clock.online_1to1);
+                assert_eq!(clock.ticks_left, 0, "tick {t} left ticks_left != 0");
+                assert_eq!(clock.pads, 0, "tick {t} left clock.pads != 0");
+
+                if (1920..1970).contains(&t) {
+                    let samples = headless.session.sound.as_ref().expect("sound").samples();
+                    nonzero_pcm_around_1941 +=
+                        samples.iter().filter(|&&[l, r]| l != 0 || r != 0).count();
+                }
+
+                if t == 1945 {
+                    let ref_snap_1946 = Snapshot::capture(&headless.session);
+                    let (snap, snap_frame) = snap_1938.take().expect("snap_1938");
+                    let true_seq: Vec<_> = (1938..=1945).map(pads_for_tick).collect();
+                    ext.action = Some(Action::RollbackAcrossLap {
+                        snap: Box::new(snap),
+                        snap_frame,
+                        true_seq,
+                    });
+                    let rb_step = headless.step_with(&mut ext, neutral, false);
+                    let rb_frame = rb_step.frame.expect("rollback present frame");
+                    assert!(
+                        !rb_frame.draws.is_empty(),
+                        "rollback present tick at 1945 skipped render"
+                    );
+                    headless.recycle(rb_frame);
+
+                    let after_rb_snap = Snapshot::capture(&headless.session);
+                    let (Run::Console(ref_s), Run::Console(rb_s)) =
+                        (&ref_snap_1946.run, &after_rb_snap.run)
+                    else {
+                        panic!("expected console sessions");
+                    };
+                    if let Some(diff) = rb_s.game.state_diff(&ref_s.game) {
+                        panic!("rollback across frame ~1941 boundary diverged at game{diff}");
+                    }
+                }
+            }
+
+            assert!(
+                nonzero_pcm_around_1941 > 0,
+                "online match produced zero non-silent PCM across ticks 1920..1970"
+            );
+        });
+    }
+
+    #[test]
     fn copy_cstr_truncates_on_utf8_char_boundary() {
         let s = "あいうえお"; // 5 * 3 = 15 bytes
         let out: [u8; 8] = copy_cstr(s);
