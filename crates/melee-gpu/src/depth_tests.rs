@@ -60,8 +60,8 @@ fn written_depth_is_never_nearer_than_rasterized() {
 /// `clip.z + w` f32 cancellation.
 #[test]
 fn reversed_z_preserves_far_near_coplanar_order() {
-    use melee_gx::xform::Viewport;
     use crate::Renderer;
+    use melee_gx::xform::Viewport;
 
     let near = 0.1f32;
     let far = 16_384.0f32;
