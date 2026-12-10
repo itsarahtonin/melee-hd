@@ -217,6 +217,8 @@ fn library_extension_surface_compiles_and_exposes_defaults() {
         [melee_player::melee_sim::input::pad::PadStatus; 4],
         bool,
     ) -> HeadlessStep = HeadlessConsoleSession::step_with;
+    let _headless_shutdown: fn(&mut HeadlessConsoleSession, &mut dyn TickExtension) =
+        HeadlessConsoleSession::shutdown;
     NoopExtension.init(std::path::PathBuf::new());
     assert_ne!(
         SnapshotError::SessionKindMismatch,

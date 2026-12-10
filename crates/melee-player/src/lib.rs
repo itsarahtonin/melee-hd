@@ -7967,6 +7967,11 @@ fn run_inner(
     // Drain any in-flight scene load even if `run_app` returned without calling `exiting()`, so
     // the live `Session` is moved back into `app.session` and dropped cleanly below.
     app.drain_loading();
+    if let (Some(ext), Some(session)) = (app.tick_ext.as_mut(), app.session.as_mut()) {
+        let neutral = [melee_sim::input::pad::PadStatus::default(); 4];
+        let mut ctx = ext::TickContext::new(session, neutral, neutral, false, app.ticks);
+        ext.on_shutdown(&mut ctx);
+    }
     // Drop both active and set-aside sessions first so their recordings and in-progress replays
     // save cleanly (and aren't double-saved by `save_all()`) before joining any GPU threads that
     // may be wedged after a driver fault.

@@ -865,6 +865,14 @@ impl HeadlessConsoleSession {
         }
     }
 
+    /// Invokes [`TickExtension::on_shutdown`] against the still-live session, mirroring the live
+    /// player's shutdown hook immediately before `Session` is dropped.
+    pub fn shutdown(&mut self, ext: &mut dyn TickExtension) {
+        let neutral = [PadStatus::default(); 4];
+        let mut ctx = TickContext::new(&mut self.session, neutral, neutral, false, self.tick);
+        ext.on_shutdown(&mut ctx);
+    }
+
     /// Recycles a [`Frame`]'s buffers back into the underlying session.
     pub fn recycle(&mut self, frame: Frame) {
         self.session.recycle(frame);
@@ -926,6 +934,11 @@ pub trait TickExtension: Send {
     fn step(&mut self, ctx: &mut TickContext<'_>) -> TickOutcome {
         TickOutcome::Run(ctx.pads())
     }
+
+    /// Called once on player shutdown while a session is still live, immediately before `Session`
+    /// is dropped. Extensions owning rollback-aware recording can flush an in-progress `.slp`
+    /// replay here.
+    fn on_shutdown(&mut self, _ctx: &mut TickContext<'_>) {}
 }
 
 /// Main-thread UI and lifecycle extension hook implemented by downstream players.
@@ -1610,6 +1623,7 @@ mod tests {
                 started: bool,
                 explicit_predict: bool,
                 exit_now: bool,
+                shutdown_saw_live_match: bool,
             }
             impl TickExtension for AudioAndPadsExt {
                 fn drives_rollback(&self) -> bool {
@@ -1638,6 +1652,9 @@ mod tests {
                         .expect("present online tick");
                     TickOutcome::Handled(frame)
                 }
+                fn on_shutdown(&mut self, ctx: &mut TickContext<'_>) {
+                    self.shutdown_saw_live_match = ctx.in_live_match();
+                }
             }
 
             let mut ext = AudioAndPadsExt {
@@ -1645,6 +1662,7 @@ mod tests {
                 started: false,
                 explicit_predict: true,
                 exit_now: false,
+                shutdown_saw_live_match: false,
             };
 
             // Physical raw input on adapter port 2 (index 1) must never leak into predicted_pads.
@@ -1679,6 +1697,10 @@ mod tests {
                 nonzero_samples > 0,
                 "online match produced zero non-silent PCM samples across 100 ticks"
             );
+
+            // Verify on_shutdown fires with the live match still active (for mid-match .slp flush).
+            headless.shutdown(&mut ext);
+            assert!(ext.shutdown_saw_live_match);
 
             // Exit online match and verify menus audio mixer & Hardware FP restore cleanly.
             ext.exit_now = true;
