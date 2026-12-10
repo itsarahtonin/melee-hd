@@ -313,19 +313,9 @@ impl Painter {
         self.pending_deltas.append(deltas);
     }
 
-    /// Runs the panel over a frame's input, over the game dimmed, with the wait's meter over it
-    /// ([`Painter::wait`], whose Cancel sets [`Painter::cancel`]): what was pressed, and what to
-    /// paint.
-    pub fn run(
-        &mut self,
-        panel: &mut Panel,
-        input: egui::RawInput,
-    ) -> (Option<Action>, egui::FullOutput) {
-        let mut noop = crate::ext::NoopExtension;
-        self.run_with_ext(panel, input, &mut noop)
-    }
-
-    /// [`Painter::run`] with extra tabs and hooks supplied by `ext`.
+    /// Runs the panel over a frame's input (with extra tabs and hooks supplied by `ext`), over the
+    /// game dimmed, with the wait's meter over it ([`Painter::wait`], whose Cancel sets
+    /// [`Painter::cancel`]): what was pressed, and what to paint.
     pub fn run_with_ext(
         &mut self,
         panel: &mut Panel,
@@ -961,6 +951,7 @@ impl Window {
 /// Draws the panel offscreen at `size` and saves it as a PNG, without a window, over `under`
 /// (a frame presented as the window presents it) or black. With `wait`, the panel has a wait's
 /// meter over it.
+#[cfg(test)]
 pub fn shot(
     gpu: &Gpu,
     panel: &mut Panel,
@@ -968,6 +959,19 @@ pub fn shot(
     under: Option<&melee_gpu::Frame>,
     size: (u32, u32),
     path: &Path,
+) -> std::io::Result<()> {
+    let mut noop = crate::ext::NoopExtension;
+    shot_with_ext(gpu, panel, wait, under, size, path, &mut noop)
+}
+
+pub fn shot_with_ext(
+    gpu: &Gpu,
+    panel: &mut Panel,
+    wait: Option<View>,
+    under: Option<&melee_gpu::Frame>,
+    size: (u32, u32),
+    path: &Path,
+    ext: &mut dyn crate::ext::Extension,
 ) -> std::io::Result<()> {
     let (w, h) = size;
     let max_dim = gpu.device.limits().max_texture_dimension_2d;
@@ -1036,7 +1040,7 @@ pub fn shot(
     // The Recordings tab's rows are read meanwhile, for up to a few seconds.
     let until = Instant::now() + Duration::from_secs(5);
     for i in 0.. {
-        let (_, out) = painter.run(panel, input());
+        let (_, out) = painter.run_with_ext(panel, input(), ext);
         paint(&mut painter, out);
         // A meter fades in over a few frames.
         let settled = i >= if painter.wait.is_some() { 30 } else { 1 };
@@ -1045,7 +1049,7 @@ pub fn shot(
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let (_, out) = painter.run(panel, input());
+    let (_, out) = painter.run_with_ext(panel, input(), ext);
     paint(&mut painter, out);
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("panel shot"),

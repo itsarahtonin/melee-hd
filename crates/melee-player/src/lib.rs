@@ -7466,13 +7466,14 @@ fn run_inner(
         }) {
             melee_gpu::lost::hang_next(op);
         }
-        let shot = ui::shot(
+        let shot = ui::shot_with_ext(
             &gpu,
             &mut panel,
             wait,
             None,
             args.size,
             std::path::Path::new(path),
+            &mut *ext,
         );
         drop(inputs);
         return match shot {

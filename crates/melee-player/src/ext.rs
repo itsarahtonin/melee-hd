@@ -595,10 +595,17 @@ impl<'a> TickContext<'a> {
 
     /// Launches a Slippi online live match directly from a console session (setting the menus
     /// aside untouched) using the negotiated `cfg`.
+    ///
+    /// Forces `FpMode::Slippi` before spawning the match (even if the user's offline settings
+    /// selected `Ruleset::Vanilla`) so every spawn, tick, and rollback matches Slippi Dolphin
+    /// bit-for-bit; [`TickContext::exit_online_match`] restores the console ruleset's FP mode.
     pub fn start_online_match(&mut self, cfg: &OnlineMatchConfig) -> Result<(), String> {
-        let (Run::Console(s), Some(p)) = (&mut self.session.run, &mut self.session.console) else {
+        if !matches!(
+            (&self.session.run, &self.session.console),
+            (Run::Console(_), Some(_))
+        ) {
             return Err("start_online_match requires a console session".to_owned());
-        };
+        }
         if cfg.players.len() < 2 || cfg.players.len() > 4 {
             return Err(format!(
                 "online match requires 2 to 4 players, got {}",
@@ -665,27 +672,47 @@ impl<'a> TickContext<'a> {
             Some(online),
         );
         let record = cfg.record_slp.then_some(setup);
-        let mut live = crate::power::Live::with_prefetch(
-            &p.disc,
-            &mut p.prefetch,
-            crate::power::Source::Now([PadStatus::default(); 4]),
-        );
-        s.start_online_match(&replay_start, cfg.frozen_ps, record, &mut live)?;
+        let prev_fp = self.session.fp;
+        self.session.fp = melee_sim::gekko_fp::FpMode::Slippi;
+        melee_sim::gekko_fp::set_fp_mode(melee_sim::gekko_fp::FpMode::Slippi);
+        let result = {
+            let (Run::Console(s), Some(p)) = (&mut self.session.run, &mut self.session.console)
+            else {
+                unreachable!("checked console session above");
+            };
+            let mut live = crate::power::Live::with_prefetch(
+                &p.disc,
+                &mut p.prefetch,
+                crate::power::Source::Now([PadStatus::default(); 4]),
+            );
+            s.start_online_match(&replay_start, cfg.frozen_ps, record, &mut live)
+        };
+        if let Err(e) = result {
+            self.session.fp = prev_fp;
+            melee_sim::gekko_fp::set_fp_mode(prev_fp);
+            return Err(e);
+        }
         self.session.scene_gen = self.session.scene_gen.wrapping_add(1);
         Ok(())
     }
 
     /// Exits an active live match started via [`TickContext::start_online_match`] and restores
-    /// the saved menus session cleanly. Returns `true` if a live match was exited.
+    /// the saved menus session and its ruleset FP mode cleanly. Returns `true` if a live match
+    /// was exited.
     pub fn exit_online_match(&mut self) -> bool {
-        let Run::Console(s) = &mut self.session.run else {
-            return false;
+        let restored_fp = {
+            let Run::Console(s) = &mut self.session.run else {
+                return false;
+            };
+            if !s.exit_online_match() {
+                return false;
+            }
+            s.setup.ruleset.fp_mode()
         };
-        let exited = s.exit_online_match();
-        if exited {
-            self.session.scene_gen = self.session.scene_gen.wrapping_add(1);
-        }
-        exited
+        self.session.fp = restored_fp;
+        melee_sim::gekko_fp::set_fp_mode(restored_fp);
+        self.session.scene_gen = self.session.scene_gen.wrapping_add(1);
+        true
     }
 }
 
@@ -1177,6 +1204,103 @@ mod tests {
                 assert!(ctx.exit_online_match());
                 assert!(!ctx.in_live_match());
             }
+        });
+    }
+
+    #[test]
+    fn online_match_forces_slippi_fp_and_restores_on_exit() {
+        crate::on_game_stack(|| {
+            use melee_sim::game::roster;
+
+            let Some(disc) = crate::predict_tests::disc() else {
+                return;
+            };
+            let args = crate::parse_args_from(
+                [
+                    "--power-on",
+                    "--mute",
+                    "--no-session-record",
+                    "--no-record",
+                    "--ruleset",
+                    "vanilla",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            )
+            .expect("args");
+            let mut session = Session::open_with_disc(&args, Some(disc)).expect("console boot");
+            let neutral = [PadStatus::default(); 4];
+            let _ = session.tick(neutral);
+            assert_eq!(session.fp, melee_sim::gekko_fp::FpMode::Hardware);
+            assert_eq!(
+                melee_sim::gekko_fp::fp_mode(),
+                melee_sim::gekko_fp::FpMode::Hardware
+            );
+
+            let cfg = OnlineMatchConfig {
+                stage: roster::stage("fd").expect("fd").vs_kind(),
+                players: vec![
+                    OnlinePlayer {
+                        port: 0,
+                        character: roster::character("fox").expect("fox").vs_kind(),
+                        costume: 0,
+                        kind: 0,
+                        cpu_level: 0,
+                        team: 0,
+                        nametag: [0; 8],
+                        display_name: "Fox".to_owned(),
+                        connect_code: "FOX#001".to_owned(),
+                        slippi_uid: String::new(),
+                    },
+                    OnlinePlayer {
+                        port: 1,
+                        character: roster::character("marth").expect("marth").vs_kind(),
+                        costume: 0,
+                        kind: 0,
+                        cpu_level: 0,
+                        team: 1,
+                        nametag: [0; 8],
+                        display_name: "Marth".to_owned(),
+                        connect_code: "MRT#002".to_owned(),
+                        slippi_uid: String::new(),
+                    },
+                ],
+                stocks: 4,
+                minutes: 8,
+                teams: false,
+                rng_seed: 0xDEAD_BEEF,
+                frozen_ps: true,
+                match_id: "mode.direct-fp-test".to_owned(),
+                game_number: 1,
+                tiebreak_number: 0,
+                record_slp: false,
+            };
+
+            {
+                let mut ctx = TickContext::new(&mut session, neutral, neutral, false, 1);
+                ctx.start_online_match(&cfg).expect("start online match");
+                assert_eq!(
+                    melee_sim::gekko_fp::fp_mode(),
+                    melee_sim::gekko_fp::FpMode::Slippi
+                );
+            }
+            assert_eq!(session.fp, melee_sim::gekko_fp::FpMode::Slippi);
+            let _ = session.tick(neutral);
+            assert_eq!(
+                melee_sim::gekko_fp::fp_mode(),
+                melee_sim::gekko_fp::FpMode::Slippi
+            );
+
+            {
+                let mut ctx = TickContext::new(&mut session, neutral, neutral, false, 2);
+                assert!(ctx.exit_online_match());
+                assert_eq!(
+                    melee_sim::gekko_fp::fp_mode(),
+                    melee_sim::gekko_fp::FpMode::Hardware
+                );
+            }
+            assert_eq!(session.fp, melee_sim::gekko_fp::FpMode::Hardware);
         });
     }
 
