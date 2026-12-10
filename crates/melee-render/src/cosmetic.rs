@@ -676,18 +676,14 @@ pub fn center_align_2p_hud(game: &Game, g: GObjId) -> Option<Mtx34> {
     if count != 2 {
         return None;
     }
-    let hud = game.hud.raw_parts();
-    let pos2 = &hud.all.player_pos_2;
+    let pos2 = game.hud.player_pos_2();
     if pos2[0].x == 0.0 && pos2[1].x == 0.0 {
         return None;
     }
     let slot = if let Some(UserData::StockIcons(u)) = game.world.gobjs.get(g.0)?.user_data {
-        usize::from(hud.stock_users.get(usize::from(u))?.player)
+        game.hud.stock_user_player(u)?
     } else {
-        (0..4).find(|&s| {
-            let p = &hud.status.players[s];
-            p.parent == Some(g) || p.next == Some(g)
-        })?
+        game.hud.status_player_for_gobj(g)?
     };
     let rank = if slot == active[0] {
         0
@@ -696,7 +692,7 @@ pub fn center_align_2p_hud(game: &Game, g: GObjId) -> Option<Mtx34> {
     } else {
         return None;
     };
-    let cur = hud.all.player_pos[slot];
+    let cur = game.hud.player_pos(slot);
     let target = pos2[rank];
     let dx = target.x - cur.x;
     let dy = target.y - cur.y;

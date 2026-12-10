@@ -184,6 +184,35 @@ impl Hud {
         self.nametags.user_data_addrs[usize::from(slot)]
     }
 
+    /// Current HUD anchor position for player `slot` (`0..4`).
+    #[inline]
+    pub fn player_pos(&self, slot: usize) -> crate::vec::Vec3 {
+        self.all.player_pos[slot]
+    }
+
+    /// `IfAll.dat`'s centered 2-player HUD layout coordinates.
+    #[inline]
+    pub fn player_pos_2(&self) -> &[crate::vec::Vec3; 2] {
+        &self.all.player_pos_2
+    }
+
+    /// Player slot (`0..4`) owning stock-icon user-data index `idx`.
+    #[inline]
+    pub fn stock_user_player(&self, idx: u8) -> Option<usize> {
+        self.stock_users
+            .get(usize::from(idx))
+            .map(|u| usize::from(u.player))
+    }
+
+    /// Player slot (`0..4`) whose status display owns `gobj` (`parent` or `next`).
+    #[inline]
+    pub fn status_player_for_gobj(&self, gobj: GObjId) -> Option<usize> {
+        (0..4).find(|&s| {
+            let p = &self.status.players[s];
+            p.parent == Some(gobj) || p.next == Some(gobj)
+        })
+    }
+
     /// What the HUD carries now ([`Carried`]).
     pub fn carried(&self) -> Carried {
         Carried {
