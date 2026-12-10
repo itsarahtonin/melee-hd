@@ -70,6 +70,9 @@ pub(crate) struct Session {
     pub(crate) replay: Option<std::sync::Arc<Replay>>,
     pub(crate) ended: bool,
     pub(crate) sound: Option<sound::Sound>,
+    /// Menus mixer stashed when [`crate::ext::TickContext::start_online_match`] swaps in a fresh
+    /// online-match mixer, restored when the online match exits or hands back naturally.
+    pub(crate) online_saved_mixer: Option<melee_audio::Mixer>,
     /// How much of Melee's time the last tick ran (its timeline's, when it has one): a tick
     /// that loads a scene runs the load's whole length ([`jit::Scheduler::took`]).
     pub(crate) length: Option<Duration>,
@@ -686,6 +689,7 @@ impl Session {
             replay: None,
             ended: false,
             sound,
+            online_saved_mixer: None,
             length: None,
             console: Some(platform),
             fp,
@@ -1001,6 +1005,7 @@ impl Session {
             replay: replay.map(std::sync::Arc::new),
             ended: false,
             sound,
+            online_saved_mixer: None,
             length: None,
             console: None,
             // The mode the match started in.
@@ -1029,6 +1034,7 @@ impl Session {
             replay: self.replay.clone(),
             ended: self.ended,
             sound: None,
+            online_saved_mixer: None,
             length: None,
             console: None,
             fp: self.fp,
@@ -1126,6 +1132,12 @@ impl Session {
             if self.fp != active {
                 self.fp = active;
                 melee_sim::gekko_fp::set_fp_mode(active);
+            }
+            if !s.in_live_match()
+                && let Some(kept) = self.online_saved_mixer.take()
+                && let Some(snd) = &mut self.sound
+            {
+                snd.restore(&kept);
             }
         }
     }

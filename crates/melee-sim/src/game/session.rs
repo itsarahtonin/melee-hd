@@ -2905,13 +2905,19 @@ impl Session {
             game: &self.game,
             skip_tail_check: !self.live_model,
         };
+        let enable_mix = self.game.audio.mix.is_some();
         let _fp = super::vs_match::FpModeGuard::enter(gekko_fp::FpMode::Slippi);
         let console = std::cell::RefCell::new(console);
-        let mut m = super::vs_match::Match::start_reusing(
+        let mut m = super::vs_match::Match::start_reusing_from(
             &settings,
             &mut |n| console.borrow_mut().file(n),
             &mut |n| console.borrow_mut().entrynum(n),
             &reuse,
+            &mut |game, _| {
+                if enable_mix {
+                    game.audio.mix = Some(crate::audio::mix::MixLog::default());
+                }
+            },
         );
         m.game.objs.display.state_only = self.game.objs.display.state_only;
         m.game.cosmetic = self.game.cosmetic.clone();

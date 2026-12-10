@@ -144,6 +144,7 @@ fn library_extension_surface_compiles_and_exposes_defaults() {
             let _ = ctx.step_replay_silent(ctx.pads())?;
             let _ = ctx.step_replay_present(ctx.pads())?;
             let _ = ctx.in_live_match();
+            ctx.set_predicted_pads(ctx.pads());
             let _ = ctx.start_online_match(cfg);
             let _ = ctx.exit_online_match();
             Ok(())

@@ -877,22 +877,29 @@ fn step_with_ext(
     let Some(ext) = tick_ext.as_mut() else {
         let delayed = delay.apply(raw_pads);
         let pads = holds.unwrap_or(delayed);
-        return (Some(session.tick(pads)), pads, false, false);
+        let next = delay.next().unwrap_or(pads);
+        return (Some(session.tick(pads)), next, false, false);
     };
     let peeked = holds.unwrap_or_else(|| delay.peek(raw_pads));
     let mut ctx = ext::TickContext::new(session, raw_pads, peeked, panel_open, tick);
     let outcome = ext.step(&mut ctx);
     let rolled_back = ctx.rolled_back;
     let open_panel = ctx.open_panel;
+    let last_replay_pads = ctx.last_replay_pads;
+    let predicted_override = ctx.predicted_pads;
     match outcome {
         ext::TickOutcome::Run(p) => {
             let _ = delay.apply(raw_pads);
             let f = session.tick_with_menu_hook(p, Some(ext.as_mut()));
-            (Some(f), p, rolled_back, open_panel)
+            let next = predicted_override.or_else(|| delay.next()).unwrap_or(p);
+            (Some(f), next, rolled_back, open_panel)
         }
         ext::TickOutcome::Handled(f) => {
             let _ = delay.apply(raw_pads);
-            (Some(f), peeked, rolled_back, open_panel)
+            // Never fall back to raw physical `peeked` or `delay.next()` on `Handled`: online
+            // extensions remap physical controller ports and own their own input delay.
+            let next = predicted_override.or(last_replay_pads).unwrap_or(peeked);
+            (Some(f), next, rolled_back, open_panel)
         }
         ext::TickOutcome::Stall => (None, peeked, rolled_back, open_panel),
     }
@@ -1713,8 +1720,7 @@ impl App {
         let effective = self.mode.for_scene(session.run.is_match_scene());
         let made = match &f {
             Ok(Some(f)) if effective.paced() => {
-                let next = self.delay.next().unwrap_or(pads);
-                fill_back(&mut self.paced.back, session, effective, f, next, false)
+                fill_back(&mut self.paced.back, session, effective, f, pads, false)
             }
             _ => None,
         };
@@ -1857,10 +1863,7 @@ impl App {
                 let simulated = start.elapsed();
                 let effective = mode.for_scene(session.run.is_match_scene());
                 let made = match &f {
-                    Ok(Some(f)) => {
-                        let next = delay.next().unwrap_or(pads);
-                        fill_back(&mut back, &session, effective, f, next, true)
-                    }
+                    Ok(Some(f)) => fill_back(&mut back, &session, effective, f, pads, true),
                     _ => None,
                 };
                 Ran {

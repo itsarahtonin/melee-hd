@@ -3854,6 +3854,7 @@ mod tests {
             replay: Some(std::sync::Arc::new(replay)),
             ended: false,
             sound: None,
+            online_saved_mixer: None,
             length: None,
             console: None,
             fp: melee_sim::gekko_fp::FpMode::Hardware,

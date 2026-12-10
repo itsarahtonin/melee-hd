@@ -482,6 +482,8 @@ pub struct TickContext<'a> {
     tick: u64,
     pub(crate) rolled_back: bool,
     pub(crate) open_panel: bool,
+    pub(crate) last_replay_pads: Option<[PadStatus; 4]>,
+    pub(crate) predicted_pads: Option<[PadStatus; 4]>,
 }
 
 impl<'a> TickContext<'a> {
@@ -500,6 +502,8 @@ impl<'a> TickContext<'a> {
             tick,
             rolled_back: false,
             open_panel: false,
+            last_replay_pads: None,
+            predicted_pads: None,
         }
     }
 
@@ -548,6 +552,7 @@ impl<'a> TickContext<'a> {
             return Err(SnapshotError::SceneBoundaryCrossed);
         }
         let before = SceneKey::of(self.session);
+        self.last_replay_pads = Some(pads);
         let f = self.session.step_rollback_replay(pads, true);
         if SceneKey::of(self.session) != before {
             return Err(SnapshotError::SceneBoundaryCrossed);
@@ -563,7 +568,19 @@ impl<'a> TickContext<'a> {
         if self.session.has_legacy_recorder() {
             return Err(SnapshotError::LegacyRecorderActive);
         }
+        self.last_replay_pads = Some(pads);
         Ok(self.session.step_rollback_replay(pads, false))
+    }
+
+    /// Overrides the 4-port pads that high-refresh `Extrapolate` (`--high-refresh on`) feeds into
+    /// the next-tick lookahead prediction after this tick commits.
+    ///
+    /// Online/rollback extensions should call this before returning [`TickOutcome::Handled`] with
+    /// the next-tick delayed local pad on `local_port` and last-confirmed/predicted remote pad on
+    /// each remote port; if unset on [`TickOutcome::Handled`], `melee-player` falls back to the
+    /// pads passed to [`TickContext::step_replay_present`] rather than raw physical `raw_pads`.
+    pub fn set_predicted_pads(&mut self, pads: [PadStatus; 4]) {
+        self.predicted_pads = Some(pads);
     }
 
     /// Captures a new rollback [`Snapshot`] of simulation, archive, session, and audio mixer state.
@@ -699,6 +716,13 @@ impl<'a> TickContext<'a> {
             melee_sim::gekko_fp::set_fp_mode(prev_fp);
             return Err(e);
         }
+        if let Some(snd) = &mut self.session.sound {
+            self.session.online_saved_mixer = Some(snd.keep());
+            snd.restore(&melee_audio::Mixer::new());
+            if let Run::Console(s) = &mut self.session.run {
+                snd.mix_silent(&mut s.game.audio, &s.data);
+            }
+        }
         self.session.scene_gen = self.session.scene_gen.wrapping_add(1);
         Ok(())
     }
@@ -708,15 +732,21 @@ impl<'a> TickContext<'a> {
     /// was exited; always resyncs `Session::fp` / `gekko_fp` to the active console FP mode even
     /// if the live match had already handed back naturally.
     pub fn exit_online_match(&mut self) -> bool {
-        let (exited, active_fp) = {
+        let (exited, active_fp, in_live) = {
             let Run::Console(s) = &mut self.session.run else {
                 return false;
             };
             let exited = s.exit_online_match();
-            (exited, s.active_fp_mode())
+            (exited, s.active_fp_mode(), s.in_live_match())
         };
         self.session.fp = active_fp;
         melee_sim::gekko_fp::set_fp_mode(active_fp);
+        if !in_live
+            && let Some(kept) = self.session.online_saved_mixer.take()
+            && let Some(snd) = &mut self.session.sound
+        {
+            snd.restore(&kept);
+        }
         if exited {
             self.session.scene_gen = self.session.scene_gen.wrapping_add(1);
         }
@@ -734,6 +764,8 @@ pub struct HeadlessStep {
     pub rolled_back: bool,
     /// Whether the extension requested opening the Settings overlay.
     pub open_panel: bool,
+    /// Next-tick lookahead pads that high-refresh `Extrapolate` would feed into `predicted_step`.
+    pub predicted_pads: [PadStatus; 4],
 }
 
 /// Minimal headless console session wrapper for downstream integration tests that drive a real
@@ -796,30 +828,39 @@ impl HeadlessConsoleSession {
         let outcome = ext.step(&mut ctx);
         let rolled_back = ctx.rolled_back;
         let open_panel = ctx.open_panel;
+        let last_replay_pads = ctx.last_replay_pads;
+        let predicted_override = ctx.predicted_pads;
         match outcome {
             TickOutcome::Run(p) => {
                 let _ = self.delay.apply(raw_pads);
                 let frame = self.session.tick_with_menu_hook(p, Some(ext));
                 self.tick += 1;
+                let predicted_pads = predicted_override
+                    .or_else(|| self.delay.next())
+                    .unwrap_or(p);
                 HeadlessStep {
                     frame: Some(frame),
                     rolled_back,
                     open_panel,
+                    predicted_pads,
                 }
             }
             TickOutcome::Handled(frame) => {
                 let _ = self.delay.apply(raw_pads);
                 self.tick += 1;
+                let predicted_pads = predicted_override.or(last_replay_pads).unwrap_or(peeked);
                 HeadlessStep {
                     frame: Some(frame),
                     rolled_back,
                     open_panel,
+                    predicted_pads,
                 }
             }
             TickOutcome::Stall => HeadlessStep {
                 frame: None,
                 rolled_back,
                 open_panel,
+                predicted_pads: predicted_override.unwrap_or(peeked),
             },
         }
     }
@@ -1506,6 +1547,147 @@ mod tests {
             assert_eq!(headless.fp_mode(), FpMode::Hardware);
             assert_eq!(melee_sim::gekko_fp::fp_mode(), FpMode::Hardware);
             assert_eq!(headless.tick_count(), 4);
+        });
+    }
+
+    #[test]
+    fn online_match_produces_audio_pcm_and_respects_predicted_pads() {
+        crate::on_game_stack(|| {
+            use melee_sim::game::roster;
+            use melee_sim::game::ruleset::Ruleset;
+            use melee_sim::gekko_fp::FpMode;
+
+            let Some(disc_path) = std::env::var_os("SSBM_DISC").map(PathBuf::from) else {
+                return;
+            };
+            let mut headless =
+                HeadlessConsoleSession::boot(&disc_path, Ruleset::Vanilla).expect("vanilla boot");
+            assert!(headless.session.sound.is_some());
+            assert!(headless.game().audio.mix.is_some());
+
+            let cfg = OnlineMatchConfig {
+                stage: roster::stage("fd").expect("fd").vs_kind(),
+                players: vec![
+                    OnlinePlayer {
+                        port: 0,
+                        character: roster::character("fox").expect("fox").vs_kind(),
+                        costume: 0,
+                        kind: 0,
+                        cpu_level: 0,
+                        team: 0,
+                        nametag: [0; 8],
+                        display_name: "Fox".to_owned(),
+                        connect_code: "FOX#001".to_owned(),
+                        slippi_uid: String::new(),
+                    },
+                    OnlinePlayer {
+                        port: 1,
+                        character: roster::character("marth").expect("marth").vs_kind(),
+                        costume: 0,
+                        kind: 0,
+                        cpu_level: 0,
+                        team: 1,
+                        nametag: [0; 8],
+                        display_name: "Marth".to_owned(),
+                        connect_code: "MRT#002".to_owned(),
+                        slippi_uid: String::new(),
+                    },
+                ],
+                stocks: 4,
+                minutes: 8,
+                teams: false,
+                pause_allowed: false,
+                rng_seed: 0x1357_2468,
+                frozen_ps: true,
+                match_id: "mode.unranked-audio-test".to_owned(),
+                game_number: 1,
+                tiebreak_number: 0,
+                record_slp: false,
+            };
+
+            struct AudioAndPadsExt {
+                cfg: OnlineMatchConfig,
+                started: bool,
+                explicit_predict: bool,
+                exit_now: bool,
+            }
+            impl TickExtension for AudioAndPadsExt {
+                fn drives_rollback(&self) -> bool {
+                    true
+                }
+                fn step(&mut self, ctx: &mut TickContext<'_>) -> TickOutcome {
+                    if self.exit_now {
+                        assert!(ctx.exit_online_match());
+                        return TickOutcome::Run([PadStatus::default(); 4]);
+                    }
+                    if !self.started {
+                        ctx.start_online_match(&self.cfg)
+                            .expect("start online match");
+                        self.started = true;
+                    }
+                    // Simulate physical controller on port 1 mapped to online port 0.
+                    let mut online_pads = [PadStatus::default(); 4];
+                    online_pads[0].stick_x = -60;
+                    if self.explicit_predict {
+                        let mut pred = [PadStatus::default(); 4];
+                        pred[0].stick_x = 40;
+                        ctx.set_predicted_pads(pred);
+                    }
+                    let frame = ctx
+                        .step_replay_present(online_pads)
+                        .expect("present online tick");
+                    TickOutcome::Handled(frame)
+                }
+            }
+
+            let mut ext = AudioAndPadsExt {
+                cfg,
+                started: false,
+                explicit_predict: true,
+                exit_now: false,
+            };
+
+            // Physical raw input on adapter port 2 (index 1) must never leak into predicted_pads.
+            let mut raw = [PadStatus::default(); 4];
+            raw[1].stick_x = 80;
+
+            let s0 = headless.step_with(&mut ext, raw, false);
+            assert!(s0.frame.is_some());
+            assert_eq!(s0.predicted_pads[0].stick_x, 40);
+            assert_eq!(s0.predicted_pads[1].stick_x, 0);
+            headless.recycle(s0.frame.unwrap());
+            assert!(headless.game().audio.mix.is_some());
+            assert!(headless.session.online_saved_mixer.is_some());
+
+            // Without set_predicted_pads, Handled falls back to step_replay_present's mapped pads.
+            ext.explicit_predict = false;
+            let s1 = headless.step_with(&mut ext, raw, false);
+            assert!(s1.frame.is_some());
+            assert_eq!(s1.predicted_pads[0].stick_x, -60);
+            assert_eq!(s1.predicted_pads[1].stick_x, 0);
+            headless.recycle(s1.frame.unwrap());
+
+            // Step through match intro ("Ready... GO!" + spawn SFX) and verify non-zero PCM audio.
+            let mut nonzero_samples = 0usize;
+            for _ in 0..100 {
+                let s = headless.step_with(&mut ext, raw, false);
+                headless.recycle(s.frame.expect("online frame"));
+                let samples = headless.session.sound.as_ref().expect("sound").samples();
+                nonzero_samples += samples.iter().filter(|&&[l, r]| l != 0 || r != 0).count();
+            }
+            assert!(
+                nonzero_samples > 0,
+                "online match produced zero non-silent PCM samples across 100 ticks"
+            );
+
+            // Exit online match and verify menus audio mixer & Hardware FP restore cleanly.
+            ext.exit_now = true;
+            let s_end = headless.step_with(&mut ext, [PadStatus::default(); 4], false);
+            headless.recycle(s_end.frame.expect("menus frame"));
+            assert!(!headless.in_live_match());
+            assert_eq!(headless.fp_mode(), FpMode::Hardware);
+            assert!(headless.session.online_saved_mixer.is_none());
+            assert!(headless.game().audio.mix.is_some());
         });
     }
 

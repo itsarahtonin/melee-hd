@@ -730,7 +730,20 @@ impl Match {
         entrynum: &mut dyn FnMut(&str) -> Option<i32>,
         reuse: &Reuse<'_>,
     ) -> Match {
-        Match::start_with(settings, load, &mut |_, _| {}, Some(reuse), Some(entrynum))
+        Match::start_reusing_from(settings, load, entrynum, reuse, &mut |_, _| {})
+    }
+
+    /// [`Match::start_reusing`] with a `boot` hook run on the fresh [`Game`] before audio boot
+    /// and scene entry (used by `Session::start_online_match` to turn on [`MixLog`] before ARAM
+    /// sound bank uploads run).
+    pub(crate) fn start_reusing_from(
+        settings: &Settings,
+        load: &mut dyn FnMut(&str) -> DiscFile,
+        entrynum: &mut dyn FnMut(&str) -> Option<i32>,
+        reuse: &Reuse<'_>,
+        boot: &mut dyn FnMut(&mut Game, &mut Archives),
+    ) -> Match {
+        Match::start_with(settings, load, boot, Some(reuse), Some(entrynum))
     }
 
     fn start_with(
