@@ -104,6 +104,12 @@ impl Rules {
         Rules::SLIPPI_ONLINE
     }
 
+    /// Returns a copy of these rules with Slippi's Frozen Pokémon Stadium toggle set to `frozen`.
+    pub fn with_stadium_frozen(mut self, frozen: bool) -> Rules {
+        self.stadium_frozen = frozen;
+        self
+    }
+
     /// The rules a code list's toggles make in version `codes`.
     pub(crate) fn from_toggles(t: Toggles, codes: CodeSet) -> Rules {
         Rules {

@@ -707,3 +707,145 @@ fn rollback_camera_smooths_jump_without_touching_simulation() {
         assert!(settled, "expected rollback camera easing to settle cleanly");
     });
 }
+
+/// Slippi's four presentation-only optional codes (`lagless_fod`, `center_align_2p_hud`,
+/// `flash_red_lcancel_ports`, and `friendly_indicators`) read simulation state and never write
+/// it: a match played with all four active matches a plain run bit for bit (`StateEq`, tick
+/// output, and mixed audio), while `center_align_2p_hud` alters the rendered frame stream and
+/// `friendly_indicators` projects `YOU` over port 0. Skips without `SSBM_DISC`.
+#[test]
+fn slippi_optional_presentation_codes_change_no_gameplay() {
+    crate::on_game_stack(|| {
+        let Some(disc) = disc() else { return };
+        melee_sim::gekko_fp::set_fp_mode(melee_sim::gekko_fp::FpMode::Hardware);
+        let bytes = std::fs::read(REPLAY).expect("the benchmark replay");
+        let start = || {
+            let replay = Replay::parse(&bytes).expect("a replay");
+            let settings =
+                melee_sim::game::vs_match::Settings::from_replay(&melee_slippi::start(&replay))
+                    .expect("its settings");
+            Session::begin(&disc, &settings, Some(replay), false).expect("the match")
+        };
+        let mut off = start();
+        let mut on = start();
+        let mut plain_frames = melee_render::frame::Frames::new();
+        let mut opt_frames = melee_render::frame::Frames::new();
+        plain_frames.space.load_dol(&off.dol);
+        opt_frames.space.load_dol(&on.dol);
+        opt_frames.hsd.lagless_fod = true;
+        opt_frames.hsd.center_align_2p_hud = true;
+        opt_frames.hsd.flash_red_lcancel_ports = 1 << 0;
+
+        let none = [PadStatus::default(); 4];
+        let mut center_changed = 0u32;
+        let mut saw_you = 0u32;
+        for tick in 0..400u32 {
+            let want = off.tick(none);
+            let got = on.tick(none);
+            if let Some(d) = got.state_diff(&want) {
+                panic!("slippi optional codes: tick {tick} output differs at frame{d}");
+            }
+            assert!(
+                off.sound.as_ref().expect("sound").samples()
+                    == on.sound.as_ref().expect("sound").samples(),
+                "slippi optional codes: tick {tick} mixed sound differs"
+            );
+            let a = plain_frames.frame(off.game(), off.data(), &want.draws);
+            let b = opt_frames.frame(on.game(), on.data(), &got.draws);
+            if a != b {
+                center_changed += 1;
+            }
+            let inds = melee_render::cosmetic::friendly_indicators(
+                on.game(),
+                on.data(),
+                &opt_frames.hsd.pass_cameras,
+                0,
+                None,
+            );
+            if inds
+                .iter()
+                .any(|i| i.kind == melee_render::cosmetic::FriendlyKind::You)
+            {
+                saw_you += 1;
+            }
+            if let Some(d) = on.game().state_diff(off.game()) {
+                panic!("slippi optional codes: tick {tick} state differs at game{d}");
+            }
+            let ended = on.ended;
+            off.recycle(want);
+            on.recycle(got);
+            if ended {
+                break;
+            }
+        }
+        assert!(
+            center_changed > 0,
+            "expected center_align_2p_hud to alter rendered 2P frames"
+        );
+        assert!(
+            saw_you > 0,
+            "expected friendly_indicators to project YOU for port 0"
+        );
+    });
+}
+
+/// Presentation-only `Hsd::freeze_fd_background` suppresses Final Destination's cycling
+/// background pieces and fog in `melee-render` without altering a single bit of simulation state
+/// (`StateEq`), tick output, RNG, rumble, or mixed audio (avoiding the RNG divergence in Slippi's
+/// `FreezeFDSlippi.asm`). Skips without `SSBM_DISC`.
+#[test]
+fn freeze_fd_background_changes_no_gameplay() {
+    crate::on_game_stack(|| {
+        let Some(disc) = disc() else { return };
+        melee_sim::gekko_fp::set_fp_mode(melee_sim::gekko_fp::FpMode::Hardware);
+        let bytes = std::fs::read(REPLAY).expect("the benchmark replay");
+        let start = || {
+            let replay = Replay::parse(&bytes).expect("a replay");
+            let mut settings =
+                melee_sim::game::vs_match::Settings::from_replay(&melee_slippi::start(&replay))
+                    .expect("its settings");
+            settings.rules = melee_sim::game::ruleset::Rules::slippi_online();
+            Session::begin(&disc, &settings, Some(replay), false).expect("the match")
+        };
+        let mut off = start();
+        let mut on = start();
+        let mut plain_frames = melee_render::frame::Frames::new();
+        let mut frozen_frames = melee_render::frame::Frames::new();
+        plain_frames.space.load_dol(&off.dol);
+        frozen_frames.space.load_dol(&on.dol);
+        frozen_frames.hsd.freeze_fd_background = true;
+
+        let none = [PadStatus::default(); 4];
+        let mut rendered_diffs = 0u32;
+        for tick in 0..400u32 {
+            let want = off.tick(none);
+            let got = on.tick(none);
+            if let Some(d) = got.state_diff(&want) {
+                panic!("freeze_fd_background: tick {tick} output differs at frame{d}");
+            }
+            assert!(
+                off.sound.as_ref().expect("sound").samples()
+                    == on.sound.as_ref().expect("sound").samples(),
+                "freeze_fd_background: tick {tick} mixed sound differs"
+            );
+            let a = plain_frames.frame(off.game(), off.data(), &want.draws);
+            let b = frozen_frames.frame(on.game(), on.data(), &got.draws);
+            if a != b {
+                rendered_diffs += 1;
+            }
+            if let Some(d) = on.game().state_diff(off.game()) {
+                panic!("freeze_fd_background: tick {tick} state differs at game{d}");
+            }
+            let ended = on.ended;
+            off.recycle(want);
+            on.recycle(got);
+            if ended {
+                break;
+            }
+        }
+        assert!(
+            rendered_diffs > 0,
+            "expected freeze_fd_background to change rendered FD frames"
+        );
+    });
+}

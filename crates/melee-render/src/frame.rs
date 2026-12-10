@@ -616,6 +616,10 @@ fn build_rest(
     ctx.gx.invalidate_vtx_cache();
     ctx.gx.invalidate_tex_all();
     ctx.start_render(false);
+    ctx.hsd.suppress_fd_bg = false;
+    ctx.hsd
+        .lcancel_flash
+        .update(ctx.game, ctx.hsd.flash_red_lcancel_ports);
     marks.clear();
     let want_marks = to.as_deref().is_none_or(|t| t.wants_marks());
     // Bytes (or ops) handed on so far: the marks count from the frame's start.
@@ -780,6 +784,22 @@ impl Ctx<'_> {
                 // matrix so the water samples the reflected copy from the same camera.
                 let is_reflection =
                     self.is_reflection_camera(*c) || camera_copies_reflection(&draws[i + 1..]);
+                if is_reflection && self.hsd.lagless_fod {
+                    let mut depth = 1usize;
+                    let mut j = i + 1;
+                    while j < draws.len() && depth > 0 {
+                        match draws[j] {
+                            Draw::Camera(_, _) => depth += 1,
+                            Draw::EndCamera => depth -= 1,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if matches!(draws.get(j), Some(Draw::ReflectionCopy)) {
+                        j += 1;
+                    }
+                    return j - i;
+                }
                 if is_reflection && camera_blended {
                     let proj = melee_sim::mtx::Mtx34::light_perspective(
                         v.projection[0],
@@ -850,13 +870,27 @@ impl Ctx<'_> {
                     self.particles_rendering(g);
                 }
                 self.hsd.rendering = *g;
-                // PAL stock icons: a stock row drawn as the PAL root places it. No screen
-                // shake: a player's tag where the still camera would have placed it.
-                self.hsd.model_fix = match *g {
+                self.hsd.suppress_fd_bg = self.hsd.freeze_fd_background
+                    && g.is_some_and(|g| crate::cosmetic::is_fd_background_gobj(self.game, g));
+                // PAL stock icons, Center Align 2P HUD (composing cleanly when both apply), and
+                // no-screen-shake / rollback tag shifts.
+                let pal_fix = match *g {
                     Some(g) if self.hsd.pal_stock_icons => {
                         crate::cosmetic::pal_stock_row(self.game, g)
                     }
                     _ => None,
+                };
+                let center_fix = match *g {
+                    Some(g) if self.hsd.center_align_2p_hud => {
+                        crate::cosmetic::center_align_2p_hud(self.game, g)
+                    }
+                    _ => None,
+                };
+                self.hsd.model_fix = match (center_fix, pal_fix) {
+                    (Some(c), Some(p)) => Some(c.concat(&p)),
+                    (Some(c), None) => Some(c),
+                    (None, Some(p)) => Some(p),
+                    (None, None) => None,
                 }
                 .or_else(|| {
                     let shift_active =
@@ -938,7 +972,13 @@ impl Ctx<'_> {
                 1
             }
             Draw::Fog(f) => {
-                self.fog_set(*f);
+                if self.hsd.freeze_fd_background
+                    && crate::cosmetic::is_final_destination_stage(self.game)
+                {
+                    self.fog_set(None);
+                } else {
+                    self.fog_set(*f);
+                }
                 1
             }
             Draw::PointSize(size, tex_offsets) => {
@@ -963,7 +1003,9 @@ impl Ctx<'_> {
                             if j == jobj && t == trsp && r == rendermode && v == vmtx)
                     })
                     .unwrap_or(draws.len() - i - 1);
-                self.joint_shapes(&draws[i..i + n]);
+                if !self.hsd.suppress_fd_bg {
+                    self.joint_shapes(&draws[i..i + n]);
+                }
                 n
             }
             Draw::Axes(ends) => {
@@ -1116,7 +1158,9 @@ impl Ctx<'_> {
                 1
             }
             Draw::ReflectionCopy => {
-                self.reflection_copy();
+                if !self.hsd.lagless_fod {
+                    self.reflection_copy();
+                }
                 1
             }
             Draw::ScreenCopy {

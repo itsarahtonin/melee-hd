@@ -17,6 +17,15 @@ use crate::replay::Replay;
 #[cfg(test)]
 use crate::replay::event;
 
+/// Slippi netplay player identity written under `metadata.players.<port>.names`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlayerNames {
+    /// Display name (`names.netplay`).
+    pub netplay: String,
+    /// Connect code (`names.code`, e.g. `"FOX#123"`).
+    pub code: String,
+}
+
 /// What the metadata element holds.
 #[derive(Clone, Debug)]
 pub struct Metadata {
@@ -27,6 +36,8 @@ pub struct Metadata {
     /// For each port with a player, the frames it was each internal character
     /// (`players.N.characters`).
     pub characters: [Vec<(u8, u32)>; 4],
+    /// Optional online netplay display name and connect code per port (`players.N.names`).
+    pub player_names: Option<Box<[Option<PlayerNames>; 4]>>,
     /// What played the match (`playedOn`).
     pub played_on: String,
     /// The unlocks a Vanilla match read (melee-hd's own key, `unlocks`).
@@ -45,6 +56,7 @@ impl Metadata {
                 .last_frame()
                 .unwrap_or(melee_sim::game::record::FIRST_FRAME - 1),
             characters: core::array::from_fn(|p| r.characters(p).to_vec()),
+            player_names: None,
             played_on: "melee-hd".into(),
             unlocks: r.unlocks().copied(),
             playback_note: r.playback_note(),
@@ -92,7 +104,20 @@ pub fn try_slp(raw: &[u8], meta: &Metadata) -> io::Result<Vec<u8>> {
         key(&mut o, &port.to_string());
         o.push(b'{');
         key(&mut o, "names");
-        o.extend_from_slice(b"{}");
+        if let Some(names) = meta.player_names.as_deref().and_then(|n| n[port].as_ref()) {
+            o.push(b'{');
+            if !names.netplay.is_empty() {
+                key(&mut o, "netplay");
+                string(&mut o, &names.netplay);
+            }
+            if !names.code.is_empty() {
+                key(&mut o, "code");
+                string(&mut o, &names.code);
+            }
+            o.push(b'}');
+        } else {
+            o.extend_from_slice(b"{}");
+        }
         key(&mut o, "characters");
         o.push(b'{');
         for &(kind, frames) in chars {
@@ -487,6 +512,7 @@ pub fn setup(r: &Replay) -> Setup {
         unlocks: r.unlocks.is_some(),
         unlocks_differ: false,
         scene: None,
+        ..Setup::default()
     }
 }
 
@@ -526,6 +552,7 @@ mod tests {
             start_at: UNIX_EPOCH,
             last_frame: 100,
             characters: [vec![(1, 224)], vec![], vec![(18, 3), (19, 221)], vec![]],
+            player_names: Default::default(),
             played_on: "melee-hd".into(),
             unlocks: None,
             playback_note: None,
@@ -551,6 +578,7 @@ mod tests {
             start_at: UNIX_EPOCH,
             last_frame: 100,
             characters: [vec![(1, 224)], vec![], vec![], vec![]],
+            player_names: Default::default(),
             played_on: "melee-hd".into(),
             unlocks: None,
             playback_note: Some("may not play back exactly".into()),
@@ -594,6 +622,7 @@ mod tests {
             start_at: UNIX_EPOCH,
             last_frame: 100,
             characters: [vec![(1, 224)], vec![], vec![], vec![]],
+            player_names: Default::default(),
             played_on: "melee-hd".into(),
             unlocks: Some(u),
             playback_note: None,
@@ -612,6 +641,7 @@ mod tests {
             start_at: UNIX_EPOCH,
             last_frame: 10,
             characters: [vec![], vec![], vec![], vec![]],
+            player_names: Default::default(),
             played_on: long_played_on.clone(),
             unlocks: None,
             playback_note: Some(long_note),
@@ -646,6 +676,7 @@ mod tests {
             start_at: UNIX_EPOCH,
             last_frame: 10,
             characters: [vec![], vec![], vec![], vec![]],
+            player_names: Default::default(),
             played_on: "melee-hd".into(),
             unlocks: None,
             playback_note: None,
@@ -740,5 +771,38 @@ mod tests {
         assert!(src2.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metadata_serializes_online_player_names_and_connect_codes() {
+        let mut meta = Metadata {
+            start_at: UNIX_EPOCH,
+            last_frame: 10,
+            characters: [vec![(2, 134)], vec![(9, 134)], Vec::new(), Vec::new()],
+            player_names: Some(Box::new([
+                Some(PlayerNames {
+                    netplay: "PlayerOne".to_owned(),
+                    code: "ONE#123".to_owned(),
+                }),
+                Some(PlayerNames {
+                    netplay: "PlayerTwo".to_owned(),
+                    code: "TWO#456".to_owned(),
+                }),
+                None,
+                None,
+            ])),
+            played_on: "dolphin".to_owned(),
+            unlocks: None,
+            playback_note: None,
+        };
+        let bytes = try_slp(&[], &meta).expect("valid slp");
+        assert!(bytes.windows(b"PlayerOne".len()).any(|w| w == b"PlayerOne"));
+        assert!(bytes.windows(b"ONE#123".len()).any(|w| w == b"ONE#123"));
+        assert!(bytes.windows(b"PlayerTwo".len()).any(|w| w == b"PlayerTwo"));
+        assert!(bytes.windows(b"TWO#456".len()).any(|w| w == b"TWO#456"));
+        // Empty player_names keeps `{}` unchanged.
+        meta.player_names = None;
+        let plain = try_slp(&[], &meta).expect("plain slp");
+        assert!(!plain.windows(b"netplay".len()).any(|w| w == b"netplay"));
     }
 }

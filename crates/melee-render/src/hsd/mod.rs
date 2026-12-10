@@ -125,6 +125,24 @@ pub struct Hsd {
     /// them.
     pub no_screen_shake: bool,
     pub pal_stock_icons: bool,
+    /// Presentation-only Lagless FoD toggle: skips Fountain of Dreams' EFB reflection pass and
+    /// removes the reflection texture stage from its water shader without touching simulation.
+    pub lagless_fod: bool,
+    /// Presentation-only Freeze Final Destination Background toggle: suppresses FD's cycling
+    /// background pieces (`map_id 4..=9`) and cycling fog in presentation so simulation and RNG
+    /// stay bit-identical with Slippi Dolphin (avoiding the RNG divergence in `FreezeFDSlippi.asm`).
+    pub freeze_fd_background: bool,
+    /// True while the current `Draw::Rendering` GObj is one of Final Destination's cycling
+    /// background pieces and [`Self::freeze_fd_background`] is enabled.
+    pub suppress_fd_bg: bool,
+    /// Presentation-only Center Align 2P HUD toggle: shifts a 2-player match's HUD elements to
+    /// `IfAll.dat`'s centered 2P layout coordinates without touching simulation.
+    pub center_align_2p_hud: bool,
+    /// Presentation-only Flash Red on Failed L-Cancel port mask (bit `p` enables port `p`,
+    /// `0..4`); online sessions restrict this to the local player's port bit only.
+    pub flash_red_lcancel_ports: u8,
+    /// Per-fighter red flash fade state driven purely by presentation observation.
+    pub lcancel_flash: crate::cosmetic::LCancelFlash,
     /// Presentation-only override disabling Melee's 480i GX vertical deflicker copy filter
     /// without altering game/save state (`false` by default = follow `game.main_lib.video`).
     pub no_deflicker: bool,

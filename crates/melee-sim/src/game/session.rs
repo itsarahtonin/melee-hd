@@ -2875,6 +2875,82 @@ impl Session {
         self.aside.is_some()
     }
 
+    /// Launches a Slippi online live match directly from the current menus session (setting the
+    /// menus aside untouched in `self.aside`) using an explicit [`super::vs_match::ReplayStart`],
+    /// `frozen_ps` toggle, and optional rollback-aware [`super::record::Setup`].
+    pub fn start_online_match(
+        &mut self,
+        start: &super::vs_match::ReplayStart,
+        frozen_ps: bool,
+        record: Option<super::record::Setup>,
+        console: &mut dyn Console,
+    ) -> Result<(), String> {
+        if self.aside.is_some() {
+            return Err("online match is already active".to_owned());
+        }
+        let mut settings = super::vs_match::Settings::live_online(start, frozen_ps)
+            .map_err(|e| format!("invalid online match setup: {e:?}"))?;
+        settings.disc = self.setup.disc;
+        settings.dsp = self.setup.dsp;
+        if self.live_model {
+            settings.keep_model();
+        }
+        settings.follow_playback_camera = self.follow_playback_camera;
+        settings.record = record;
+        let reuse = super::vs_match::Reuse {
+            data: &self.data,
+            game: &self.game,
+            skip_tail_check: !self.live_model,
+        };
+        let console = std::cell::RefCell::new(console);
+        let mut m = super::vs_match::Match::start_reusing(
+            &settings,
+            &mut |n| console.borrow_mut().file(n),
+            &mut |n| console.borrow_mut().entrynum(n),
+            &reuse,
+        );
+        m.game.objs.display.state_only = self.game.objs.display.state_only;
+        m.game.cosmetic = self.game.cosmetic.clone();
+        let cache = self.game.audio.dvd.clone();
+        let cache_clock = self.game.audio.clock.clone();
+        let console_at = super::live::ConsoleAt::of(&self.game);
+        self.live_files = m.files;
+        let game = std::mem::replace(&mut self.game, *m.game);
+        let data = std::mem::replace(&mut self.data, m.data);
+        self.aside = Some(Box::new(Aside {
+            game,
+            data,
+            cache,
+            cache_clock,
+            console: console_at,
+        }));
+        Ok(())
+    }
+
+    /// Exits an active live match started via [`Session::start_online_match`] and restores the
+    /// saved menus session cleanly without entering Melee's offline VS results screen. Returns
+    /// `true` if a live match was exited.
+    pub fn exit_online_match(&mut self) -> bool {
+        let Some(aside) = self.aside.take() else {
+            return false;
+        };
+        self.live_files.clear();
+        let Aside {
+            game,
+            data,
+            cache,
+            cache_clock,
+            console: _,
+        } = *aside;
+        let cosmetic = self.game.cosmetic.clone();
+        self.game = game;
+        self.game.cosmetic = cosmetic;
+        self.game.audio.dvd = cache;
+        self.game.audio.clock = cache_clock;
+        self.data = data;
+        true
+    }
+
     /// Enters this session's `gekko_fp` mode for direct simulation calls outside `boot`/`step_tick`/`render`,
     /// restoring the caller's prior mode when the guard drops.
     pub fn fp_guard(&self) -> super::vs_match::FpModeGuard {

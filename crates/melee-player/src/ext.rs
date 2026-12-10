@@ -11,9 +11,11 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use melee_audio::Mixer;
+pub use melee_render::cosmetic::{FriendlyIndicator, FriendlyKind};
 use melee_sim::game::gm::machine::Phase;
+use melee_sim::game::record::{OnlineGameInfo, online_start};
 use melee_sim::game::state::Game;
-use melee_sim::game::vs_match::Frame;
+use melee_sim::game::vs_match::{Frame, Player as VsPlayer, Settings as VsSettings};
 use melee_sim::input::pad::PadStatus;
 
 use crate::power::Run;
@@ -140,6 +142,87 @@ pub struct TabSpec {
     pub title: &'static str,
 }
 
+/// Presentation-only and online-safe cosmetic toggles supplied by an [`Extension`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CosmeticOverrides {
+    /// Skips Fountain of Dreams' EFB reflection pass and water reflection texture stage.
+    pub lagless_fod: bool,
+    /// Suppresses Final Destination's cycling background pieces (`map_id 4..=9`) and cycling fog
+    /// in presentation only, keeping simulation and RNG bit-identical with Slippi Dolphin.
+    pub freeze_fd_background: bool,
+    /// Shifts 2-player HUD displays to `IfAll.dat`'s centered 2P layout positions.
+    pub center_align_2p_hud: bool,
+    /// 4-bit port mask enabling Flash Red on Failed L-Cancel (bit `p` = port `p`, `0..4`).
+    /// Online sessions must set at most the single local player port bit.
+    pub flash_red_lcancel_ports: u8,
+    /// Local player port (`0..4`) for Show Friendly Player Indicators (`YOU` over local player,
+    /// heart over teammates in Teams mode), projected onto [`HudContext::friendly_indicators`].
+    pub friendly_indicator_port: Option<u8>,
+}
+
+/// Per-player slot configuration for [`OnlineMatchConfig`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnlinePlayer {
+    /// Port index (`0..4`).
+    pub port: u8,
+    /// External VS character ID (`melee_sim::game::roster::Character::vs_kind`).
+    pub character: u8,
+    /// Costume index (`0..`).
+    pub costume: u8,
+    /// Player kind (`0` = human, `1` = CPU).
+    pub kind: u8,
+    /// CPU level (`1..=9`, ignored for humans).
+    pub cpu_level: u8,
+    /// Team index (`0` = Red, `1` = Blue, `2` = Green; ignored when `teams == false`).
+    pub team: u8,
+    /// Optional Shift-JIS nametag characters (zero-padded).
+    pub nametag: [u16; 8],
+    /// Optional online display name written to Slippi `GAME_START` (UTF-8/ASCII, truncated to 30 bytes).
+    pub display_name: String,
+    /// Optional Slippi connect code written to `GAME_START` (truncated to 9 bytes).
+    pub connect_code: String,
+    /// Optional Slippi UID written to `GAME_START` (truncated to 28 bytes).
+    pub slippi_uid: String,
+}
+
+/// Negotiated Slippi online match configuration passed to [`TickContext::start_online_match`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnlineMatchConfig {
+    /// External VS stage ID (`melee_sim::game::roster::Stage::vs_kind`).
+    pub stage: u16,
+    /// Active players in the match (2 to 4 entries).
+    pub players: Vec<OnlinePlayer>,
+    /// Stock count (default 4).
+    pub stocks: u8,
+    /// Time limit in minutes (default 8).
+    pub minutes: u8,
+    /// Whether Teams mode (2v2) is enabled.
+    pub teams: bool,
+    /// Synchronized initial RNG seed agreed over Slippi netplay.
+    pub rng_seed: u32,
+    /// Whether Slippi's Frozen Pokémon Stadium toggle is enabled.
+    pub frozen_ps: bool,
+    /// Optional Slippi match ID string written to `GAME_START`.
+    pub match_id: String,
+    /// 1-based game number within the set.
+    pub game_number: u32,
+    /// Tiebreak number within the game.
+    pub tiebreak_number: u32,
+    /// Whether to attach a rollback-aware `Recorder` to the launched match.
+    pub record_slp: bool,
+}
+
+fn copy_cstr<const N: usize>(src: &str) -> [u8; N] {
+    let mut out = [0u8; N];
+    let max = N.saturating_sub(1);
+    let mut n = src.len().min(max);
+    while n > 0 && !src.is_char_boundary(n) {
+        n -= 1;
+    }
+    out[..n].copy_from_slice(&src.as_bytes()[..n]);
+    out
+}
+
 /// Context passed to [`Extension::paint_hud`] when rendering interactive 4K overlay chrome over
 /// Melee.
 pub struct HudContext<'a> {
@@ -155,6 +238,9 @@ pub struct HudContext<'a> {
     pub aspect: f32,
     /// Total ticks advanced in the current session.
     pub tick: u64,
+    /// Projected friendly player indicators (`YOU` / teammate heart) when
+    /// [`CosmeticOverrides::friendly_indicator_port`] is set.
+    pub friendly_indicators: &'a [FriendlyIndicator],
     open_panel: bool,
     open_tab: Option<&'static str>,
 }
@@ -167,6 +253,7 @@ impl<'a> HudContext<'a> {
         panel_open: bool,
         aspect: f32,
         tick: u64,
+        friendly_indicators: &'a [FriendlyIndicator],
     ) -> Self {
         Self {
             game,
@@ -175,6 +262,7 @@ impl<'a> HudContext<'a> {
             panel_open,
             aspect,
             tick,
+            friendly_indicators,
             open_panel: false,
             open_tab: None,
         }
@@ -499,6 +587,106 @@ impl<'a> TickContext<'a> {
     pub fn request_open_panel(&mut self) {
         self.open_panel = true;
     }
+
+    /// Whether the active console session is currently running a live Slippi match.
+    pub fn in_live_match(&self) -> bool {
+        self.session.in_live_match()
+    }
+
+    /// Launches a Slippi online live match directly from a console session (setting the menus
+    /// aside untouched) using the negotiated `cfg`.
+    pub fn start_online_match(&mut self, cfg: &OnlineMatchConfig) -> Result<(), String> {
+        let (Run::Console(s), Some(p)) = (&mut self.session.run, &mut self.session.console) else {
+            return Err("start_online_match requires a console session".to_owned());
+        };
+        if cfg.players.len() < 2 || cfg.players.len() > 4 {
+            return Err(format!(
+                "online match requires 2 to 4 players, got {}",
+                cfg.players.len()
+            ));
+        }
+        let mut seen_ports = 0u8;
+        for pl in &cfg.players {
+            if pl.port >= 4 {
+                return Err(format!("invalid online player port {}", pl.port));
+            }
+            let bit = 1u8 << pl.port;
+            if seen_ports & bit != 0 {
+                return Err(format!("duplicate online player port {}", pl.port));
+            }
+            seen_ports |= bit;
+        }
+        let vs_players: Vec<VsPlayer> = cfg
+            .players
+            .iter()
+            .map(|pl| VsPlayer {
+                character: pl.character,
+                costume: pl.costume,
+                port: pl.port,
+                kind: pl.kind,
+                cpu_level: pl.cpu_level,
+                team: pl.team,
+            })
+            .collect();
+        let mut rules = melee_sim::game::gm::vs_mode::GameRules::vs(cfg.stocks, cfg.minutes);
+        rules.pause = 0;
+        rules.friendly_fire = u8::from(cfg.teams);
+        let prefs = melee_sim::game::gm::vs_mode::GamePrefs {
+            item_freq: 0xFF,
+            item_mask: 0,
+            ..Default::default()
+        };
+        let mut start_data = VsSettings::vs_with(cfg.stage, &vs_players, &rules, &prefs).start;
+        start_data.rules.is_teams = u8::from(cfg.teams);
+        if cfg.teams {
+            melee_sim::game::gm::vs_mode::setup_sub_colors(&mut start_data);
+        }
+        let mut nametags = [[0u16; 8]; 4];
+        let mut online = OnlineGameInfo {
+            match_id: copy_cstr(&cfg.match_id),
+            game_number: cfg.game_number,
+            tiebreak_number: cfg.tiebreak_number,
+            ..OnlineGameInfo::default()
+        };
+        for pl in &cfg.players {
+            let idx = usize::from(pl.port);
+            if idx < 4 {
+                nametags[idx] = pl.nametag;
+                online.display_names[idx] = copy_cstr(&pl.display_name);
+                online.connect_codes[idx] = copy_cstr(&pl.connect_code);
+                online.slippi_uids[idx] = copy_cstr(&pl.slippi_uid);
+            }
+        }
+        let (replay_start, setup) = online_start(
+            &start_data,
+            cfg.rng_seed,
+            cfg.frozen_ps,
+            nametags,
+            Some(online),
+        );
+        let record = cfg.record_slp.then_some(setup);
+        let mut live = crate::power::Live::with_prefetch(
+            &p.disc,
+            &mut p.prefetch,
+            crate::power::Source::Now([PadStatus::default(); 4]),
+        );
+        s.start_online_match(&replay_start, cfg.frozen_ps, record, &mut live)?;
+        self.session.scene_gen = self.session.scene_gen.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Exits an active live match started via [`TickContext::start_online_match`] and restores
+    /// the saved menus session cleanly. Returns `true` if a live match was exited.
+    pub fn exit_online_match(&mut self) -> bool {
+        let Run::Console(s) = &mut self.session.run else {
+            return false;
+        };
+        let exited = s.exit_online_match();
+        if exited {
+            self.session.scene_gen = self.session.scene_gen.wrapping_add(1);
+        }
+        exited
+    }
 }
 
 /// Tick-thread extension hook (`Send` so it can move into `paced::Ticker::beside` with `Session`).
@@ -570,6 +758,12 @@ pub trait Extension: Send {
     /// disc, import/unlock save, launch replay) are vetoed.
     fn online_locked(&self) -> bool {
         false
+    }
+
+    /// Online-safe presentation and cosmetic overrides applied to each rendered frame without
+    /// altering gameplay or simulation state.
+    fn cosmetics(&self) -> CosmeticOverrides {
+        CosmeticOverrides::default()
     }
 }
 
@@ -855,5 +1049,143 @@ mod tests {
             }
             rolled.game_mut().recorder = None;
         });
+    }
+
+    /// Verifies `TickContext::start_online_match`, rollback-aware `.slp` recording
+    /// (`Recorder::new_rollback`, `rollback_to`, `set_latest_finalized`),
+    /// and `exit_online_match` round-trip cleanly on a real console
+    /// session. Skips when `SSBM_DISC` is unset.
+    #[test]
+    fn online_match_launch_rollback_recorder_and_exit_round_trip() {
+        crate::on_game_stack(|| {
+            use melee_sim::game::roster;
+
+            let Some(disc) = crate::predict_tests::disc() else {
+                return;
+            };
+            let args = crate::parse_args_from(
+                [
+                    "--power-on",
+                    "--mute",
+                    "--no-session-record",
+                    "--no-record",
+                    "--ruleset",
+                    "slippi",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            )
+            .expect("args");
+            let mut session = Session::open_with_disc(&args, Some(disc)).expect("console boot");
+            let neutral = [PadStatus::default(); 4];
+            let _ = session.tick(neutral);
+            assert!(!session.in_live_match());
+
+            let cfg = OnlineMatchConfig {
+                stage: roster::stage("fd").expect("fd").vs_kind(),
+                players: vec![
+                    OnlinePlayer {
+                        port: 0,
+                        character: roster::character("fox").expect("fox").vs_kind(),
+                        costume: 0,
+                        kind: 0,
+                        cpu_level: 0,
+                        team: 0,
+                        nametag: [0; 8],
+                        display_name: "Fox".to_owned(),
+                        connect_code: "FOX#001".to_owned(),
+                        slippi_uid: String::new(),
+                    },
+                    OnlinePlayer {
+                        port: 1,
+                        character: roster::character("marth").expect("marth").vs_kind(),
+                        costume: 0,
+                        kind: 0,
+                        cpu_level: 0,
+                        team: 1,
+                        nametag: [0; 8],
+                        display_name: "Marth".to_owned(),
+                        connect_code: "MRT#002".to_owned(),
+                        slippi_uid: String::new(),
+                    },
+                ],
+                stocks: 4,
+                minutes: 8,
+                teams: false,
+                rng_seed: 0xCAFE_BABE,
+                frozen_ps: true,
+                match_id: "mode.direct-test-1".to_owned(),
+                game_number: 1,
+                tiebreak_number: 0,
+                record_slp: true,
+            };
+
+            {
+                let mut ctx = TickContext::new(&mut session, neutral, neutral, false, 1);
+                ctx.start_online_match(&cfg).expect("start online match");
+                assert!(ctx.in_live_match());
+                assert!(
+                    ctx.game()
+                        .recorder
+                        .as_deref()
+                        .is_some_and(|r| r.is_rollback_aware())
+                );
+            }
+
+            // Step two ticks into the match, capture a snapshot, mispredict 2 ticks, then roll
+            // back and replay with the rollback-aware recorder still attached.
+            let _ = session.tick(neutral);
+            let _ = session.tick(neutral);
+            let snap_frame = session
+                .game()
+                .recorder
+                .as_deref()
+                .expect("recorder")
+                .frame();
+            let snap = Snapshot::capture(&session);
+
+            let mut wrong = neutral;
+            wrong[0].stick_x = 80;
+            let _ = session.tick(wrong);
+            let _ = session.tick(wrong);
+
+            {
+                let mut ctx = TickContext::new(&mut session, neutral, neutral, false, 6);
+                ctx.restore_snapshot(&snap)
+                    .expect("rollback-aware recorder allows restore");
+                let rec = ctx
+                    .game_mut()
+                    .recorder
+                    .as_deref_mut()
+                    .expect("rollback-aware recorder preserved across restore_snapshot");
+                assert!(
+                    rec.rollback_to(snap_frame + 1, false),
+                    "checkpoint for snap_frame + 1 must exist"
+                );
+                assert!(
+                    !rec.rollback_to(snap_frame + 99, false),
+                    "missing checkpoint must return false"
+                );
+                rec.set_latest_finalized(Some(snap_frame + 2));
+                let _ = ctx
+                    .step_replay_silent(neutral)
+                    .expect("silent replay with rollback-aware recorder");
+                let _ = ctx
+                    .step_replay_present(neutral)
+                    .expect("present replay with rollback-aware recorder");
+                assert!(ctx.exit_online_match());
+                assert!(!ctx.in_live_match());
+            }
+        });
+    }
+
+    #[test]
+    fn copy_cstr_truncates_on_utf8_char_boundary() {
+        let s = "あいうえお"; // 5 * 3 = 15 bytes
+        let out: [u8; 8] = copy_cstr(s);
+        assert_eq!(out[7], 0);
+        let nul = out.iter().position(|&b| b == 0).unwrap_or(out.len());
+        assert_eq!(std::str::from_utf8(&out[..nul]).unwrap(), "あい");
     }
 }

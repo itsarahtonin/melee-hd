@@ -1478,6 +1478,16 @@ impl<'a> Ctx<'a> {
                 &self.hsd.shadows,
                 self.hsd.toon,
             );
+            if self.hsd.lagless_fod {
+                let mut kept = std::mem::take(&mut self.hsd.tobj_chain);
+                kept.retain(|&t| {
+                    !matches!(
+                        self.game.objs.tobjs[t].imagedesc,
+                        Some(ImageRef::Data(d)) if self.is_fod_reflection_image(d)
+                    )
+                });
+                self.hsd.tobj_chain = kept;
+            }
             match self.objs().mobjs[m].class {
                 MObjClass::Fighter => self.fighter_mobj_setup(m),
                 MObjClass::Ground => self.ground_mobj_setup(m),

@@ -630,6 +630,313 @@ pub fn pal_stock_row(game: &Game, g: GObjId) -> Option<Mtx34> {
     Some(pal.concat(&m.inverse()?))
 }
 
+/// Whether the active stage uses Final Destination's cycling background (`StKind::Last`,
+/// `ClassicLast`, or `Event50`).
+pub fn is_final_destination_stage(game: &Game) -> bool {
+    use melee_sim::game::gr::StKind;
+    let k = game.gr.stage_kind();
+    k == StKind::Last || k == StKind::ClassicLast || k == StKind::Event50
+}
+
+/// Whether `g` is one of Final Destination's six cycling background pieces (`map_id 4..=9`,
+/// leaving the playable platform and stage base `map_id 0..=3` untouched). Used by the
+/// presentation-only `freeze_fd_background` toggle so simulation and RNG stay bit-identical.
+pub fn is_fd_background_gobj(game: &Game, g: GObjId) -> bool {
+    if !is_final_destination_stage(game) || game.world.gobjs.is_free(g.0) {
+        return false;
+    }
+    let Some(UserData::Ground(gr)) = game.world.gobjs.get(g.0).and_then(|o| o.user_data) else {
+        return false;
+    };
+    game.grounds
+        .get(gr.0)
+        .is_some_and(|gp| (4..=9).contains(&gp.map_id))
+}
+
+/// Center-aligns a two-player match's HUD (damage digits, character mark, and stock icon row) in
+/// presentation only, using `IfAll.dat`'s own 2-player layout coordinates (`player_pos_2`).
+/// Returns `None` when fewer or more than 2 players are active, when the HUD is already at the
+/// 2-player positions, or for non-HUD GObjs.
+pub fn center_align_2p_hud(game: &Game, g: GObjId) -> Option<Mtx34> {
+    use melee_sim::game::pl::player::PlayerKind;
+    if game.world.gobjs.is_free(g.0) {
+        return None;
+    }
+    let mut active = [0usize; 2];
+    let mut count = 0usize;
+    for slot in 0..4 {
+        if game.player_pkind(slot as i32) != PlayerKind::None {
+            if count >= 2 {
+                return None;
+            }
+            active[count] = slot;
+            count += 1;
+        }
+    }
+    if count != 2 {
+        return None;
+    }
+    let hud = game.hud.raw_parts();
+    let pos2 = &hud.all.player_pos_2;
+    if pos2[0].x == 0.0 && pos2[1].x == 0.0 {
+        return None;
+    }
+    let slot = if let Some(UserData::StockIcons(u)) = game.world.gobjs.get(g.0)?.user_data {
+        usize::from(hud.stock_users.get(usize::from(u))?.player)
+    } else {
+        (0..4).find(|&s| {
+            let p = &hud.status.players[s];
+            p.parent == Some(g) || p.next == Some(g)
+        })?
+    };
+    let rank = if slot == active[0] {
+        0
+    } else if slot == active[1] {
+        1
+    } else {
+        return None;
+    };
+    let cur = hud.all.player_pos[slot];
+    let target = pos2[rank];
+    let dx = target.x - cur.x;
+    let dy = target.y - cur.y;
+    if dx.abs() < 1e-4 && dy.abs() < 1e-4 {
+        return None;
+    }
+    Some(Mtx34::translation(dx, dy, 0.0))
+}
+
+/// Duration in display ticks of the red flash on a missed L-cancel.
+pub const LCANCEL_FLASH_FRAMES: u8 = 6;
+/// NTSC 1.02 L-cancel window (`ftCommonData.xE4`, 7 frames).
+const LCANCEL_WINDOW: u8 = 7;
+/// Common aerial landing motion states (`LANDING_AIR_N..=LANDING_AIR_LW`).
+const LANDING_AIR_FIRST: i32 = 70;
+const LANDING_AIR_LAST: i32 = 74;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct LCancelSlot {
+    fighter: Option<melee_sim::game::handles::FighterId>,
+    prev_motion: i32,
+    prev_anim_frame: f32,
+    remaining: u8,
+}
+
+/// Presentation-only failed L-cancel red flash state, scoped by a 4-bit player-port mask so
+/// online sessions can restrict it strictly to the local player's port without touching sim state.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LCancelFlash {
+    last_pass: u32,
+    slots: [LCancelSlot; 8],
+}
+
+impl LCancelFlash {
+    /// Clears all tracked flash timers (e.g., on scene change or toggle off).
+    pub fn reset(&mut self) {
+        self.last_pass = 0;
+        self.slots = [LCancelSlot::default(); 8];
+    }
+
+    /// Observes fighter motion transitions on display pass `game.scene.frames_drawn` for any
+    /// fighter whose `player_idx` bit is set in `ports_mask`.
+    pub fn update(&mut self, game: &Game, ports_mask: u8) {
+        if ports_mask == 0 {
+            if self.last_pass != 0 || self.slots.iter().any(|s| s.fighter.is_some()) {
+                self.reset();
+            }
+            return;
+        }
+        let pass = game.scene.frames_drawn;
+        if pass < self.last_pass {
+            self.reset();
+        } else if pass == self.last_pass && self.last_pass != 0 {
+            return;
+        }
+        let dt = pass.saturating_sub(self.last_pass).clamp(1, 16) as u8;
+        self.last_pass = pass;
+
+        let mut seen = [false; 8];
+        for (idx, fp) in game.fighters.iter() {
+            let port = game.player_port(i32::from(fp.player_idx));
+            if !(0..4).contains(&port) || (ports_mask & (1u8 << (port as u8))) == 0 {
+                continue;
+            }
+            let fid = melee_sim::game::handles::FighterId(idx);
+            let slot_idx = self
+                .slots
+                .iter()
+                .position(|s| s.fighter == Some(fid))
+                .or_else(|| self.slots.iter().position(|s| s.fighter.is_none()));
+            let Some(si) = slot_idx else {
+                continue;
+            };
+            seen[si] = true;
+            let entry = &mut self.slots[si];
+            let fresh_slot = entry.fighter != Some(fid);
+            let prev_motion = if fresh_slot { -1 } else { entry.prev_motion };
+            let prev_anim = if fresh_slot {
+                f32::INFINITY
+            } else {
+                entry.prev_anim_frame
+            };
+            let remaining = if fresh_slot {
+                0
+            } else {
+                entry.remaining.saturating_sub(dt)
+            };
+            let is_landing_air = (LANDING_AIR_FIRST..=LANDING_AIR_LAST).contains(&fp.motion_id);
+            let entered =
+                is_landing_air && (prev_motion != fp.motion_id || fp.cur_anim_frame < prev_anim);
+            let failed = entered && fp.frames_since_shoulder >= LCANCEL_WINDOW;
+            entry.fighter = Some(fid);
+            entry.prev_motion = fp.motion_id;
+            entry.prev_anim_frame = fp.cur_anim_frame;
+            entry.remaining = if failed {
+                LCANCEL_FLASH_FRAMES
+            } else {
+                remaining
+            };
+        }
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if !seen[i] {
+                *slot = LCancelSlot::default();
+            }
+        }
+    }
+
+    /// Active red flash overlay color for `fighter`, or `None` when not flashing.
+    pub fn tint(&self, fighter: melee_sim::game::handles::FighterId) -> Option<crate::gx::Color> {
+        let rem = self
+            .slots
+            .iter()
+            .find(|s| s.fighter == Some(fighter))?
+            .remaining;
+        if rem == 0 {
+            return None;
+        }
+        Some(crate::gx::Color {
+            r: 0xFF,
+            g: 0x00,
+            b: 0x00,
+            a: rem.saturating_mul(30).min(0xB4),
+        })
+    }
+}
+
+/// Which friendly overhead indicator to render (`Show Friendly Player Indicators`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FriendlyKind {
+    /// Local player's own fighter (`YOU`).
+    You,
+    /// Teammate in a Teams match (heart indicator).
+    Teammate,
+}
+
+/// Projected overhead position for a friendly player indicator in normalized game-viewport
+/// coordinates (`x` and `y` in `0.0..=1.0`, origin top-left).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FriendlyIndicator {
+    pub slot: u8,
+    pub kind: FriendlyKind,
+    pub norm_pos: [f32; 2],
+    pub team: u8,
+}
+
+/// Projects overhead indicators (`YOU` for `local_port`, heart for teammates in Teams) into
+/// normalized `[0..1, 0..1]` viewport coordinates using the latest drawn game camera, honoring
+/// `no_screen_shake`, `rollback_camera`, and `widescreen`. Read-only on `Game`.
+pub fn friendly_indicators(
+    game: &Game,
+    data: &Archives,
+    passes: &PassCameras,
+    local_port: u8,
+    widescreen: Option<f32>,
+) -> Vec<FriendlyIndicator> {
+    use melee_sim::game::pl::player::PlayerKind;
+    if local_port >= 4 || game.is_hud_hidden() {
+        return Vec::new();
+    }
+    let Some(cam_id) = crate::blend::game_camera(game) else {
+        return Vec::new();
+    };
+    let alloc_gen = game.objs.cobjs.pool.alloc_gen(cam_id.0);
+    let (mut view, mat) = if let Some(pc) = passes
+        .for_pass(game.scene.frames_drawn, cam_id, alloc_gen)
+        .or_else(|| passes.before(game))
+    {
+        let mut v = pc.view;
+        if let Some(fov) = pc.drawn_fov {
+            v.projection[0] = fov;
+        }
+        let m = pc.unshake.map_or(v.view_mtx, |u| u.camera(&v.view_mtx));
+        (v, m)
+    } else {
+        let Some(o) = game.objs.cobjs.pool.get(cam_id.0) else {
+            return Vec::new();
+        };
+        let (Some(ew), Some(iw)) = (o.eyepos, o.interest) else {
+            return Vec::new();
+        };
+        let (Some(eye), Some(int)) = (
+            game.objs.wobjs.get(ew.0).map(|w| w.pos),
+            game.objs.wobjs.get(iw.0).map(|w| w.pos),
+        ) else {
+            return Vec::new();
+        };
+        let v = CameraView {
+            viewport: o.viewport,
+            scissor: o.scissor,
+            projection_type: o.projection_type,
+            projection: o.projection,
+            near: o.near,
+            far: o.far,
+            view_mtx: Mtx34::look_at(eye, cobj::NO_UP_VECTOR, int),
+        };
+        (v, v.view_mtx)
+    };
+    if let Some(aspect) = widescreen {
+        view.projection[1] *= aspect / crate::frame::GAME_ASPECT;
+    }
+    let is_teams = game.vs_is_teams();
+    let local_team = (0..4)
+        .find(|&s| {
+            game.player_pkind(s) != PlayerKind::None && game.player_port(s) == i32::from(local_port)
+        })
+        .map(|s| game.player_team(s));
+    let mut out = Vec::new();
+    for slot in 0..4u8 {
+        let s = i32::from(slot);
+        if game.player_pkind(s) == PlayerKind::None
+            || game.player_state(s) == 0
+            || game.player_stocks(s) == 0
+        {
+            continue;
+        }
+        let kind = if game.player_port(s) == i32::from(local_port) {
+            FriendlyKind::You
+        } else if is_teams && Some(game.player_team(s)) == local_team {
+            FriendlyKind::Teammate
+        } else {
+            continue;
+        };
+        let Some(world_pt) = tag_point(game, data, slot) else {
+            continue;
+        };
+        let Some([sx, sy]) = screen(&view, &mat, world_pt) else {
+            continue;
+        };
+        let w = (view.viewport[1] - view.viewport[0]).max(1.0);
+        let h = (view.viewport[3] - view.viewport[2]).max(1.0);
+        out.push(FriendlyIndicator {
+            slot,
+            kind,
+            norm_pos: [(sx - view.viewport[0]) / w, (sy - view.viewport[2]) / h],
+            team: game.player_team(s) as u8,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -991,5 +1298,130 @@ mod tests {
             composed.camera(&view_shaken.view_mtx),
             expected
         );
+    }
+
+    #[test]
+    fn center_align_2p_hud_shifts_active_two_players_only() {
+        use melee_sim::game::pl::player::PlayerKind;
+        let mut game: Box<Game> = Box::default();
+        for p in &mut game.players {
+            p.pkind = PlayerKind::None;
+        }
+        game.players[0].pkind = PlayerKind::Human;
+        game.players[2].pkind = PlayerKind::Human;
+        let g_digits_0 = game.world.create(0xE, 0xF, 0);
+        let g_mark_2 = game.world.create(0xE, 0xF, 0);
+        let g_other = game.world.create(0xE, 0xF, 0);
+        {
+            let hud = game.hud.raw_parts_mut();
+            hud.all.player_pos[0] = Vec3::new(-21.0, -18.0, 0.0);
+            hud.all.player_pos[2] = Vec3::new(7.0, -18.0, 0.0);
+            hud.all.player_pos_2[0] = Vec3::new(-12.0, -18.0, 0.0);
+            hud.all.player_pos_2[1] = Vec3::new(12.0, -18.0, 0.0);
+            hud.status.players[0].parent = Some(g_digits_0);
+            hud.status.players[2].next = Some(g_mark_2);
+        }
+
+        let m0 = center_align_2p_hud(&game, g_digits_0).expect("slot 0 shifts right");
+        assert!((m0.m[0][3] - 9.0).abs() < 1e-4);
+        assert!(m0.m[1][3].abs() < 1e-4);
+
+        let m2 = center_align_2p_hud(&game, g_mark_2).expect("slot 2 shifts right");
+        assert!((m2.m[0][3] - 5.0).abs() < 1e-4);
+        assert_eq!(center_align_2p_hud(&game, g_other), None);
+
+        // Adding a 3rd player disables 2P centering.
+        game.players[1].pkind = PlayerKind::Human;
+        assert_eq!(center_align_2p_hud(&game, g_digits_0), None);
+    }
+
+    #[test]
+    fn lcancel_flash_respects_port_mask_decays_and_resets_on_rollback() {
+        use melee_sim::game::structs::Fighter;
+        let mut game: Box<Game> = Box::default();
+        game.set_player_port(0, 0);
+        game.set_player_port(1, 1);
+        let f0 = Fighter {
+            player_idx: 0,
+            motion_id: LANDING_AIR_FIRST,
+            frames_since_shoulder: LCANCEL_WINDOW,
+            cur_anim_frame: 0.0,
+            frame_speed_mul: 1.0,
+            ..Fighter::default()
+        };
+        let fid0 = melee_sim::game::handles::FighterId(game.fighters.alloc(f0));
+
+        let f1 = Fighter {
+            player_idx: 1,
+            motion_id: LANDING_AIR_FIRST,
+            frames_since_shoulder: LCANCEL_WINDOW,
+            ..Fighter::default()
+        };
+        let fid1 = melee_sim::game::handles::FighterId(game.fighters.alloc(f1));
+
+        let mut flash = LCancelFlash::default();
+        // Port 0 only (online-safe local port mask = 1 << 0).
+        game.scene.frames_drawn = 10;
+        flash.update(&game, 1 << 0);
+        let c0 = flash.tint(fid0).expect("port 0 flashes red");
+        assert_eq!((c0.r, c0.g, c0.b), (0xFF, 0, 0));
+        assert!(c0.a > 0);
+        assert_eq!(flash.tint(fid1), None, "opponent port must not flash");
+
+        // Advancing frames decays and clears the flash.
+        game.fighters[fid0.0].cur_anim_frame = 5.0;
+        game.scene.frames_drawn = 10 + u32::from(LCANCEL_FLASH_FRAMES);
+        flash.update(&game, 1 << 0);
+        assert_eq!(flash.tint(fid0), None);
+
+        // Successful last-frame L-cancel (frames_since_shoulder == 6 on frame 0 -> 7 on frame 1)
+        // must not false-positive on frame 1.
+        game.fighters[fid0.0].motion_id = LANDING_AIR_FIRST + 1;
+        game.fighters[fid0.0].frames_since_shoulder = LCANCEL_WINDOW - 1;
+        game.fighters[fid0.0].cur_anim_frame = 0.0;
+        game.fighters[fid0.0].frame_speed_mul = 2.0;
+        game.scene.frames_drawn = 20;
+        flash.update(&game, 1 << 0);
+        assert_eq!(flash.tint(fid0), None);
+
+        game.fighters[fid0.0].frames_since_shoulder = LCANCEL_WINDOW;
+        game.fighters[fid0.0].cur_anim_frame = 2.0;
+        game.scene.frames_drawn = 21;
+        flash.update(&game, 1 << 0);
+        assert_eq!(
+            flash.tint(fid0),
+            None,
+            "frame 1 of a successful last-frame L-cancel must not flash red"
+        );
+    }
+
+    #[test]
+    fn fd_background_gobj_matches_cycling_pieces_on_fd_only() {
+        use melee_sim::game::gr::StKind;
+        use melee_sim::game::handles::GroundId;
+        use melee_sim::game::structs::Ground;
+        let mut game: Box<Game> = Box::default();
+        game.gr.set_stage_kind(StKind::Last.raw());
+        let mk_ground = |game: &mut Game, map_id: i32| {
+            let gid = GroundId(game.grounds.alloc(Ground {
+                map_id,
+                ..Ground::default()
+            }));
+            let gobj = game.world.create(3, 5, 0);
+            game.world.gobj_mut(gobj).user_data = Some(UserData::Ground(gid));
+            gobj
+        };
+        let platform = mk_ground(&mut game, 2);
+        let main_obj = mk_ground(&mut game, 3);
+        let bg_piece_first = mk_ground(&mut game, 4);
+        let bg_piece_last = mk_ground(&mut game, 9);
+
+        assert!(!is_fd_background_gobj(&game, platform));
+        assert!(!is_fd_background_gobj(&game, main_obj));
+        assert!(is_fd_background_gobj(&game, bg_piece_first));
+        assert!(is_fd_background_gobj(&game, bg_piece_last));
+
+        game.gr.set_stage_kind(StKind::Battle.raw());
+        assert!(!is_fd_background_gobj(&game, bg_piece_first));
     }
 }

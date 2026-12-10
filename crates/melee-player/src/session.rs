@@ -178,6 +178,13 @@ impl Platform {
     pub(crate) fn replay(&mut self, s: &mut melee_sim::game::session::Session) {
         use melee_sim::game::gm::machine::Phase;
         use melee_sim::game::record::{Recorder, Setup};
+        if s.game
+            .recorder
+            .as_deref()
+            .is_some_and(|r| r.is_rollback_aware())
+        {
+            return;
+        }
         let unrebuilt = !s.in_live_match();
         let saves = saves_replays(s.setup.ruleset);
         let g = &mut s.game;
@@ -284,6 +291,13 @@ impl Platform {
     /// poisons `aside.game` or subsequent VS matches.
     fn prepare_replay_step(&mut self, s: &mut melee_sim::game::session::Session) -> bool {
         let was_live = s.in_live_match();
+        if s.game
+            .recorder
+            .as_deref()
+            .is_some_and(|r| r.is_rollback_aware())
+        {
+            return was_live;
+        }
         if s.game.scene.ending != 0 {
             if was_live {
                 if let Some(r) = s.game.recorder.take() {
@@ -302,6 +316,13 @@ impl Platform {
     /// Reconciles replay state after a console step, clearing any stale slot across live-match
     /// handoff/handback transitions before updating the recorder.
     fn finish_replay_step(&mut self, s: &mut melee_sim::game::session::Session, was_live: bool) {
+        if s.game
+            .recorder
+            .as_deref()
+            .is_some_and(|r| r.is_rollback_aware())
+        {
+            return;
+        }
         let is_live = s.in_live_match();
         if was_live != is_live {
             self.slp = None;
@@ -409,6 +430,11 @@ impl Drop for Session {
     /// are lost on quit, and with `--card-after` saves the console's card (atomically).
     fn drop(&mut self) {
         if let (Some(p), power::Run::Console(s)) = (&mut self.console, &mut self.run)
+            && !s
+                .game
+                .recorder
+                .as_deref()
+                .is_some_and(|r| r.is_rollback_aware())
             && let Some(r) = s.game.recorder.take()
         {
             p.save_replay(r);
@@ -1084,10 +1110,14 @@ impl Session {
         self.tick_inner(pads, None, menu_hook)
     }
 
-    /// Whether a legacy non-rollback recorder (`.inputs` session recording or in-game `.slp`
-    /// `Game::recorder`) is attached to this session.
+    /// Whether a legacy non-rollback recorder (`.inputs` session recording or a non-rollback-aware
+    /// in-game `.slp` `Game::recorder`) is attached to this session.
     pub(crate) fn has_legacy_recorder(&self) -> bool {
-        self.game().recorder.is_some() || self.console.as_ref().is_some_and(|p| p.rec.is_some())
+        self.game()
+            .recorder
+            .as_deref()
+            .is_some_and(|r| !r.is_rollback_aware())
+            || self.console.as_ref().is_some_and(|p| p.rec.is_some())
     }
 
     fn bump_scene_gen(

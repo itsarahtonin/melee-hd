@@ -385,6 +385,14 @@ impl Settings {
         Ok(s)
     }
 
+    /// [`Settings::live`] with Slippi's Frozen Pokémon Stadium toggle set explicitly (used by
+    /// downstream Slippi online clients whose negotiated match settings specify `frozen_ps`).
+    pub fn live_online(r: &ReplayStart, frozen_ps: bool) -> Result<Settings, CodeError> {
+        let mut s = Settings::live(r)?;
+        s.rules = s.rules.with_stadium_frozen(frozen_ps);
+        Ok(s)
+    }
+
     /// Whether a match built as Slippi's playback builds one (a replay's, a live match) with
     /// start data `d` runs with the allocator model, laid out as playback's heap: as `rules`
     /// choose ([`Rules::playback_runs_model`]). Under Vanilla's modelling (Vanilla's rules,

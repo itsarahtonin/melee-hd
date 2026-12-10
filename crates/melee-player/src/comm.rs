@@ -2473,6 +2473,7 @@ mod tests {
             start_at: SystemTime::UNIX_EPOCH,
             last_frame: GAME_FIRST_FRAME,
             characters: Default::default(),
+            player_names: None,
             played_on: "melee-hd".into(),
             unlocks: None,
             playback_note: None,

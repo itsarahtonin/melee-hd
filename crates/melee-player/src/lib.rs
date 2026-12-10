@@ -194,8 +194,9 @@ pub(crate) use session::{bench_follow, replay_fp};
 
 pub use egui;
 pub use ext::{
-    Brand, Extension, HudContext, MenuAction, MenuIntercept, MenuPlace, NoopExtension,
-    PanelContext, Snapshot, SnapshotError, TabSpec, TickContext, TickExtension, TickOutcome, brand,
+    Brand, CosmeticOverrides, Extension, FriendlyIndicator, FriendlyKind, HudContext, MenuAction,
+    MenuIntercept, MenuPlace, NoopExtension, OnlineMatchConfig, OnlinePlayer, PanelContext,
+    Snapshot, SnapshotError, TabSpec, TickContext, TickExtension, TickOutcome, brand,
 };
 pub use melee_input;
 pub use melee_render;
@@ -1579,6 +1580,21 @@ impl App {
         } else {
             None
         };
+        let ext_cosmetics = self.ext.cosmetics();
+        let friendly = ext_cosmetics
+            .friendly_indicator_port
+            .and_then(|port| {
+                self.session.as_ref().map(|s| {
+                    melee_render::cosmetic::friendly_indicators(
+                        s.game(),
+                        s.data(),
+                        &self.frames.hsd.pass_cameras,
+                        port,
+                        self.frames.hsd.widescreen,
+                    )
+                })
+            })
+            .unwrap_or_default();
         let mut hud = ext::HudContext::new(
             game,
             menu_place,
@@ -1586,6 +1602,7 @@ impl App {
             false,
             self.aspect.shown,
             self.ticks,
+            &friendly,
         );
         let ext = &mut *self.ext;
         let (out, wants_kb, _wants_ptr) = hw.prepare_hud(shown, |ctx| {
@@ -3052,6 +3069,11 @@ impl App {
         } else {
             None
         };
+        let ext_cosmetics = self.ext.cosmetics();
+        self.frames.hsd.lagless_fod = ext_cosmetics.lagless_fod;
+        self.frames.hsd.freeze_fd_background = ext_cosmetics.freeze_fd_background;
+        self.frames.hsd.center_align_2p_hud = ext_cosmetics.center_align_2p_hud;
+        self.frames.hsd.flash_red_lcancel_ports = ext_cosmetics.flash_red_lcancel_ports;
         let last = self.frames.hsd.perf_host.take();
         self.frames.hsd.perf_host = Some(self.host_times.host(last));
         let gpu = self.renderer.get_or_insert_with(|| {
@@ -3279,6 +3301,23 @@ impl App {
         let mut emitted_bar_control = None;
         let mut bar_repaint_after = name_fade_repaint;
         let mut hud_open_req = (false, None);
+        let ext_cosmetics = ext.cosmetics();
+        let friendly = if wants_hud {
+            ext_cosmetics
+                .friendly_indicator_port
+                .map(|port| {
+                    melee_render::cosmetic::friendly_indicators(
+                        m.game,
+                        m.data,
+                        &self.frames.hsd.pass_cameras,
+                        port,
+                        self.frames.hsd.widescreen,
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let (mut hud_out, hud_wants_kb) = if wants_hud && let Some(hw) = hud_window.as_mut() {
             let hud_menu_place = if m.console {
                 hooks::menu_place(m.game)
@@ -3294,6 +3333,7 @@ impl App {
                 panel_open,
                 aspect.shown,
                 self.ticks,
+                &friendly,
             );
             let (out, wants_kb, _wants_ptr) = hw.prepare_hud(shown, |ctx| {
                 ext.paint_hud(ctx, &mut hud);

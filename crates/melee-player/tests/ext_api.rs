@@ -2,7 +2,8 @@
 //! downstream crate with custom [`Brand`], [`Extension`], and [`TickExtension`] implementations.
 
 use melee_player::{
-    Brand, Extension, GAME_STACK, HudContext, MenuAction, MenuIntercept, MenuPlace, NoopExtension,
+    Brand, CosmeticOverrides, Extension, FriendlyIndicator, FriendlyKind, GAME_STACK, HudContext,
+    MenuAction, MenuIntercept, MenuPlace, NoopExtension, OnlineMatchConfig, OnlinePlayer,
     PanelContext, SnapshotError, TabSpec, TickContext, TickExtension, TickOutcome, brand, egui,
 };
 
@@ -127,16 +128,75 @@ fn library_extension_surface_compiles_and_exposes_defaults() {
         MenuIntercept::Pass
     );
 
-    // Ensure rollback replay & error types remain publicly callable from downstream crates.
-    let _check_rollback_api = |ctx: &mut TickContext<'_>| -> Result<(), SnapshotError> {
-        let mut snap = ctx.save_snapshot();
-        ctx.save_snapshot_into(&mut snap);
-        ctx.restore_snapshot(&snap)?;
-        let _ = ctx.step_replay_silent(ctx.pads())?;
-        let _ = ctx.step_replay_present(ctx.pads())?;
-        Ok(())
-    };
+    // Ensure rollback replay, online match, and cosmetic override APIs remain publicly callable.
+    let _check_rollback_api =
+        |ctx: &mut TickContext<'_>, cfg: &OnlineMatchConfig| -> Result<(), SnapshotError> {
+            let mut snap = ctx.save_snapshot();
+            ctx.save_snapshot_into(&mut snap);
+            ctx.restore_snapshot(&snap)?;
+            let _ = ctx.step_replay_silent(ctx.pads())?;
+            let _ = ctx.step_replay_present(ctx.pads())?;
+            let _ = ctx.in_live_match();
+            let _ = ctx.start_online_match(cfg);
+            let _ = ctx.exit_online_match();
+            Ok(())
+        };
     let _ = _check_rollback_api;
+    let overrides = CosmeticOverrides {
+        lagless_fod: true,
+        freeze_fd_background: true,
+        center_align_2p_hud: true,
+        flash_red_lcancel_ports: 1 << 0,
+        friendly_indicator_port: Some(0),
+    };
+    assert!(overrides.lagless_fod);
+    assert_eq!(NoopExtension.cosmetics(), CosmeticOverrides::default());
+    let sample_ind = FriendlyIndicator {
+        slot: 0,
+        kind: FriendlyKind::You,
+        norm_pos: [0.5, 0.5],
+        team: 0,
+    };
+    assert_eq!(sample_ind.kind, FriendlyKind::You);
+    let sample_cfg = OnlineMatchConfig {
+        stage: 32,
+        players: vec![
+            OnlinePlayer {
+                port: 0,
+                character: 2,
+                costume: 0,
+                kind: 0,
+                cpu_level: 0,
+                team: 0,
+                nametag: [0; 8],
+                display_name: "P1".to_owned(),
+                connect_code: "ONE#123".to_owned(),
+                slippi_uid: String::new(),
+            },
+            OnlinePlayer {
+                port: 1,
+                character: 9,
+                costume: 0,
+                kind: 0,
+                cpu_level: 0,
+                team: 1,
+                nametag: [0; 8],
+                display_name: "P2".to_owned(),
+                connect_code: "TWO#456".to_owned(),
+                slippi_uid: String::new(),
+            },
+        ],
+        stocks: 4,
+        minutes: 8,
+        teams: false,
+        rng_seed: 0x1234_5678,
+        frozen_ps: true,
+        match_id: "mode.direct-test".to_owned(),
+        game_number: 1,
+        tiebreak_number: 0,
+        record_slp: true,
+    };
+    assert_eq!(sample_cfg.players.len(), 2);
     assert_ne!(
         SnapshotError::SessionKindMismatch,
         SnapshotError::SceneBoundaryCrossed

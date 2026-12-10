@@ -110,6 +110,36 @@ const ITEMS_P_LINK: u8 = super::it::P_LINK_ITEM;
 const SCENE_VS: [u8; 2] = [2, 2];
 const SCENE_PLAYBACK: [u8; 2] = [1, 14];
 
+/// Online match metadata embedded in Slippi's `GAME_START` (`0x36`) event for online replays.
+#[derive(Clone, Debug, PartialEq, Eq, melee_derive::StateEq)]
+pub struct OnlineGameInfo {
+    /// Per-port display names (up to 31 bytes each, null-padded).
+    pub display_names: [[u8; 31]; 4],
+    /// Per-port connect codes (up to 10 bytes each, null-padded, Shift-JIS `#` or ASCII).
+    pub connect_codes: [[u8; 10]; 4],
+    /// Per-port Slippi UIDs (up to 29 bytes each, null-padded).
+    pub slippi_uids: [[u8; 29]; 4],
+    /// Match ID string (up to 51 bytes, null-padded).
+    pub match_id: [u8; 51],
+    /// 1-based game number within the set.
+    pub game_number: u32,
+    /// Tiebreak number within the game.
+    pub tiebreak_number: u32,
+}
+
+impl Default for OnlineGameInfo {
+    fn default() -> Self {
+        Self {
+            display_names: [[0; 31]; 4],
+            connect_codes: [[0; 10]; 4],
+            slippi_uids: [[0; 29]; 4],
+            match_id: [0; 51],
+            game_number: 0,
+            tiebreak_number: 0,
+        }
+    }
+}
+
 /// What a recording needs beyond the state: what the codes read from outside the match.
 #[derive(Clone, Debug, Default, PartialEq, Eq, melee_derive::StateEq)]
 pub struct Setup {
@@ -140,6 +170,11 @@ pub struct Setup {
     /// match the Slippi ruleset builds as playback builds a replay's (`Playback::live`) records
     /// the scene the menus started it in; none is the VS mode's match.
     pub scene: Option<[u8; 2]>,
+    /// Whether this recorder is driven by a downstream rollback loop (enables rollback checkpoints
+    /// and explicit `latest_finalized_frame` in `FRAME_BOOKEND` events).
+    pub rollback_aware: bool,
+    /// Optional Slippi online player/match metadata written into `GAME_START`.
+    pub online: Option<OnlineGameInfo>,
 }
 
 impl Setup {
@@ -273,6 +308,70 @@ pub fn live_start(g: &Game, d: &StartMeleeData) -> (super::vs_match::ReplayStart
     (start, setup)
 }
 
+/// Builds a Slippi 3.19.1 [`super::vs_match::ReplayStart`] and rollback-aware [`Setup`] for a
+/// negotiated online match with explicit `seed`, `frozen_ps`, Shift-JIS `nametags`, and optional
+/// [`OnlineGameInfo`].
+pub fn online_start(
+    d: &StartMeleeData,
+    seed: u32,
+    frozen_ps: bool,
+    nametags: [[u16; 8]; 4],
+    online: Option<OnlineGameInfo>,
+) -> (super::vs_match::ReplayStart, Setup) {
+    let mut info = export_start(d);
+    info[CALLBACKS].fill(0);
+    for port in 0..4 {
+        let p = 0x60 + 0x24 * port;
+        if info[p + 1] != PlayerKind::Human {
+            continue;
+        }
+        if info[p + 3] > super::playback::costume_count(info[p]) {
+            info[p + 3] = 0;
+        }
+    }
+    let ucf_pads = super::ucf::Pads::default();
+    let codes = ruleset_playback_codes(&ucf_pads);
+    let mut response = vec![1u8];
+    response.extend_from_slice(&seed.to_be_bytes());
+    response.extend_from_slice(&info);
+    let ucf = 1u32;
+    for _ in 0..8 {
+        response.extend_from_slice(&ucf.to_be_bytes());
+    }
+    for tag in nametags {
+        for h in tag {
+            response.extend_from_slice(&h.to_be_bytes());
+        }
+    }
+    response.extend_from_slice(&[0, 1, u8::from(frozen_ps), 0]);
+    if let Some(ref info_online) = online {
+        for name in &info_online.display_names {
+            response.extend_from_slice(name);
+        }
+    } else {
+        response.extend_from_slice(&[0; 4 * 31]);
+    }
+    response.extend_from_slice(&(codes.len() as u32).to_be_bytes());
+    let setup = Setup {
+        nametags,
+        frozen_ps,
+        language: 1,
+        scene: Some(SCENE_VS),
+        rollback_aware: true,
+        online,
+        ..Setup::slippi()
+    };
+    let start = super::vs_match::ReplayStart {
+        info: info.to_vec(),
+        seed,
+        nametags,
+        codes,
+        response,
+        unlocks: None,
+    };
+    (start, setup)
+}
+
 /// UCF's pad buffer code's injection (`game::slippi::UCF_PAD_BUFFER`) and where its data
 /// starts in it: the twelve words after the body's first.
 const PAD_BUFFER_DATA: core::ops::Range<usize> = 8 + 4..8 + 4 + 48;
@@ -300,6 +399,15 @@ fn codes_as_they_stand(codes: &[u8], pads: &super::ucf::Pads) -> Vec<u8> {
         at += len;
     }
     out
+}
+
+/// Bounded checkpoint of recorder stream offsets and character frame counts for rollback recovery.
+#[derive(Clone, Debug)]
+struct RollbackCheckpoint {
+    frame: i32,
+    raw_len: usize,
+    last_frame: Option<i32>,
+    characters: [Vec<(u8, u32)>; 4],
 }
 
 /// The recording: the event stream sent so far, and what the codes keep between events.
@@ -332,6 +440,10 @@ pub struct Recorder {
     /// the first, when some did (`live::DisplayPhase`, design call 9): the match may not play
     /// back exactly.
     display_phase: Option<(u32, u32)>,
+    /// Explicit `latestFinalizedFrame` written into `FRAME_BOOKEND` (`0x3C`) when rollback-aware.
+    latest_finalized: Option<i32>,
+    /// Ring of recent frame checkpoints kept when `setup.rollback_aware` is true.
+    checkpoints: Vec<RollbackCheckpoint>,
 }
 
 impl Recorder {
@@ -343,6 +455,55 @@ impl Recorder {
             characters: core::array::from_fn(|_| Vec::with_capacity(4)),
             ..Recorder::default()
         }
+    }
+
+    /// Creates a rollback-aware recorder permitted alongside `TickContext::restore_snapshot`.
+    pub fn new_rollback(mut setup: Setup) -> Recorder {
+        setup.rollback_aware = true;
+        Self::new(setup)
+    }
+
+    /// Whether this recorder explicitly supports rollback rewinding and `latestFinalizedFrame`.
+    pub fn is_rollback_aware(&self) -> bool {
+        self.setup.rollback_aware
+    }
+
+    /// Current Slippi frame index (`FIRST_FRAME` = -123 on tick 0).
+    pub fn frame(&self) -> i32 {
+        self.frame
+    }
+
+    /// Sets the `latestFinalizedFrame` field written into subsequent `FRAME_BOOKEND` (`0x3C`)
+    /// events. `None` writes the current frame (offline default).
+    pub fn set_latest_finalized(&mut self, frame: Option<i32>) {
+        self.latest_finalized = frame;
+    }
+
+    /// Rewinds recorder frame state to replay starting at `frame` after a rollback restore.
+    /// Returns `true` when a checkpoint for `frame` was found and restored, or `false` (leaving
+    /// recorder state untouched) if `frame` is outside the retained checkpoint ring.
+    /// When `keep_rollback_frames` is `true`, previously written mispredicted frame events remain
+    /// in `raw` (matching Slippi Dolphin's wire stream) while `frame`, `last_frame`,
+    /// `game_end_sent`, and metadata `characters` rewind cleanly; when `false`, `raw` is also
+    /// truncated back to the checkpoint at `frame`.
+    pub fn rollback_to(&mut self, frame: i32, keep_rollback_frames: bool) -> bool {
+        let Some(pos) = self.checkpoints.iter().position(|c| c.frame == frame) else {
+            return false;
+        };
+        let cp = self.checkpoints[pos].clone();
+        self.frame = frame.wrapping_sub(1);
+        self.last_frame = cp.last_frame;
+        self.game_end_sent = false;
+        self.frame_buf.clear();
+        self.frame_start_done = false;
+        self.items_done = false;
+        self.lcancel.fill(0);
+        self.characters = cp.characters;
+        if !keep_rollback_frames && cp.raw_len <= self.raw.len() {
+            self.raw.truncate(cp.raw_len);
+        }
+        self.checkpoints.truncate(pos);
+        true
     }
 
     /// Reserves headroom in `raw` and `frame_buf` between ticks on the host side so long
@@ -504,14 +665,32 @@ impl Recorder {
             s.scene.unwrap_or(SCENE_VS)
         });
         // Display names, connect codes and Slippi UIDs: online only.
-        w.zeros(4 * (31 + 10 + 29));
+        if let Some(ref online) = s.online {
+            for name in &online.display_names {
+                w.bytes(name);
+            }
+            for code in &online.connect_codes {
+                w.bytes(code);
+            }
+            for uid in &online.slippi_uids {
+                w.bytes(uid);
+            }
+        } else {
+            w.zeros(4 * (31 + 10 + 29));
+        }
         w.u8(if from_menus {
             g.game_data.saved_language()
         } else {
             s.language
         });
         // The match ID, game number and tiebreak number: online only.
-        w.zeros(51 + 4 + 4);
+        if let Some(ref online) = s.online {
+            w.bytes(&online.match_id);
+            w.u32(online.game_number);
+            w.u32(online.tiebreak_number);
+        } else {
+            w.zeros(51 + 4 + 4);
+        }
         debug_assert_eq!(w.0.len() - start, 1 + GAME_START_LEN);
         // The code list in split messages, through one buffer the codes reuse: past a short
         // last block it keeps the block before's bytes.
@@ -710,8 +889,7 @@ impl Recorder {
         let mut w = W(std::mem::take(&mut self.frame_buf));
         w.u8(command::FRAME_BOOKEND);
         w.i32(self.frame);
-        // The latest finalized frame: this one, without rollback.
-        w.i32(self.frame);
+        w.i32(self.latest_finalized.unwrap_or(self.frame));
         self.raw.extend_from_slice(&w.0);
         w.0.clear();
         self.frame_buf = w.0;
@@ -791,6 +969,18 @@ pub(crate) fn count_frame(g: &mut Game) {
         } else {
             r.frame.wrapping_add(1)
         };
+        if r.setup.rollback_aware {
+            const MAX_CHECKPOINTS: usize = 16;
+            if r.checkpoints.len() >= MAX_CHECKPOINTS {
+                r.checkpoints.remove(0);
+            }
+            r.checkpoints.push(RollbackCheckpoint {
+                frame: r.frame,
+                raw_len: r.raw.len(),
+                last_frame: r.last_frame,
+                characters: r.characters.clone(),
+            });
+        }
     });
 }
 

@@ -229,12 +229,23 @@ impl Ctx<'_> {
         self.copy_from_efb(&img, 0, 0, true);
     }
 
+    /// Whether `d` is Fountain of Dreams' dynamic reflection image descriptor.
+    pub fn is_fod_reflection_image(&self, d: DataRef) -> bool {
+        self.game
+            .gr
+            .izumi_reflection()
+            .is_some_and(|r| r.image == Some(d))
+    }
+
     /// Fountain of Dreams' reflection image, when `d` is the stage archive's descriptor its
     /// water shows: the stage rewrites that descriptor for an 80x60 image the reflection
     /// camera's render is copied into (`grIzumi_801CCD98`), which the presentation keeps. When
     /// `fod_reflection_ratio` or `widescreen` is set, it enlarges and widens
     /// ([`Ctx::reflection_rect`]).
     pub fn reflection_image(&self, d: DataRef) -> Option<Image> {
+        if self.hsd.lagless_fod {
+            return None;
+        }
         let r = self.game.gr.izumi_reflection()?;
         if r.image != Some(d) {
             return None;

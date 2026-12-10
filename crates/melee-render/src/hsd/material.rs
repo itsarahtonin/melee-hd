@@ -306,6 +306,20 @@ impl Ctx<'_> {
         } else {
             None
         };
+        let lcancel_tint = (!flags.outline)
+            .then_some(self.hsd.rendering_fighter)
+            .flatten()
+            .and_then(|f| self.hsd.lcancel_flash.tint(f));
+        let tint = match (tint, lcancel_tint) {
+            (Some(base), Some(flash)) => Some(Color {
+                r: base.r.saturating_add(flash.r),
+                g: base.g / 2,
+                b: base.b / 2,
+                a: base.a.max(flash.a),
+            }),
+            (None, Some(flash)) => Some(flash),
+            (other, None) => other,
+        };
         if let Some(mut tint) = tint {
             if crate::mutation::on("ftMaterial_800BF6BC") {
                 tint.r ^= 0x10;
