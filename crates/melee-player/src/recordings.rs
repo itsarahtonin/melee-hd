@@ -642,6 +642,17 @@ fn match_rules_label(rules: melee_slippi::stats::MatchRules) -> String {
 }
 
 const STATS_GOLD: egui::Color32 = egui::Color32::from_rgb(245, 200, 66);
+const STATS_CARD_BG: egui::Color32 = egui::Color32::from_rgba_premultiplied(16, 18, 22, 238);
+const STATS_CARD_BORDER: egui::Color32 = egui::Color32::from_rgb(45, 50, 59);
+const STATS_DIVIDER: egui::Color32 = egui::Color32::from_rgb(38, 43, 52);
+const STATS_SECTION_RULE: egui::Color32 = egui::Color32::from_rgb(34, 39, 48);
+const STATS_SECTION_TEXT: egui::Color32 = egui::Color32::from_rgb(141, 152, 171);
+const STATS_TEXT_BRIGHT: egui::Color32 = egui::Color32::from_rgb(238, 241, 246);
+const STATS_TEXT_LABEL: egui::Color32 = egui::Color32::from_rgb(199, 205, 216);
+const STATS_TEXT_VALUE: egui::Color32 = egui::Color32::from_rgb(214, 219, 227);
+const STATS_TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(150, 160, 176);
+const STATS_SUBTITLE: egui::Color32 = egui::Color32::from_rgb(143, 152, 168);
+const STATS_STRIPE_BG: egui::Color32 = egui::Color32::from_rgba_premultiplied(8, 8, 8, 8);
 const DAMAGE_HIGH: egui::Color32 = egui::Color32::from_rgb(240, 110, 110);
 const DAMAGE_MED: egui::Color32 = egui::Color32::from_rgb(245, 190, 75);
 const DAMAGE_LOW: egui::Color32 = egui::Color32::from_rgb(130, 215, 140);
@@ -691,70 +702,20 @@ fn render_player_badge(ui: &mut egui::Ui, ps: &melee_slippi::stats::PlayerStats)
     });
 }
 
-fn grid_cell(ui: &mut egui::Ui, width: f32, add_contents: impl FnOnce(&mut egui::Ui)) {
+fn table_header_cell(ui: &mut egui::Ui, width: f32, text: &str) {
+    let row_h = ui.text_style_height(&egui::TextStyle::Body);
     ui.allocate_ui_with_layout(
-        egui::vec2(width, 0.0),
-        egui::Layout::top_down(egui::Align::LEFT),
+        egui::vec2(width, row_h),
+        egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.set_width(width);
             ui.set_max_width(width);
-            add_contents(ui);
+            ui.add(
+                egui::Label::new(egui::RichText::new(text).color(STATS_SECTION_TEXT).strong())
+                    .truncate(),
+            );
         },
     );
-}
-
-fn render_player_column_header(
-    ui: &mut egui::Ui,
-    ps: &melee_slippi::stats::PlayerStats,
-    col_w: f32,
-    compact: bool,
-) {
-    let color = crate::viewer::port_color(ps.port);
-    let full = format!("P{} {}", ps.port + 1, player_header_label(ps));
-    let sub = player_subtitle(ps);
-    grid_cell(ui, col_w, |ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
-        if compact {
-            // Line 1: port badge + muted CPU/tag; Line 2: full-width character name.
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(
-                    egui::RichText::new(format!("P{}", ps.port + 1))
-                        .color(color)
-                        .small()
-                        .strong(),
-                );
-                if let Some(sub) = &sub {
-                    ui.add(egui::Label::new(egui::RichText::new(sub).weak().small()).truncate())
-                        .on_hover_text(&full);
-                }
-            });
-            ui.add(
-                egui::Label::new(egui::RichText::new(character(ps.character_kind)).strong())
-                    .truncate(),
-            )
-            .on_hover_text(&full);
-        } else {
-            // 2-player header: port + character on line 1, optional muted CPU/tag on line 2.
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(
-                    egui::RichText::new(format!("P{}", ps.port + 1))
-                        .color(color)
-                        .strong(),
-                );
-                ui.add(
-                    egui::Label::new(egui::RichText::new(character(ps.character_kind)).strong())
-                        .truncate(),
-                )
-                .on_hover_text(&full);
-            });
-            if let Some(sub) = &sub {
-                ui.add(egui::Label::new(egui::RichText::new(sub).weak().small()).truncate())
-                    .on_hover_text(&full);
-            }
-        }
-    });
 }
 
 fn two_player_winners(a: Option<f64>, b: Option<f64>, better: Better) -> [bool; 2] {
@@ -798,9 +759,12 @@ fn match_stats_card(
     let outer_w = ui.available_width();
     ui.add_space(6.0);
     egui::Frame::group(ui.style())
-        .inner_margin(egui::Margin::same(10))
+        .fill(STATS_CARD_BG)
+        .stroke(egui::Stroke::new(1.0, STATS_CARD_BORDER))
+        .inner_margin(egui::Margin::same(12))
+        .corner_radius(6.0)
         .show(ui, |ui| {
-            let inner_w = (outer_w - 22.0).max(160.0);
+            let inner_w = (outer_w - 26.0).max(160.0);
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
             ui.horizontal_wrapped(|ui| {
@@ -838,6 +802,237 @@ fn match_stats_card(
     seek
 }
 
+struct OverallTable<'a> {
+    ui: &'a mut egui::Ui,
+    total_w: f32,
+    pad_x: f32,
+    label_w: f32,
+    col_gap: f32,
+    player_w: f32,
+    is_singles: bool,
+    compact: bool,
+    first_section: bool,
+    section_row: usize,
+}
+
+impl<'a> OverallTable<'a> {
+    fn col_right(&self, i: usize, left: f32) -> f32 {
+        left + self.pad_x
+            + self.label_w
+            + self.col_gap * (i + 1) as f32
+            + self.player_w * (i + 1) as f32
+    }
+
+    fn render_headers(&mut self, players: &[melee_slippi::stats::PlayerStats]) {
+        let body_font = egui::TextStyle::Body.resolve(self.ui.style());
+        let sub_font = egui::TextStyle::Small.resolve(self.ui.style());
+        let hdr_font = if self.compact {
+            egui::FontId::proportional((body_font.size - 1.0).max(11.0))
+        } else {
+            body_font
+        };
+
+        let mut prepared = Vec::with_capacity(players.len());
+        let mut max_l1_h = 0.0_f32;
+        let mut max_l2_h = 0.0_f32;
+        for ps in players {
+            let color = crate::viewer::port_color(ps.port);
+            let full = format!("P{} {}", ps.port + 1, player_header_label(ps));
+            let mut l1_job = egui::text::LayoutJob::default();
+            l1_job.append(
+                &format!("P{} ", ps.port + 1),
+                0.0,
+                egui::TextFormat::simple(hdr_font.clone(), color),
+            );
+            l1_job.append(
+                &character(ps.character_kind),
+                0.0,
+                egui::TextFormat::simple(hdr_font.clone(), STATS_TEXT_BRIGHT),
+            );
+            l1_job.wrap = egui::text::TextWrapping::truncate_at_width(self.player_w);
+            let l1 = self.ui.painter().layout_job(l1_job);
+            max_l1_h = max_l1_h.max(l1.size().y);
+
+            let l2 = player_subtitle(ps).map(|sub| {
+                let mut l2_job = egui::text::LayoutJob::single_section(
+                    sub,
+                    egui::TextFormat::simple(sub_font.clone(), STATS_SUBTITLE),
+                );
+                l2_job.wrap = egui::text::TextWrapping::truncate_at_width(self.player_w);
+                let g = self.ui.painter().layout_job(l2_job);
+                max_l2_h = max_l2_h.max(g.size().y);
+                g
+            });
+            prepared.push((ps.port, full, l1, l2));
+        }
+
+        let header_h = max_l1_h + if max_l2_h > 0.0 { 2.0 + max_l2_h } else { 0.0 } + 8.0;
+        let (rect, _) = self
+            .ui
+            .allocate_exact_size(egui::vec2(self.total_w, header_h), egui::Sense::hover());
+
+        for (i, (port, full, l1, l2)) in prepared.into_iter().enumerate() {
+            let right = self.col_right(i, rect.left());
+            let left = right - self.player_w;
+            let l1_pos = egui::pos2(
+                right - l1.size().x,
+                rect.top() + (max_l1_h - l1.size().y) * 0.5,
+            );
+            self.ui.painter().galley(l1_pos, l1, STATS_TEXT_BRIGHT);
+            if let Some(l2) = l2 {
+                let l2_pos = egui::pos2(right - l2.size().x, rect.top() + max_l1_h + 2.0);
+                self.ui.painter().galley(l2_pos, l2, STATS_SUBTITLE);
+            }
+            let col_rect = egui::Rect::from_min_max(
+                egui::pos2(left, rect.top()),
+                egui::pos2(right, rect.bottom()),
+            );
+            self.ui
+                .interact(
+                    col_rect,
+                    self.ui.make_persistent_id(("stats-overall-hdr", port)),
+                    egui::Sense::hover(),
+                )
+                .on_hover_text(full);
+        }
+
+        self.ui.painter().line_segment(
+            [
+                egui::pos2(rect.left(), rect.bottom()),
+                egui::pos2(rect.right(), rect.bottom()),
+            ],
+            egui::Stroke::new(1.0, STATS_DIVIDER),
+        );
+    }
+
+    fn section(&mut self, title: crate::text::Text) {
+        self.ui
+            .add_space(if self.first_section { 8.0 } else { 12.0 });
+        self.first_section = false;
+        self.section_row = 0;
+
+        let font = egui::FontId::proportional(11.0);
+        let job = egui::text::LayoutJob::single_section(
+            title.get().to_uppercase(),
+            egui::TextFormat::simple(font, STATS_SECTION_TEXT),
+        );
+        let galley = self.ui.painter().layout_job(job);
+        let row_h = galley.size().y + 4.0;
+        let (rect, _) = self
+            .ui
+            .allocate_exact_size(egui::vec2(self.total_w, row_h), egui::Sense::hover());
+
+        let text_x = rect.left() + self.pad_x;
+        let text_y = rect.center().y - galley.size().y * 0.5;
+        let rule_start = text_x + galley.size().x + 8.0;
+        let rule_end = rect.right() - self.pad_x;
+        self.ui
+            .painter()
+            .galley(egui::pos2(text_x, text_y), galley, STATS_SECTION_TEXT);
+        if rule_start < rule_end {
+            self.ui.painter().line_segment(
+                [
+                    egui::pos2(rule_start, rect.center().y),
+                    egui::pos2(rule_end, rect.center().y),
+                ],
+                egui::Stroke::new(1.0, STATS_SECTION_RULE),
+            );
+        }
+        self.ui.add_space(2.0);
+    }
+
+    fn row(
+        &mut self,
+        label: crate::text::Text,
+        values: &[String],
+        scores: &[Option<f64>],
+        better: Option<Better>,
+    ) {
+        let body_font = egui::TextStyle::Body.resolve(self.ui.style());
+        let val_font = if self.compact {
+            egui::FontId::proportional((body_font.size - 1.5).max(11.0))
+        } else {
+            body_font.clone()
+        };
+
+        let mut label_job = egui::text::LayoutJob::single_section(
+            label.get().to_owned(),
+            egui::TextFormat::simple(body_font, STATS_TEXT_LABEL),
+        );
+        label_job.wrap.max_width = (self.label_w - 4.0).max(40.0);
+        let label_galley = self.ui.painter().layout_job(label_job);
+
+        let winners = match (self.is_singles, better) {
+            (true, Some(b)) => two_player_winners(scores[0], scores[1], b),
+            _ => [false, false],
+        };
+        let any_winner = winners[0] || winners[1];
+
+        let mut val_galleys = Vec::with_capacity(values.len());
+        let mut max_val_h = 0.0_f32;
+        for (i, val) in values.iter().enumerate() {
+            let color = if i < 2 && winners[i] {
+                STATS_GOLD
+            } else if any_winner {
+                STATS_TEXT_MUTED
+            } else {
+                STATS_TEXT_VALUE
+            };
+            let mut val_job = egui::text::LayoutJob::single_section(
+                val.clone(),
+                egui::TextFormat::simple(val_font.clone(), color),
+            );
+            val_job.wrap = egui::text::TextWrapping::truncate_at_width(self.player_w);
+            let g = self.ui.painter().layout_job(val_job);
+            max_val_h = max_val_h.max(g.size().y);
+            val_galleys.push((color, val, g));
+        }
+
+        let row_h = label_galley.size().y.max(max_val_h) + 10.0;
+        let (rect, _) = self
+            .ui
+            .allocate_exact_size(egui::vec2(self.total_w, row_h), egui::Sense::hover());
+
+        if self.section_row % 2 == 1 {
+            self.ui.painter().rect_filled(rect, 3.0, STATS_STRIPE_BG);
+        }
+        self.section_row += 1;
+
+        let label_pos = egui::pos2(
+            rect.left() + self.pad_x,
+            rect.center().y - label_galley.size().y * 0.5,
+        );
+        self.ui
+            .painter()
+            .galley(label_pos, label_galley, STATS_TEXT_LABEL);
+
+        for (i, (color, val, galley)) in val_galleys.into_iter().enumerate() {
+            let right = self.col_right(i, rect.left());
+            let left = right - self.player_w;
+            let elided = galley.elided;
+            let pos = egui::pos2(
+                right - galley.size().x,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            self.ui.painter().galley(pos, galley, color);
+            if elided {
+                let cell_rect = egui::Rect::from_min_max(
+                    egui::pos2(left, rect.top()),
+                    egui::pos2(right, rect.bottom()),
+                );
+                self.ui
+                    .interact(
+                        cell_rect,
+                        self.ui
+                            .make_persistent_id(("stats-overall-val", label as usize, i)),
+                        egui::Sense::hover(),
+                    )
+                    .on_hover_text(val);
+            }
+        }
+    }
+}
+
 fn stats_overall_view(ui: &mut egui::Ui, stats: &melee_slippi::stats::MatchStats, inner_w: f32) {
     use crate::text::Text;
     if stats.players.is_empty() {
@@ -846,269 +1041,248 @@ fn stats_overall_view(ui: &mut egui::Ui, stats: &melee_slippi::stats::MatchStats
     let n = stats.players.len();
     let is_singles = n == 2;
     let compact = n > 2;
-    let cols = 1 + n;
+    let pad_x = 8.0_f32;
     let col_gap = if compact { 6.0 } else { 12.0 };
     let label_w = if compact {
         152.0_f32.min(inner_w * 0.34)
     } else {
-        200.0_f32.min(inner_w * 0.42)
+        248.0_f32.min(inner_w * 0.48)
     };
-    let remaining = (inner_w - label_w - col_gap * n as f32).max(0.0);
-    let player_w = (remaining / n as f32).max(76.0);
+    let remaining = (inner_w - 2.0 * pad_x - label_w - col_gap * n as f32).max(0.0);
+    let player_w = (remaining / n as f32).max(if compact { 72.0 } else { 96.0 });
+    let total_w = 2.0 * pad_x + label_w + col_gap * n as f32 + player_w * n as f32;
 
-    egui::Grid::new("match-stats-overall")
-        .num_columns(cols)
-        .min_col_width(0.0)
-        .spacing([col_gap, 4.0])
-        .striped(true)
-        .show(ui, |ui| {
-            // Player column headers divide all remaining card width evenly.
-            grid_cell(ui, label_w, |_| {});
-            for ps in &stats.players {
-                render_player_column_header(ui, ps, player_w, compact);
-            }
-            ui.end_row();
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let mut table = OverallTable {
+            ui,
+            total_w,
+            pad_x,
+            label_w,
+            col_gap,
+            player_w,
+            is_singles,
+            compact,
+            first_section: true,
+            section_row: 0,
+        };
+        table.render_headers(&stats.players);
 
-            let group_header = |ui: &mut egui::Ui, title: Text| {
-                ui.strong(title.get());
-                for _ in &stats.players {
-                    ui.label("");
+        // Offense.
+        table.section(Text::StatsGroupOffense);
+        let kills_s: Vec<String> = stats.players.iter().map(|p| p.kills.to_string()).collect();
+        let kills_v: Vec<Option<f64>> = stats
+            .players
+            .iter()
+            .map(|p| Some(f64::from(p.kills)))
+            .collect();
+        table.row(
+            Text::StatsRowKills,
+            &kills_s,
+            &kills_v,
+            Some(Better::Higher),
+        );
+
+        let dmg_s: Vec<String> = stats
+            .players
+            .iter()
+            .map(|p| format!("{:.1}", p.damage_done))
+            .collect();
+        let dmg_v: Vec<Option<f64>> = stats.players.iter().map(|p| Some(p.damage_done)).collect();
+        table.row(
+            Text::StatsRowDamageDone,
+            &dmg_s,
+            &dmg_v,
+            Some(Better::Higher),
+        );
+
+        let ocr_s: Vec<String> = stats
+            .players
+            .iter()
+            .map(|p| {
+                if !is_singles {
+                    return "—".to_owned();
                 }
-                ui.end_row();
-            };
-
-            let stat_row = |ui: &mut egui::Ui,
-                            label: Text,
-                            values: &[String],
-                            scores: &[Option<f64>],
-                            better: Option<Better>| {
-                grid_cell(ui, label_w, |ui| {
-                    ui.add(egui::Label::new(label.get()).wrap());
-                });
-                let winners = match (is_singles, better) {
-                    (true, Some(b)) => two_player_winners(scores[0], scores[1], b),
-                    _ => [false, false],
-                };
-                for (i, val) in values.iter().enumerate() {
-                    let is_win = i < 2 && winners[i];
-                    let rich = if is_win {
-                        egui::RichText::new(val).color(STATS_GOLD).strong()
-                    } else {
-                        egui::RichText::new(val)
-                    };
-                    ui.label(rich);
+                let r = p.opening_conversion_rate;
+                match r.percent() {
+                    Some(pct) => format!("{pct:.1}% ({}/{})", r.count, r.total),
+                    None => "—".to_owned(),
                 }
-                ui.end_row();
-            };
+            })
+            .collect();
+        let ocr_v: Vec<Option<f64>> = stats
+            .players
+            .iter()
+            .map(|p| {
+                is_singles
+                    .then(|| p.opening_conversion_rate.ratio())
+                    .flatten()
+            })
+            .collect();
+        table.row(
+            Text::StatsRowConversionRate,
+            &ocr_s,
+            &ocr_v,
+            Some(Better::Higher),
+        );
 
-            // Offense.
-            group_header(ui, Text::StatsGroupOffense);
-            let kills_s: Vec<String> = stats.players.iter().map(|p| p.kills.to_string()).collect();
-            let kills_v: Vec<Option<f64>> = stats
-                .players
-                .iter()
-                .map(|p| Some(f64::from(p.kills)))
-                .collect();
-            stat_row(
-                ui,
-                Text::StatsRowKills,
-                &kills_s,
-                &kills_v,
-                Some(Better::Higher),
-            );
-
-            let dmg_s: Vec<String> = stats
-                .players
-                .iter()
-                .map(|p| format!("{:.1}", p.damage_done))
-                .collect();
-            let dmg_v: Vec<Option<f64>> =
-                stats.players.iter().map(|p| Some(p.damage_done)).collect();
-            stat_row(
-                ui,
-                Text::StatsRowDamageDone,
-                &dmg_s,
-                &dmg_v,
-                Some(Better::Higher),
-            );
-
-            let ocr_s: Vec<String> = stats
-                .players
-                .iter()
-                .map(|p| {
-                    if !is_singles {
-                        return "—".to_owned();
-                    }
-                    let r = p.opening_conversion_rate;
-                    match r.percent() {
-                        Some(pct) => format!("{pct:.1}% ({}/{})", r.count, r.total),
-                        None => "—".to_owned(),
-                    }
-                })
-                .collect();
-            let ocr_v: Vec<Option<f64>> = stats
-                .players
-                .iter()
-                .map(|p| {
-                    is_singles
-                        .then(|| p.opening_conversion_rate.ratio())
-                        .flatten()
-                })
-                .collect();
-            stat_row(
-                ui,
-                Text::StatsRowConversionRate,
-                &ocr_s,
-                &ocr_v,
-                Some(Better::Higher),
-            );
-
-            let opk_s: Vec<String> = stats
-                .players
-                .iter()
-                .map(|p| {
-                    if !is_singles {
-                        return "—".to_owned();
-                    }
+        let opk_s: Vec<String> = stats
+            .players
+            .iter()
+            .map(|p| {
+                if !is_singles {
+                    return "—".to_owned();
+                }
+                p.openings_per_kill
+                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"))
+            })
+            .collect();
+        let opk_v: Vec<Option<f64>> = stats
+            .players
+            .iter()
+            .map(|p| {
+                if is_singles {
                     p.openings_per_kill
-                        .map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"))
-                })
-                .collect();
-            let opk_v: Vec<Option<f64>> = stats
-                .players
-                .iter()
-                .map(|p| {
-                    if is_singles {
-                        p.openings_per_kill
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            stat_row(
-                ui,
-                Text::StatsRowOpeningsPerKill,
-                &opk_s,
-                &opk_v,
-                Some(Better::Lower),
-            );
+                } else {
+                    None
+                }
+            })
+            .collect();
+        table.row(
+            Text::StatsRowOpeningsPerKill,
+            &opk_s,
+            &opk_v,
+            Some(Better::Lower),
+        );
 
-            let dpo_s: Vec<String> = stats
-                .players
-                .iter()
-                .map(|p| {
-                    if !is_singles {
-                        return "—".to_owned();
-                    }
+        let dpo_s: Vec<String> = stats
+            .players
+            .iter()
+            .map(|p| {
+                if !is_singles {
+                    return "—".to_owned();
+                }
+                p.damage_per_opening
+                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"))
+            })
+            .collect();
+        let dpo_v: Vec<Option<f64>> = stats
+            .players
+            .iter()
+            .map(|p| {
+                if is_singles {
                     p.damage_per_opening
-                        .map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"))
-                })
-                .collect();
-            let dpo_v: Vec<Option<f64>> = stats
-                .players
-                .iter()
-                .map(|p| {
-                    if is_singles {
-                        p.damage_per_opening
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            stat_row(
-                ui,
-                Text::StatsRowDamagePerOpening,
-                &dpo_s,
-                &dpo_v,
-                Some(Better::Higher),
-            );
+                } else {
+                    None
+                }
+            })
+            .collect();
+        table.row(
+            Text::StatsRowDamagePerOpening,
+            &dpo_s,
+            &dpo_v,
+            Some(Better::Higher),
+        );
 
-            // Defense.
-            group_header(ui, Text::StatsGroupDefense);
-            let def_s: Vec<String> = stats
-                .players
-                .iter()
-                .map(|p| {
+        // Defense.
+        table.section(Text::StatsGroupDefense);
+        let def_s: Vec<String> = stats
+            .players
+            .iter()
+            .map(|p| {
+                if compact {
+                    format!(
+                        "{}/{}/{}",
+                        p.actions.roll_count, p.actions.air_dodge_count, p.actions.spot_dodge_count
+                    )
+                } else {
                     format!(
                         "{} / {} / {}",
                         p.actions.roll_count, p.actions.air_dodge_count, p.actions.spot_dodge_count
                     )
-                })
-                .collect();
-            let none_v = vec![None; stats.players.len()];
-            stat_row(ui, Text::StatsRowDefenseActions, &def_s, &none_v, None);
-
-            // Neutral.
-            group_header(ui, Text::StatsGroupNeutral);
-            let format_opening_ratio = |r: melee_slippi::stats::CountRatio| -> String {
-                if !is_singles {
-                    return "—".to_owned();
                 }
-                let pct = r.percent().unwrap_or(0.0);
-                format!("{} ({pct:.0}%)", r.count)
-            };
-            let opening_score = |r: melee_slippi::stats::CountRatio| -> Option<f64> {
-                (is_singles && r.total > 0).then(|| f64::from(r.count))
-            };
+            })
+            .collect();
+        let none_v = vec![None; stats.players.len()];
+        table.row(Text::StatsRowDefenseActions, &def_s, &none_v, None);
 
-            let nw_s: Vec<String> = stats
-                .players
-                .iter()
-                .map(|p| format_opening_ratio(p.neutral_wins))
-                .collect();
-            let nw_v: Vec<Option<f64>> = stats
-                .players
-                .iter()
-                .map(|p| opening_score(p.neutral_wins))
-                .collect();
-            stat_row(
-                ui,
-                Text::StatsRowNeutralWins,
-                &nw_s,
-                &nw_v,
-                Some(Better::Higher),
-            );
+        // Neutral.
+        table.section(Text::StatsGroupNeutral);
+        let format_opening_ratio = |r: melee_slippi::stats::CountRatio| -> String {
+            if !is_singles {
+                return "—".to_owned();
+            }
+            let pct = r.percent().unwrap_or(0.0);
+            format!("{} ({pct:.0}%)", r.count)
+        };
+        let opening_score = |r: melee_slippi::stats::CountRatio| -> Option<f64> {
+            (is_singles && r.total > 0).then(|| f64::from(r.count))
+        };
 
-            let ch_s: Vec<String> = stats
-                .players
-                .iter()
-                .map(|p| format_opening_ratio(p.counter_hits))
-                .collect();
-            let ch_v: Vec<Option<f64>> = stats
-                .players
-                .iter()
-                .map(|p| opening_score(p.counter_hits))
-                .collect();
-            stat_row(
-                ui,
-                Text::StatsRowCounterHits,
-                &ch_s,
-                &ch_v,
-                Some(Better::Higher),
-            );
+        let nw_s: Vec<String> = stats
+            .players
+            .iter()
+            .map(|p| format_opening_ratio(p.neutral_wins))
+            .collect();
+        let nw_v: Vec<Option<f64>> = stats
+            .players
+            .iter()
+            .map(|p| opening_score(p.neutral_wins))
+            .collect();
+        table.row(
+            Text::StatsRowNeutralWins,
+            &nw_s,
+            &nw_v,
+            Some(Better::Higher),
+        );
 
-            let bt_s: Vec<String> = stats
-                .players
-                .iter()
-                .map(|p| format_opening_ratio(p.beneficial_trades))
-                .collect();
-            let bt_v: Vec<Option<f64>> = stats
-                .players
-                .iter()
-                .map(|p| opening_score(p.beneficial_trades))
-                .collect();
-            stat_row(
-                ui,
-                Text::StatsRowBeneficialTrades,
-                &bt_s,
-                &bt_v,
-                Some(Better::Higher),
-            );
+        let ch_s: Vec<String> = stats
+            .players
+            .iter()
+            .map(|p| format_opening_ratio(p.counter_hits))
+            .collect();
+        let ch_v: Vec<Option<f64>> = stats
+            .players
+            .iter()
+            .map(|p| opening_score(p.counter_hits))
+            .collect();
+        table.row(
+            Text::StatsRowCounterHits,
+            &ch_s,
+            &ch_v,
+            Some(Better::Higher),
+        );
 
-            let na_s: Vec<String> = stats
-                .players
-                .iter()
-                .map(|p| {
+        let bt_s: Vec<String> = stats
+            .players
+            .iter()
+            .map(|p| format_opening_ratio(p.beneficial_trades))
+            .collect();
+        let bt_v: Vec<Option<f64>> = stats
+            .players
+            .iter()
+            .map(|p| opening_score(p.beneficial_trades))
+            .collect();
+        table.row(
+            Text::StatsRowBeneficialTrades,
+            &bt_s,
+            &bt_v,
+            Some(Better::Higher),
+        );
+
+        let na_s: Vec<String> = stats
+            .players
+            .iter()
+            .map(|p| {
+                if compact {
+                    format!(
+                        "{}/{}/{}/{}",
+                        p.actions.wavedash_count,
+                        p.actions.waveland_count,
+                        p.actions.dash_dance_count,
+                        p.actions.ledgegrab_count
+                    )
+                } else {
                     format!(
                         "{} / {} / {} / {}",
                         p.actions.wavedash_count,
@@ -1116,64 +1290,58 @@ fn stats_overall_view(ui: &mut egui::Ui, stats: &melee_slippi::stats::MatchStats
                         p.actions.dash_dance_count,
                         p.actions.ledgegrab_count
                     )
-                })
-                .collect();
-            stat_row(ui, Text::StatsRowNeutralActions, &na_s, &none_v, None);
+                }
+            })
+            .collect();
+        table.row(Text::StatsRowNeutralActions, &na_s, &none_v, None);
 
-            // General.
-            group_header(ui, Text::StatsGroupGeneral);
-            let ipm_s: Vec<String> = stats
-                .players
-                .iter()
-                .map(|p| format!("{:.1}", p.inputs_per_minute))
-                .collect();
-            let ipm_v: Vec<Option<f64>> = stats
-                .players
-                .iter()
-                .map(|p| Some(p.inputs_per_minute))
-                .collect();
-            stat_row(ui, Text::StatsRowIpm, &ipm_s, &ipm_v, Some(Better::Higher));
+        // General.
+        table.section(Text::StatsGroupGeneral);
+        let ipm_s: Vec<String> = stats
+            .players
+            .iter()
+            .map(|p| format!("{:.1}", p.inputs_per_minute))
+            .collect();
+        let ipm_v: Vec<Option<f64>> = stats
+            .players
+            .iter()
+            .map(|p| Some(p.inputs_per_minute))
+            .collect();
+        table.row(Text::StatsRowIpm, &ipm_s, &ipm_v, Some(Better::Higher));
 
-            let dipm_s: Vec<String> = stats
-                .players
-                .iter()
-                .map(|p| format!("{:.1}", p.digital_inputs_per_minute))
-                .collect();
-            let dipm_v: Vec<Option<f64>> = stats
-                .players
-                .iter()
-                .map(|p| Some(p.digital_inputs_per_minute))
-                .collect();
-            stat_row(
-                ui,
-                Text::StatsRowDigitalIpm,
-                &dipm_s,
-                &dipm_v,
-                Some(Better::Higher),
-            );
+        let dipm_s: Vec<String> = stats
+            .players
+            .iter()
+            .map(|p| format!("{:.1}", p.digital_inputs_per_minute))
+            .collect();
+        let dipm_v: Vec<Option<f64>> = stats
+            .players
+            .iter()
+            .map(|p| Some(p.digital_inputs_per_minute))
+            .collect();
+        table.row(
+            Text::StatsRowDigitalIpm,
+            &dipm_s,
+            &dipm_v,
+            Some(Better::Higher),
+        );
 
-            let lc_s: Vec<String> = stats
-                .players
-                .iter()
-                .map(|p| {
-                    let total = p.actions.l_cancel_success + p.actions.l_cancel_fail;
-                    match p.l_cancel_rate() {
-                        Some(rate) => {
-                            format!("{rate:.0}% ({}/{total})", p.actions.l_cancel_success)
-                        }
-                        None => "—".to_owned(),
+        let lc_s: Vec<String> = stats
+            .players
+            .iter()
+            .map(|p| {
+                let total = p.actions.l_cancel_success + p.actions.l_cancel_fail;
+                match p.l_cancel_rate() {
+                    Some(rate) => {
+                        format!("{rate:.0}% ({}/{total})", p.actions.l_cancel_success)
                     }
-                })
-                .collect();
-            let lc_v: Vec<Option<f64>> = stats.players.iter().map(|p| p.l_cancel_rate()).collect();
-            stat_row(
-                ui,
-                Text::StatsRowLCancel,
-                &lc_s,
-                &lc_v,
-                Some(Better::Higher),
-            );
-        });
+                    None => "—".to_owned(),
+                }
+            })
+            .collect();
+        let lc_v: Vec<Option<f64>> = stats.players.iter().map(|p| p.l_cancel_rate()).collect();
+        table.row(Text::StatsRowLCancel, &lc_s, &lc_v, Some(Better::Higher));
+    });
 }
 
 fn stats_kills_view(
@@ -1270,9 +1438,7 @@ fn stats_kills_player_table(
                 Text::StatsColDirection,
                 Text::StatsColPercent,
             ]) {
-                grid_cell(ui, w, |ui| {
-                    ui.strong(h.get());
-                });
+                table_header_cell(ui, w, h.get());
             }
             ui.end_row();
 
@@ -1414,9 +1580,7 @@ fn stats_openings_player_table(
                 Text::StatsColMoves,
                 Text::StatsColOpening,
             ]) {
-                grid_cell(ui, w, |ui| {
-                    ui.strong(h.get());
-                });
+                table_header_cell(ui, w, h.get());
             }
             ui.end_row();
 
@@ -3812,5 +3976,165 @@ mod tests {
             "non-empty out-of-range nametag must be refused: {:?}",
             nonempty_sum.refused
         );
+    }
+
+    #[test]
+    fn stats_overall_view_aligns_columns_and_never_overlaps_wrapped_labels() {
+        use melee_slippi::stats::{
+            ActionCounts, CountRatio, EndMethod, InputCounts, MatchRules, MatchStats, PlayerStats,
+        };
+
+        fn sample_player(port: u8, name: &str, kills: u32, dmg: f64) -> PlayerStats {
+            PlayerStats {
+                port,
+                character_kind: 2, // Fox
+                cpu_level: None,
+                team_id: port,
+                display_name: name.to_owned(),
+                start_stocks: 4,
+                end_stocks: 2,
+                end_percent: 40.0,
+                kills,
+                deaths: 2,
+                self_destructs: 0,
+                damage_done: dmg,
+                damage_taken: 250.0,
+                avg_death_percent: Some(110.0),
+                conversion_count: 10,
+                opening_conversion_rate: CountRatio {
+                    count: 7,
+                    total: 12,
+                },
+                openings_per_kill: Some(3.0),
+                damage_per_opening: Some(21.9),
+                neutral_wins: CountRatio {
+                    count: 10,
+                    total: 15,
+                },
+                counter_hits: CountRatio { count: 2, total: 6 },
+                beneficial_trades: CountRatio { count: 0, total: 0 },
+                input_counts: InputCounts::default(),
+                inputs_per_minute: 629.4,
+                digital_inputs_per_minute: 314.4,
+                actions: ActionCounts {
+                    wavedash_count: 45,
+                    waveland_count: 12,
+                    dash_dance_count: 49,
+                    ledgegrab_count: 17,
+                    l_cancel_success: 10,
+                    l_cancel_fail: 0,
+                    ..ActionCounts::default()
+                },
+            }
+        }
+
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(ts) => {
+                    out.push((
+                        ts.galley.text().to_owned(),
+                        ts.galley.rect.translate(ts.pos.to_vec2()),
+                    ));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for players in [
+            vec![
+                sample_player(0, "fox_d3_cancer12", 4, 263.2),
+                sample_player(1, "fox_d3_control3", 2, 274.5),
+            ],
+            vec![
+                sample_player(0, "FOX#001", 5, 412.6),
+                sample_player(1, "MRT#002", 3, 388.0),
+                sample_player(2, "FLC#003", 4, 351.4),
+                sample_player(3, "SHK#004", 2, 294.2),
+            ],
+        ] {
+            let n = players.len();
+            let stats = MatchStats {
+                stage_kind: 32,
+                version: [3, 18, 0, 0],
+                rules: MatchRules::SlippiVersion {
+                    version: [3, 18, 0, 0],
+                    unrecognized_codes: false,
+                    pal: false,
+                },
+                first_frame: -123,
+                last_frame: 6000,
+                playable_frames: 6000,
+                end_method: EndMethod::Game,
+                lras_initiator: None,
+                game_complete: true,
+                players,
+                stocks: Vec::new(),
+                stock_losses: Vec::new(),
+                conversions: Vec::new(),
+                combos: Vec::new(),
+            };
+
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    stats_overall_view(ui, &stats, 514.0);
+                });
+            });
+
+            let mut texts = Vec::new();
+            for cs in &out.shapes {
+                collect_texts(&cs.shape, &mut texts);
+            }
+            let find = |needle: &str| -> egui::Rect {
+                texts
+                    .iter()
+                    .find(|(t, _)| t == needle)
+                    .unwrap_or_else(|| panic!("missing painted text {needle:?} in {n}P stats"))
+                    .1
+            };
+
+            // Wrapped multi-line Neutral Actions label must sit strictly above the GENERAL header.
+            let wd = find(crate::text::Text::StatsRowNeutralActions.get());
+            let general = find(&crate::text::Text::StatsGroupGeneral.get().to_uppercase());
+            assert!(
+                wd.max.y + 4.0 < general.min.y,
+                "{n}P wrapped label overlapped GENERAL header: wd={wd:?}, general={general:?}"
+            );
+
+            // Row label and values must share the exact same vertical center (no baseline drift).
+            let kills_lbl = find(crate::text::Text::StatsRowKills.get());
+            let p1_kills = find(if n == 2 { "4" } else { "5" });
+            assert!(
+                (kills_lbl.center().y - p1_kills.center().y).abs() < 0.75,
+                "{n}P Kills label and value vertically misaligned: lbl={kills_lbl:?}, val={p1_kills:?}"
+            );
+
+            // Values in the same player column must share a crisp right edge.
+            if n == 2 {
+                let p1_dmg = find("263.2");
+                let p2_dmg = find("274.5");
+                let p2_kills = find("2");
+                assert!(
+                    (p1_kills.max.x - p1_dmg.max.x).abs() < 1.0,
+                    "P1 values not right-aligned: kills={p1_kills:?}, dmg={p1_dmg:?}"
+                );
+                assert!(
+                    (p2_kills.max.x - p2_dmg.max.x).abs() < 1.0,
+                    "P2 values not right-aligned: kills={p2_kills:?}, dmg={p2_dmg:?}"
+                );
+            }
+        }
     }
 }
