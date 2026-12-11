@@ -563,10 +563,16 @@ impl<'a> TickContext<'a> {
     /// Runs the final present tick (`T_now`) of a rollback replay without running menu
     /// gates/hooks, committing memory-card updates, tracking scene-boundary transitions, and
     /// emitting smoothly bridged rollback audio. Refuses to step when a legacy non-rollback
-    /// recorder is attached (`SnapshotError::LegacyRecorderActive`).
+    /// recorder is attached (`SnapshotError::LegacyRecorderActive`) or when a scene exit is
+    /// already pending (`game.scene.ending != 0`, returning `SnapshotError::SceneBoundaryCrossed`
+    /// so online matches do not step into offline `hand_back()` and keep the match/recorder intact
+    /// until the caller calls [`TickContext::exit_online_match`]).
     pub fn step_replay_present(&mut self, pads: [PadStatus; 4]) -> Result<Frame, SnapshotError> {
         if self.session.has_legacy_recorder() {
             return Err(SnapshotError::LegacyRecorderActive);
+        }
+        if self.session.game().scene.ending != 0 {
+            return Err(SnapshotError::SceneBoundaryCrossed);
         }
         self.last_replay_pads = Some(pads);
         Ok(self.session.step_rollback_replay(pads, false))
@@ -1236,9 +1242,10 @@ mod tests {
                 Err(SnapshotError::SessionKindMismatch)
             );
 
-            // Invariant 2: pending scene exit (`scene.ending != 0`) refuses `step_replay_silent`,
-            // and committing a tick that consumes a pending scene exit advances `scene_gen` even
-            // when `Phase` stays identical, refusing stale snapshots taken before the exit.
+            // Invariant 2: pending scene exit (`scene.ending != 0`) refuses both
+            // `step_replay_silent` and `step_replay_present`, and committing a tick that consumes
+            // a pending scene exit advances `scene_gen` even when `Phase` stays identical,
+            // refusing stale snapshots taken before the exit.
             let before_exit_phase = rolled.game().machine.phase;
             let before_exit_gen = rolled.scene_gen;
             rolled.game_mut().scene.ending = 1;
@@ -1246,6 +1253,10 @@ mod tests {
                 let mut ctx = TickContext::new(&mut rolled, neutral, neutral, false, 126);
                 assert!(matches!(
                     ctx.step_replay_silent(neutral),
+                    Err(SnapshotError::SceneBoundaryCrossed)
+                ));
+                assert!(matches!(
+                    ctx.step_replay_present(neutral),
                     Err(SnapshotError::SceneBoundaryCrossed)
                 ));
             }
@@ -1405,6 +1416,16 @@ mod tests {
                 let _ = ctx
                     .step_replay_present(neutral)
                     .expect("present replay with rollback-aware recorder");
+                // Pending natural match end (`scene.ending != 0`, e.g. 4-stock KO / GAME!) must
+                // fail safe with `SceneBoundaryCrossed` instead of stepping into offline
+                // `hand_back()`, leaving the live match and rollback recorder intact for exit.
+                ctx.game_mut().scene.ending = 1;
+                assert!(matches!(
+                    ctx.step_replay_present(neutral),
+                    Err(SnapshotError::SceneBoundaryCrossed)
+                ));
+                assert!(ctx.in_live_match());
+                assert!(ctx.game().recorder.is_some());
                 assert!(ctx.exit_online_match());
                 assert!(!ctx.in_live_match());
             }
